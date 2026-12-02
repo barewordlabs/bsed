@@ -102,26 +102,6 @@ fn standalone_bsed_supports_builtin_asm_across_processor_families() {
         0,
     );
     assert_eq!(String::from_utf8_lossy(&ebpf_out.stdout).trim(), "0x0");
-
-    // Opt-in extended ISA families when built with `--features all-isas`.
-    #[cfg(feature = "all-isas")]
-    {
-        let hex_out = bsed(
-            tmp.path(),
-            &["--asm", "--arch", "hexagon", "{ nop }", "-", "--offsets"],
-            &0x7f00_c000_u32.to_le_bytes(),
-            0,
-        );
-        assert_eq!(String::from_utf8_lossy(&hex_out.stdout).trim(), "0x0");
-
-        let z80_out = bsed(
-            tmp.path(),
-            &["--asm", "--arch", "z80", "nop", "-", "--offsets"],
-            &[0x00],
-            0,
-        );
-        assert_eq!(String::from_utf8_lossy(&z80_out.stdout).trim(), "0x0");
-    }
 }
 
 #[test]

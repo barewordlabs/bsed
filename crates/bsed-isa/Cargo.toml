@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 publish = ["crates-io"]
-description = "Open-source multi-ISA assembly backend for Bsed (7 default + 17 opt-in processor families via mkasm template codecs)"
+description = "Open-source multi-ISA assembly backend for bsed (7 mainstream processor families via mkasm template codecs)"
 keywords = ["assembly", "disassembly", "binary", "pattern", "bsed"]
 categories = ["encoding", "parser-implementations", "development-tools"]
 
@@ -25,82 +25,22 @@ default = [
     "powerpc",
     "ebpf",
 ]
-all-isas = [
-    "amdgpu",
-    "arc",
-    "arm64",
-    "avr",
-    "ebc",
-    "ebpf",
-    "hexagon",
-    "loongarch",
-    "mcs51",
-    "mips",
-    "mos6502",
-    "msp430",
-    "pic",
-    "powerpc",
-    "riscv",
-    "sparc",
-    "systemz",
-    "tricore",
-    "v850",
-    "w65c816",
-    "wasm",
-    "x86",
-    "xtensa",
-    "z80",
-]
-amdgpu = ["dep:bsed-isa-amdgpu"]
-arc = ["dep:bsed-isa-arc"]
 arm64 = ["dep:bsed-isa-arm64"]
-avr = ["dep:bsed-isa-avr"]
-ebc = ["dep:bsed-isa-ebc"]
 ebpf = ["dep:bsed-isa-ebpf"]
-hexagon = ["dep:bsed-isa-hexagon"]
-loongarch = ["dep:bsed-isa-loongarch"]
-mcs51 = ["dep:bsed-isa-mcs51"]
 mips = ["dep:bsed-isa-mips"]
-mos6502 = ["dep:bsed-isa-mos6502"]
-msp430 = ["dep:bsed-isa-msp430"]
-pic = ["dep:bsed-isa-pic"]
 powerpc = ["dep:bsed-isa-powerpc"]
 riscv = ["dep:bsed-isa-riscv"]
-sparc = ["dep:bsed-isa-sparc"]
-systemz = ["dep:bsed-isa-systemz"]
-tricore = ["dep:bsed-isa-tricore"]
-v850 = ["dep:bsed-isa-v850"]
-w65c816 = ["dep:bsed-isa-w65c816"]
 wasm = ["dep:bsed-isa-wasm"]
 x86 = ["dep:bsed-isa-x86"]
-xtensa = ["dep:bsed-isa-xtensa"]
-z80 = ["dep:bsed-isa-z80"]
 
 [dependencies]
-bsed-isa-amdgpu = { workspace = true, optional = true }
-bsed-isa-arc = { workspace = true, optional = true }
 bsed-isa-arm64 = { workspace = true, optional = true }
-bsed-isa-avr = { workspace = true, optional = true }
-bsed-isa-ebc = { workspace = true, optional = true }
 bsed-isa-ebpf = { workspace = true, optional = true }
-bsed-isa-hexagon = { workspace = true, optional = true }
-bsed-isa-loongarch = { workspace = true, optional = true }
-bsed-isa-mcs51 = { workspace = true, optional = true }
 bsed-isa-mips = { workspace = true, optional = true }
-bsed-isa-mos6502 = { workspace = true, optional = true }
-bsed-isa-msp430 = { workspace = true, optional = true }
-bsed-isa-pic = { workspace = true, optional = true }
 bsed-isa-powerpc = { workspace = true, optional = true }
 bsed-isa-riscv = { workspace = true, optional = true }
-bsed-isa-sparc = { workspace = true, optional = true }
-bsed-isa-systemz = { workspace = true, optional = true }
-bsed-isa-tricore = { workspace = true, optional = true }
-bsed-isa-v850 = { workspace = true, optional = true }
-bsed-isa-w65c816 = { workspace = true, optional = true }
 bsed-isa-wasm = { workspace = true, optional = true }
 bsed-isa-x86 = { workspace = true, optional = true }
-bsed-isa-xtensa = { workspace = true, optional = true }
-bsed-isa-z80 = { workspace = true, optional = true }
 bsed-lang.workspace = true
 
 [lints]

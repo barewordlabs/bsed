@@ -18,8 +18,7 @@ RISC-V, WebAssembly, MIPS, PowerPC, and eBPF) via focused
 `mkasm --surface template` codecs. **17 additional families** (SPARC,
 LoongArch, SystemZ, Hexagon, Xtensa, TriCore, V850, ARC, EBC, AVR, MSP430,
 MCS-51, PIC/dsPIC, MOS 6502, WDC 65C816, Z80/GBZ80, and AMDGPU) are available
-when building from source with `--features all-isas` or
-`--features bsed-isa/<family>`. For durable Program Databases, format-aware
+when building from source via `cargo install --git https://github.com/barewordlabs/bsed bsed-all-isas`. For durable Program Databases, format-aware
 Mach-O/ELF/PE structural patching and signing, decompilation, emulation, and
 live instrumentation, see [Splice](https://barewordlabs.com/get/) (free
 Community edition).

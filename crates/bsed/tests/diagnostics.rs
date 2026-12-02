@@ -149,11 +149,8 @@ fn arch_errors_suggest_typos_and_opt_in_isas() {
     let stderr = String::from_utf8(typo.stderr).unwrap();
     assert!(stderr.contains("did you mean `--arch arm64`"), "{stderr}");
 
-    #[cfg(not(feature = "all-isas"))]
-    {
-        let opt_in = run_bsed(dir.path(), &["--asm", "--arch", "arc32", "nop_s", "-"], 2);
-        let stderr = String::from_utf8(opt_in.stderr).unwrap();
-        assert!(stderr.contains("opt-in ISA"), "{stderr}");
-        assert!(stderr.contains("--features all-isas"), "{stderr}");
-    }
+    let opt_in = run_bsed(dir.path(), &["--asm", "--arch", "arc32", "nop_s", "-"], 2);
+    let stderr = String::from_utf8(opt_in.stderr).unwrap();
+    assert!(stderr.contains("opt-in ISA"), "{stderr}");
+    assert!(stderr.contains("bsed-all-isas"), "{stderr}");
 }

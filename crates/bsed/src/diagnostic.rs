@@ -646,9 +646,9 @@ fn endianless_scalar_hint(name: &str) -> Option<String> {
 /// is one of Bsed's opt-in extended ISAs (`--features all-isas`).
 pub fn unknown_arch_hint(requested: &str, available: &[&str]) -> Option<String> {
     let lower = requested.trim().to_ascii_lowercase();
-    if let Some(feature) = opt_in_isa_feature(&lower) {
+    if let Some(_feature) = opt_in_isa_feature(&lower) {
         return Some(format!(
-            "note: `{requested}` is an opt-in ISA not bundled in the default release binary\nhint: build from source with `--features bsed-isa/{feature}` or `--features all-isas`"
+            "note: `{requested}` is an opt-in ISA not bundled in the default release binary\nhint: install all 24 ISAs from source with `cargo install --git https://github.com/barewordlabs/bsed bsed-all-isas`"
         ));
     }
 
@@ -742,7 +742,6 @@ mod tests {
         assert!(typo.contains("--arch arm64"), "{typo}");
 
         let opt_in = unknown_arch_hint("hexagon", &available).unwrap();
-        assert!(opt_in.contains("bsed-isa/hexagon"), "{opt_in}");
-        assert!(opt_in.contains("--features all-isas"), "{opt_in}");
+        assert!(opt_in.contains("bsed-all-isas"), "{opt_in}");
     }
 }

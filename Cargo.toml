@@ -32,6 +32,7 @@ members = [
     "crates/bsed-isa-z80",
     "crates/bsed-isa",
     "crates/bsed",
+    "crates/bsed-all-isas",
 ]
 
 [workspace.package]

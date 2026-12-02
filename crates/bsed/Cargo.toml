@@ -28,7 +28,6 @@ path = "tests/all.rs"
 [features]
 default = ["builtin-isa"]
 builtin-isa = ["dep:bsed-isa"]
-all-isas = ["builtin-isa", "bsed-isa/all-isas"]
 
 [dependencies]
 anyhow.workspace = true

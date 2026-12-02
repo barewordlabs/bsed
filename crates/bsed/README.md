@@ -25,7 +25,7 @@ bsed diff original.bin updated.bin --patch | bsed apply original.bin -o copy.bin
 bsed completions zsh
 ```
 
-Built-in assembly covers **7 mainstream processor families** by default (`x86`/`x86_64`, `arm64`/`arm64e`, `riscv32`/`riscv64`, `wasm32`/`wasm64`, `mips`, `powerpc`, `ebpf`), with **17 additional families** available via `--features all-isas` (`sparc`, `loongarch`, `systemz`, `hexagon`, `xtensa`, `tricore`, `v850`, `arc`, `ebc`, `avr`, `msp430`, `mcs51`, `pic`/`dspic`, `mos6502`, `w65c816`, `z80`/`gbz80`, `amdgpu`), powered by template-only `mkasm` codecs.
+Built-in assembly covers **7 mainstream processor families** by default (`x86`/`x86_64`, `arm64`/`arm64e`, `riscv32`/`riscv64`, `wasm32`/`wasm64`, `mips`, `powerpc`, `ebpf`), with **17 additional families** available from source via `cargo install --git https://github.com/barewordlabs/bsed bsed-all-isas` (`sparc`, `loongarch`, `systemz`, `hexagon`, `xtensa`, `tricore`, `v850`, `arc`, `ebc`, `avr`, `msp430`, `mcs51`, `pic`/`dspic`, `mos6502`, `w65c816`, `z80`/`gbz80`, `amdgpu`), powered by template-only `mkasm` codecs.
 
 For a durable Program Database, format-aware Mach-O/ELF/PE patching & signing, decompilation, emulation, and live instrumentation, see [Splice](https://barewordlabs.com/get/) (free Community edition).
 

@@ -35,7 +35,7 @@ pub fn help_styles() -> Styles {
   bsed diff old.bin new.bin --patch -o changes.json      Export a checked, reversible patch
   bsed cheatsheet                                        Full practical quick-reference guide
 
-Built-in --asm covers 7 mainstream processor families (x86/x86_64, arm64/arm64e, riscv, wasm, mips, powerpc, ebpf); 17 additional ISAs are available from source via --features all-isas.
+Built-in --asm covers 7 mainstream processor families (x86/x86_64, arm64/arm64e, riscv, wasm, mips, powerpc, ebpf); 17 additional ISAs are available from source via `cargo install --git https://github.com/barewordlabs/bsed bsed-all-isas`.
 Run 'bsed <command> --help' for command options and examples, or 'bsed cheatsheet [topic]'.
 Need format-aware Mach-O/ELF/PE patching & signing or decompilation? Try Splice: https://barewordlabs.com"
 )]

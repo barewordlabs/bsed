@@ -1,0 +1,81 @@
+[package]
+name = "bsed-all-isas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+description = "Source-build bsed binary and assembly backend registering all 24 processor families"
+
+[lib]
+name = "bsed_all_isas"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bsed-all"
+path = "src/main.rs"
+
+[features]
+default = [
+    "amdgpu",
+    "arc",
+    "avr",
+    "ebc",
+    "hexagon",
+    "loongarch",
+    "mcs51",
+    "mos6502",
+    "msp430",
+    "pic",
+    "sparc",
+    "systemz",
+    "tricore",
+    "v850",
+    "w65c816",
+    "xtensa",
+    "z80",
+]
+amdgpu = ["dep:bsed-isa-amdgpu"]
+arc = ["dep:bsed-isa-arc"]
+avr = ["dep:bsed-isa-avr"]
+ebc = ["dep:bsed-isa-ebc"]
+hexagon = ["dep:bsed-isa-hexagon"]
+loongarch = ["dep:bsed-isa-loongarch"]
+mcs51 = ["dep:bsed-isa-mcs51"]
+mos6502 = ["dep:bsed-isa-mos6502"]
+msp430 = ["dep:bsed-isa-msp430"]
+pic = ["dep:bsed-isa-pic"]
+sparc = ["dep:bsed-isa-sparc"]
+systemz = ["dep:bsed-isa-systemz"]
+tricore = ["dep:bsed-isa-tricore"]
+v850 = ["dep:bsed-isa-v850"]
+w65c816 = ["dep:bsed-isa-w65c816"]
+xtensa = ["dep:bsed-isa-xtensa"]
+z80 = ["dep:bsed-isa-z80"]
+
+[dependencies]
+bsed = { path = "../bsed", version = "1.1.0", default-features = false }
+bsed-isa.workspace = true
+bsed-isa-amdgpu = { workspace = true, optional = true }
+bsed-isa-arc = { workspace = true, optional = true }
+bsed-isa-avr = { workspace = true, optional = true }
+bsed-isa-ebc = { workspace = true, optional = true }
+bsed-isa-hexagon = { workspace = true, optional = true }
+bsed-isa-loongarch = { workspace = true, optional = true }
+bsed-isa-mcs51 = { workspace = true, optional = true }
+bsed-isa-mos6502 = { workspace = true, optional = true }
+bsed-isa-msp430 = { workspace = true, optional = true }
+bsed-isa-pic = { workspace = true, optional = true }
+bsed-isa-sparc = { workspace = true, optional = true }
+bsed-isa-systemz = { workspace = true, optional = true }
+bsed-isa-tricore = { workspace = true, optional = true }
+bsed-isa-v850 = { workspace = true, optional = true }
+bsed-isa-w65c816 = { workspace = true, optional = true }
+bsed-isa-xtensa = { workspace = true, optional = true }
+bsed-isa-z80 = { workspace = true, optional = true }
+bsed-lang.workspace = true
+
+[lints]
+workspace = true

@@ -184,33 +184,42 @@ dependencies = [
 ]
 
 [[package]]
-name = "bsed-isa"
+name = "bsed-all-isas"
 version = "1.1.0"
 dependencies = [
+ "bsed",
+ "bsed-isa",
  "bsed-isa-amdgpu",
  "bsed-isa-arc",
- "bsed-isa-arm64",
  "bsed-isa-avr",
  "bsed-isa-ebc",
- "bsed-isa-ebpf",
  "bsed-isa-hexagon",
  "bsed-isa-loongarch",
  "bsed-isa-mcs51",
- "bsed-isa-mips",
  "bsed-isa-mos6502",
  "bsed-isa-msp430",
  "bsed-isa-pic",
- "bsed-isa-powerpc",
- "bsed-isa-riscv",
  "bsed-isa-sparc",
  "bsed-isa-systemz",
  "bsed-isa-tricore",
  "bsed-isa-v850",
  "bsed-isa-w65c816",
- "bsed-isa-wasm",
- "bsed-isa-x86",
  "bsed-isa-xtensa",
  "bsed-isa-z80",
+ "bsed-lang",
+]
+
+[[package]]
+name = "bsed-isa"
+version = "1.1.0"
+dependencies = [
+ "bsed-isa-arm64",
+ "bsed-isa-ebpf",
+ "bsed-isa-mips",
+ "bsed-isa-powerpc",
+ "bsed-isa-riscv",
+ "bsed-isa-wasm",
+ "bsed-isa-x86",
  "bsed-lang",
 ]
 

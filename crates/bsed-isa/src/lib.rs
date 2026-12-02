@@ -29,10 +29,15 @@ use bsed_lang::{
 
 static OPEN_ISA_BACKEND: OpenIsaBackend = OpenIsaBackend;
 
-/// Register Bsed's built-in open-source assembly backend with `bsed-lang`.
+/// Register `bsed`'s built-in open-source assembly backend with `bsed-lang`.
 /// Safe to call multiple times; the first registered backend remains active.
 pub fn register() {
     register_assembly_backend(&OPEN_ISA_BACKEND);
+}
+
+/// Return a static reference to `bsed`'s default 7-family assembly backend.
+pub fn backend() -> &'static dyn AssemblyBackend {
+    &OPEN_ISA_BACKEND
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -385,54 +390,18 @@ mod tests {
             "wasm32",
             #[cfg(feature = "wasm")]
             "wasm64",
-            #[cfg(feature = "loongarch")]
-            "loongarch64",
             #[cfg(feature = "powerpc")]
             "powerpc64",
             #[cfg(feature = "powerpc")]
             "powerpc64le",
-            #[cfg(feature = "sparc")]
-            "sparc64",
             #[cfg(feature = "mips")]
             "mips32",
             #[cfg(feature = "mips")]
             "mips32el",
-            #[cfg(feature = "systemz")]
-            "systemz",
-            #[cfg(feature = "avr")]
-            "avr",
             #[cfg(feature = "ebpf")]
             "bpfel",
             #[cfg(feature = "ebpf")]
             "bpfeb",
-            #[cfg(feature = "ebc")]
-            "ebc",
-            #[cfg(feature = "mos6502")]
-            "mos6502",
-            #[cfg(feature = "w65c816")]
-            "w65c816",
-            #[cfg(feature = "msp430")]
-            "msp430",
-            #[cfg(feature = "mcs51")]
-            "mcs51",
-            #[cfg(feature = "pic")]
-            "pic18",
-            #[cfg(feature = "tricore")]
-            "tricore",
-            #[cfg(feature = "v850")]
-            "v850",
-            #[cfg(feature = "arc")]
-            "arc32",
-            #[cfg(feature = "z80")]
-            "z80",
-            #[cfg(feature = "z80")]
-            "gbz80",
-            #[cfg(feature = "xtensa")]
-            "xtensa",
-            #[cfg(feature = "hexagon")]
-            "hexagon",
-            #[cfg(feature = "amdgpu")]
-            "amdgpu",
         ];
         for name in expected {
             assert!(arches.contains(&name), "missing {name} in {arches:?}");
@@ -447,56 +416,18 @@ mod tests {
             ("riscv64", "addi a0, a0, 1"),
             #[cfg(feature = "wasm")]
             ("wasm32", "i32.const 42"),
-            #[cfg(feature = "loongarch")]
-            ("loongarch64", "nop"),
             #[cfg(feature = "powerpc")]
             ("powerpc64", "nop"),
             #[cfg(feature = "powerpc")]
             ("powerpc64le", "nop"),
-            #[cfg(feature = "sparc")]
-            ("sparc64", "nop"),
             #[cfg(feature = "mips")]
             ("mips32", "nop"),
             #[cfg(feature = "mips")]
             ("mips32el", "nop"),
-            #[cfg(feature = "systemz")]
-            ("systemz", "nopr %r0"),
-            #[cfg(feature = "avr")]
-            ("avr", "nop"),
             #[cfg(feature = "ebpf")]
             ("bpfel", "exit"),
             #[cfg(feature = "ebpf")]
             ("bpfeb", "exit"),
-            #[cfg(feature = "ebc")]
-            ("ebc", "ret"),
-            #[cfg(feature = "mos6502")]
-            ("mos6502", "nop"),
-            #[cfg(feature = "w65c816")]
-            ("w65c816", "nop"),
-            #[cfg(feature = "msp430")]
-            ("msp430", "nop"),
-            #[cfg(feature = "mcs51")]
-            ("mcs51", "nop"),
-            #[cfg(feature = "pic")]
-            ("pic18", "nop"),
-            #[cfg(feature = "tricore")]
-            ("tricore", "nop"),
-            #[cfg(feature = "v850")]
-            ("v850", "nop"),
-            #[cfg(feature = "arc")]
-            ("arc32", "nop_s"),
-            #[cfg(feature = "arc")]
-            ("arc32be", "nop_s"),
-            #[cfg(feature = "z80")]
-            ("z80", "nop"),
-            #[cfg(feature = "z80")]
-            ("gbz80", "nop"),
-            #[cfg(feature = "xtensa")]
-            ("xtensa", "add a2, a3, a4"),
-            #[cfg(feature = "hexagon")]
-            ("hexagon", "{ nop }"),
-            #[cfg(feature = "amdgpu")]
-            ("amdgpu", "s_nop 0"),
         ];
 
         for (arch, asm) in cases {
