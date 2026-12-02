@@ -8,6 +8,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
   test:
@@ -26,13 +27,15 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt -p carve-lang -p carve-isa -p carve-cli -- --check
       - name: Test carve-lang
-        run: cargo test -p carve-lang --lib --test all
+        run: cargo test --locked -p carve-lang --lib --test all
+      - name: Pre-build large generated ISA crates (memory-bounded)
+        run: cargo build --locked -j 1 -p carve-isa-arc32 -p carve-isa-arc32be -p carve-isa-amdgpu --lib
       - name: Test carve-isa
-        run: cargo test -p carve-isa --lib
+        run: cargo test --locked -p carve-isa --lib
       - name: Test carve-cli (with builtin-isa)
-        run: cargo test -p carve-cli --test all
+        run: cargo test --locked -p carve-cli --lib --test all
       - name: Check carve-cli without builtin-isa (embeddable mode)
-        run: cargo check -p carve-cli --no-default-features --lib
+        run: cargo check --locked -p carve-cli --no-default-features --lib
       - name: Clippy
         if: matrix.os == 'ubuntu-latest'
-        run: cargo clippy -p carve-lang -p carve-isa -p carve-cli --all-targets -- -D warnings
+        run: cargo clippy --locked -p carve-lang -p carve-isa -p carve-cli --all-targets -- -D warnings

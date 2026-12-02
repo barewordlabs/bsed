@@ -11,9 +11,33 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
+  verify:
+    name: Verify CI before publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt -p carve-lang -p carve-isa -p carve-cli -- --check
+      - name: Test carve-lang
+        run: cargo test --locked -p carve-lang --lib --test all
+      - name: Pre-build large generated ISA crates (memory-bounded)
+        run: cargo build --locked -j 1 -p carve-isa-arc32 -p carve-isa-arc32be -p carve-isa-amdgpu --lib
+      - name: Test carve-isa
+        run: cargo test --locked -p carve-isa --lib
+      - name: Test carve-cli
+        run: cargo test --locked -p carve-cli --lib --test all
+      - name: Clippy
+        run: cargo clippy --locked -p carve-lang -p carve-isa -p carve-cli --all-targets -- -D warnings
+
   build:
+    needs: verify
     strategy:
       fail-fast: false
       matrix:
@@ -49,6 +73,8 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+      - name: Pre-build large generated ISA crates (memory-bounded)
+        run: cargo build --release --locked -j 1 -p carve-isa-arc32 -p carve-isa-arc32be -p carve-isa-amdgpu --target ${{ matrix.target }}
       - name: Build release binary
         run: cargo build --release --locked -p carve-cli --target ${{ matrix.target }}
       - name: Smoke test binary
@@ -92,7 +118,7 @@ jobs:
           path: dist/*
 
   publish:
-    needs: build
+    needs: [verify, build]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -100,13 +126,85 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
-      - name: Generate SHA256SUMS
+      - name: Generate SHA256SUMS and Homebrew formula
+        shell: bash
         run: |
+          VERSION="${GITHUB_REF_NAME#v}"
           cd artifacts
           sha256sum carve-* > SHA256SUMS
           cat SHA256SUMS
+          sha_of() {
+            awk -v f="$1" '$2 == f { print $1; exit }' SHA256SUMS
+          }
+          SHA_DARWIN_ARM64=$(sha_of "carve-${VERSION}-aarch64-apple-darwin.tar.gz")
+          SHA_DARWIN_X64=$(sha_of "carve-${VERSION}-x86_64-apple-darwin.tar.gz")
+          SHA_LINUX_ARM64=$(sha_of "carve-${VERSION}-aarch64-unknown-linux-gnu.tar.gz")
+          SHA_LINUX_X64=$(sha_of "carve-${VERSION}-x86_64-unknown-linux-gnu.tar.gz")
+          cat > carve.rb <<EOF
+          class Carve < Formula
+            desc "Binary search, extraction, diffing, and safe patching across 24 processor families"
+            homepage "https://github.com/barewordlabs/carve"
+            version "${VERSION}"
+            license "Apache-2.0"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/barewordlabs/carve/releases/download/v${VERSION}/carve-${VERSION}-aarch64-apple-darwin.tar.gz"
+                sha256 "${SHA_DARWIN_ARM64}"
+              else
+                url "https://github.com/barewordlabs/carve/releases/download/v${VERSION}/carve-${VERSION}-x86_64-apple-darwin.tar.gz"
+                sha256 "${SHA_DARWIN_X64}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "https://github.com/barewordlabs/carve/releases/download/v${VERSION}/carve-${VERSION}-aarch64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LINUX_ARM64}"
+              else
+                url "https://github.com/barewordlabs/carve/releases/download/v${VERSION}/carve-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LINUX_X64}"
+              end
+            end
+
+            def install
+              bin.install "carve"
+              generate_completions_from_executable(bin/"carve", "completions")
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/carve --version")
+              out = shell_output("printf '21040091' | #{bin}/carve undump -p | #{bin}/carve run --asm -e 'add x1, x1, #1 => add x1, x1, #2' -o - | #{bin}/carve dump -p")
+              assert_equal "21080091", out.strip
+            end
+          end
+          EOF
+          cat carve.rb
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: artifacts/*
+      - name: Update barewordlabs/homebrew-tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        shell: bash
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN secret is not set; skipping automated push to barewordlabs/homebrew-tap (carve.rb was uploaded to the GitHub Release)."
+            exit 0
+          fi
+          VERSION="${GITHUB_REF_NAME#v}"
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/barewordlabs/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cp artifacts/carve.rb tap/Formula/carve.rb
+          cd tap
+          git config user.name "barewordlabs-bot"
+          git config user.email "bot@barewordlabs.com"
+          git add Formula/carve.rb
+          if git diff --cached --quiet; then
+            echo "Formula/carve.rb already up to date."
+            exit 0
+          fi
+          git commit -m "carve ${VERSION}"
+          git push origin main

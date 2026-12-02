@@ -18,3 +18,5 @@ path = "src/lib.rs"
 [dependencies]
 carve-isa-arc32.workspace = true
 carve-isa-arc32be.workspace = true
+
+[lints]

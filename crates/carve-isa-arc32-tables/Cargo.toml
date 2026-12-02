@@ -14,3 +14,5 @@ categories = ["encoding", "parser-implementations"]
 [lib]
 name = "carve_isa_arc32_tables"
 path = "src/lib.rs"
+
+[lints]

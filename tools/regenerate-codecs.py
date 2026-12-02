@@ -338,6 +338,8 @@ categories = ["encoding", "parser-implementations"]
 [lib]
 name = "{lib_name}"
 path = "src/lib.rs"
+
+[lints]
 """
     (crate_dir / "Cargo.toml").write_text(manifest)
 
@@ -519,6 +521,8 @@ categories = ["encoding", "parser-implementations"]
 [lib]
 name = "{tables_lib}"
 path = "src/lib.rs"
+
+[lints]
 """)
         (tables_dir / "LICENSE").write_bytes(license_bytes)
         (tables_dir / "UPSTREAM-LICENSE").write_bytes(upstream_bytes)
@@ -573,6 +577,8 @@ path = "src/lib.rs"
 
 [dependencies]
 {tables_crate}.workspace = true
+
+[lints]
 """)
         (codec_dir / "LICENSE").write_bytes(license_bytes)
         (codec_dir / "UPSTREAM-LICENSE").write_bytes(upstream_bytes)
@@ -606,6 +612,8 @@ path = "src/lib.rs"
 [dependencies]
 carve-isa-arc32.workspace = true
 carve-isa-arc32be.workspace = true
+
+[lints]
 """)
     for pin in ("SOURCE-PIN-arc32", "SOURCE-PIN-arc32be"):
         p = arc_dir / pin

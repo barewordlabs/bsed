@@ -111,5 +111,29 @@ result_large_err        = "allow"
 too_many_arguments      = "allow"
 type_complexity         = "allow"
 
+[profile.dev.package.carve-isa-amdgpu]
+debug = 0
+
+[profile.dev.package.carve-isa-arc32]
+debug = 0
+
+[profile.dev.package.carve-isa-arc32-tables]
+debug = 0
+
+[profile.dev.package.carve-isa-arc32be]
+debug = 0
+
+[profile.dev.package.carve-isa-arc32be-tables]
+debug = 0
+
+[profile.dev.package.carve-isa-arm64]
+debug = 0
+
+[profile.dev.package.carve-isa-mips]
+debug = 0
+
+[profile.dev.package.carve-isa-x86]
+debug = 0
+
 [profile.release]
 strip = "symbols"

@@ -14,3 +14,5 @@ categories = ["encoding", "parser-implementations"]
 [lib]
 name = "carve_isa_mcs51"
 path = "src/lib.rs"
+
+[lints]

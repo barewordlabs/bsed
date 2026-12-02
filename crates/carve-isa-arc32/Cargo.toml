@@ -17,3 +17,5 @@ path = "src/lib.rs"
 
 [dependencies]
 carve-isa-arc32-tables.workspace = true
+
+[lints]
