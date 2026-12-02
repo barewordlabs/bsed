@@ -23,6 +23,24 @@ pub fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
+fn is_regular_disk_file(stat: &fs::Metadata) -> bool {
+    if !stat.is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        // On Windows, `GetFileInformationByHandle` on an anonymous/named pipe leaves
+        // `file_attributes` and file timestamps zeroed while reporting `is_file() == true`
+        // and the currently buffered pipe byte count as `len()`.
+        use std::os::windows::fs::MetadataExt;
+        stat.file_attributes() != 0 && stat.creation_time() != 0 && stat.last_write_time() != 0
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
 /// The origin is the descriptor's current position for redirected regular stdin.
 /// Reading the descriptor directly leaves the rest of a bounded pipe for its next reader.
 pub fn open_input(path: &Path) -> Result<(File, u64, Option<u64>)> {
@@ -41,12 +59,10 @@ pub fn open_input(path: &Path) -> Result<(File, u64, Option<u64>)> {
         File::open(path).with_context(|| format!("open {}", path.display()))?
     };
     if let Ok(stat) = file.metadata()
-        && stat.is_file()
+        && is_regular_disk_file(&stat)
         && let Ok(origin) = file.stream_position()
-        && let Ok(end) = file.seek(SeekFrom::End(0))
     {
-        file.seek(SeekFrom::Start(origin))?;
-        return Ok((file, origin, Some(end.saturating_sub(origin))));
+        return Ok((file, origin, Some(stat.len().saturating_sub(origin))));
     }
     Ok((file, 0, None))
 }

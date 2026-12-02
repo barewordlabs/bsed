@@ -163,6 +163,19 @@ pub mod fsid {
         }
         #[cfg(not(unix))]
         {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if meta.file_attributes() == 0
+                    || meta.creation_time() == 0
+                    || meta.last_write_time() == 0
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "not a regular file",
+                    ));
+                }
+            }
             Ok(FileStamp {
                 id: FileId {
                     dev: 0,
