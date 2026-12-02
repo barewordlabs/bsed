@@ -1,8 +1,7 @@
 use super::cli::{carve, rows};
-use carve_cli::platform::{
-    fsid,
-    io::{read_exact_at, write_all_at},
-};
+use carve_cli::platform::fsid;
+#[cfg(unix)]
+use carve_cli::platform::io::{read_exact_at, write_all_at};
 use serde_json::json;
 use std::{
     fs::{self, File},

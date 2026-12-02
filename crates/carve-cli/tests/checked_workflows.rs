@@ -1,5 +1,7 @@
 use super::cli::carve;
-use std::{fs, io::Write, process::Command};
+#[cfg(unix)]
+use std::io::Write;
+use std::{fs, process::Command};
 use tempfile::tempdir;
 
 #[cfg(any(unix, windows))]

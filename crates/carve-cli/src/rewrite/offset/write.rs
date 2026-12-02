@@ -126,6 +126,7 @@ mod tests {
                 .to_string()
                 .contains("changed since it was opened")
         );
+        drop(edit);
         assert_eq!(std::fs::read(path).unwrap(), b"external");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
