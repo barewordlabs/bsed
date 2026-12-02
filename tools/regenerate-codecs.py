@@ -620,6 +620,302 @@ carve-isa-arc32be.workspace = true
         if p.exists():
             p.unlink()
 
+    for codec_crate in ("carve-isa-arc32", "carve-isa-arc32be"):
+        src = crates / codec_crate / "src"
+        pack_large_tables(src / "generated.rs", src, src / "generated" / "decode.rs")
+
+
+def _unescape_rust_bytes(raw: str) -> bytes:
+    """Decode the inside of a Rust b\"...\" literal to raw bytes."""
+    out = bytearray()
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch != "\\":
+            out.append(ord(ch))
+            i += 1
+            continue
+        i += 1
+        esc = raw[i]
+        if esc == "n":
+            out.append(0x0A)
+            i += 1
+        elif esc == "r":
+            out.append(0x0D)
+            i += 1
+        elif esc == "t":
+            out.append(0x09)
+            i += 1
+        elif esc == "0":
+            out.append(0x00)
+            i += 1
+        elif esc == "\\":
+            out.append(0x5C)
+            i += 1
+        elif esc == '"':
+            out.append(0x22)
+            i += 1
+        elif esc == "'":
+            out.append(0x27)
+            i += 1
+        elif esc == "x":
+            out.append(int(raw[i + 1 : i + 3], 16))
+            i += 3
+        else:
+            raise ValueError(f"unsupported byte escape \\{esc} in {raw!r}")
+    return bytes(out)
+
+
+def _unescape_rust_str(raw: str) -> str:
+    """Decode the inside of a Rust \"...\" literal to a Python str."""
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        i += 1
+        esc = raw[i]
+        if esc == "n":
+            out.append("\n")
+            i += 1
+        elif esc == "r":
+            out.append("\r")
+            i += 1
+        elif esc == "t":
+            out.append("\t")
+            i += 1
+        elif esc == "0":
+            out.append("\0")
+            i += 1
+        elif esc == "\\":
+            out.append("\\")
+            i += 1
+        elif esc == '"':
+            out.append('"')
+            i += 1
+        elif esc == "'":
+            out.append("'")
+            i += 1
+        elif esc == "x":
+            out.append(chr(int(raw[i + 1 : i + 3], 16)))
+            i += 3
+        elif esc == "u":
+            assert raw[i + 1] == "{"
+            end = raw.index("}", i + 2)
+            out.append(chr(int(raw[i + 2 : end], 16)))
+            i = end + 1
+        else:
+            raise ValueError(f"unsupported str escape \\{esc} in {raw!r}")
+    return "".join(out)
+
+
+def _parse_u32_expr(tok: str) -> int:
+    tok = tok.strip()
+    if tok == "u32::MAX":
+        return 0xFFFF_FFFF
+    if tok == "u32::MAX-1":
+        return 0xFFFF_FFFE
+    return int(tok)
+
+
+def pack_large_tables(
+    rs_path: Path, tbl_dir: Path, decode_rs_path: Path | None = None
+) -> None:
+    """Move huge integer/syntax/id static arrays out of Rust source into packed .tbl blobs.
+
+    This reduces rustc memory usage from >16 GiB (OOM on standard CI runners) to <500 MiB
+    and keeps every source file well under GitHub's 50 MiB advisory limit.
+    """
+    import struct
+
+    text = rs_path.read_text()
+
+    # 1. DECODE_TREE: &[(u32,u32,u32)]
+    m = re.search(r"static DECODE_TREE:&\[\(u32,u32,u32\)\]=&\[\n(.*?)\n\];\n", text, re.S)
+    if m:
+        buf = bytearray()
+        for a, b, c in re.findall(r"\((\d+),(\d+),(\d+)\)", m.group(1)):
+            buf += struct.pack("<III", int(a), int(b), int(c))
+        (tbl_dir / "decode-tree.tbl").write_bytes(buf)
+        repl = (
+            "static DECODE_TREE: std::sync::LazyLock<Vec<(u32, u32, u32)>> = std::sync::LazyLock::new(|| {\n"
+            '    const BYTES: &[u8] = include_bytes!("decode-tree.tbl");\n'
+            "    BYTES.chunks_exact(12).map(|c| (\n"
+            "        u32::from_le_bytes([c[0], c[1], c[2], c[3]]),\n"
+            "        u32::from_le_bytes([c[4], c[5], c[6], c[7]]),\n"
+            "        u32::from_le_bytes([c[8], c[9], c[10], c[11]]),\n"
+            "    )).collect()\n"
+            "});\n"
+        )
+        text = text[: m.start()] + repl + text[m.end() :]
+
+    # 2. DECODE_CANDIDATES: &[u32]
+    m = re.search(r"static DECODE_CANDIDATES:&\[u32\]=&\[(.*?)\];\n", text, re.S)
+    if m:
+        nums = [int(x) for x in m.group(1).split(",") if x.strip()]
+        buf = struct.pack(f"<{len(nums)}I", *nums)
+        (tbl_dir / "decode-candidates.tbl").write_bytes(buf)
+        repl = (
+            "static DECODE_CANDIDATES: std::sync::LazyLock<Vec<u32>> = std::sync::LazyLock::new(|| {\n"
+            '    const BYTES: &[u8] = include_bytes!("decode-candidates.tbl");\n'
+            "    BYTES.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()\n"
+            "});\n"
+        )
+        text = text[: m.start()] + repl + text[m.end() :]
+
+    # 3. DECODE_ORDER: &[u32]
+    m = re.search(r"static DECODE_ORDER:&\[u32\]=&\[(.*?)\];\n", text, re.S)
+    if m:
+        nums = [int(x) for x in m.group(1).split(",") if x.strip()]
+        buf = struct.pack(f"<{len(nums)}I", *nums)
+        (tbl_dir / "decode-order.tbl").write_bytes(buf)
+        repl = (
+            "static DECODE_ORDER: std::sync::LazyLock<Vec<u32>> = std::sync::LazyLock::new(|| {\n"
+            '    const BYTES: &[u8] = include_bytes!("decode-order.tbl");\n'
+            "    BYTES.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()\n"
+            "});\n"
+        )
+        text = text[: m.start()] + repl + text[m.end() :]
+
+    # 4. ASSEMBLY_LITERALS: &[u64]
+    m = re.search(r"static ASSEMBLY_LITERALS:&\[u64\]=&\[(.*?)\];\n", text, re.S)
+    if m:
+        nums = [int(x) for x in m.group(1).split(",") if x.strip()]
+        buf = struct.pack(f"<{len(nums)}Q", *nums)
+        (tbl_dir / "assembly-literals.tbl").write_bytes(buf)
+        repl = (
+            "static ASSEMBLY_LITERALS: std::sync::LazyLock<Vec<u64>> = std::sync::LazyLock::new(|| {\n"
+            '    const BYTES: &[u8] = include_bytes!("assembly-literals.tbl");\n'
+            "    BYTES.chunks_exact(8).map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])).collect()\n"
+            "});\n"
+        )
+        text = text[: m.start()] + repl + text[m.end() :]
+
+    # 5. SYNTAX_INDEX: &[u32]
+    m = re.search(r"static SYNTAX_INDEX:&\[u32\]=&\[(.*?)\];\n", text, re.S)
+    if m:
+        nums = [int(x) for x in m.group(1).split(",") if x.strip()]
+        buf = struct.pack(f"<{len(nums)}I", *nums)
+        (tbl_dir / "syntax-index.tbl").write_bytes(buf)
+        repl = (
+            "static SYNTAX_INDEX: std::sync::LazyLock<Vec<u32>> = std::sync::LazyLock::new(|| {\n"
+            '    const BYTES: &[u8] = include_bytes!("syntax-index.tbl");\n'
+            "    BYTES.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()\n"
+            "});\n"
+        )
+        text = text[: m.start()] + repl + text[m.end() :]
+
+    # 6. SYNTAXES: &[Syntax]
+    m = re.search(r"static SYNTAXES:&\[Syntax\]=&\[\n(.*?)\n\];\n", text, re.S)
+    if m:
+        pat_pool = bytearray()
+        pat_idx: dict[bytes, tuple[int, int]] = {}
+        disp_pool = bytearray()
+        disp_idx: dict[bytes, tuple[int, int]] = {}
+        parts_buf = bytearray()
+        parts_count = 0
+        rows_buf = bytearray()
+
+        line_re = re.compile(
+            r'^Syntax\{pattern:b"((?:[^"\\]|\\.)*)",display:"((?:[^"\\]|\\.)*)",parts:&\[(.*)\]\},$'
+        )
+        for line in m.group(1).splitlines():
+            lm = line_re.match(line)
+            if not lm:
+                raise ValueError(f"unexpected Syntax line: {line[:120]!r}")
+            pat = _unescape_rust_bytes(lm.group(1))
+            disp = _unescape_rust_str(lm.group(2)).encode("utf-8")
+            if pat not in pat_idx:
+                pat_idx[pat] = (len(pat_pool), len(pat))
+                pat_pool += pat
+            po, pl = pat_idx[pat]
+            if disp not in disp_idx:
+                disp_idx[disp] = (len(disp_pool), len(disp))
+                disp_pool += disp
+            doff, dlen = disp_idx[disp]
+
+            parts_start = parts_count
+            parts_str = lm.group(3)
+            if parts_str:
+                for a, b in re.findall(r"\(([^,]+),([^)]+)\)", parts_str):
+                    parts_buf += struct.pack("<II", _parse_u32_expr(a), _parse_u32_expr(b))
+                    parts_count += 1
+            parts_len = parts_count - parts_start
+            rows_buf += struct.pack("<IIIIII", po, pl, doff, dlen, parts_start, parts_len)
+
+        (tbl_dir / "syntax-patterns.tbl").write_bytes(pat_pool)
+        (tbl_dir / "syntax-displays.utf8").write_bytes(disp_pool)
+        (tbl_dir / "syntax-parts.tbl").write_bytes(parts_buf)
+        (tbl_dir / "syntaxes.tbl").write_bytes(rows_buf)
+        repl = (
+            "static SYNTAX_PARTS: std::sync::LazyLock<Vec<(u32, u32)>> = std::sync::LazyLock::new(|| {\n"
+            '    const BYTES: &[u8] = include_bytes!("syntax-parts.tbl");\n'
+            "    BYTES.chunks_exact(8).map(|c| (\n"
+            "        u32::from_le_bytes([c[0], c[1], c[2], c[3]]),\n"
+            "        u32::from_le_bytes([c[4], c[5], c[6], c[7]]),\n"
+            "    )).collect()\n"
+            "});\n"
+            "static SYNTAXES: std::sync::LazyLock<Vec<Syntax>> = std::sync::LazyLock::new(|| {\n"
+            '    static PATTERNS: &[u8] = include_bytes!("syntax-patterns.tbl");\n'
+            '    static DISPLAYS: &str = include_str!("syntax-displays.utf8");\n'
+            '    const ROWS: &[u8] = include_bytes!("syntaxes.tbl");\n'
+            "    let parts: &'static [(u32, u32)] = &SYNTAX_PARTS;\n"
+            "    ROWS.chunks_exact(24).map(|r| {\n"
+            "        let u = |o: usize| u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]) as usize;\n"
+            "        let (po, pl, doff, dlen, rto, rtl) = (u(0), u(4), u(8), u(12), u(16), u(20));\n"
+            "        Syntax {\n"
+            "            pattern: &PATTERNS[po..po + pl],\n"
+            "            display: &DISPLAYS[doff..doff + dlen],\n"
+            "            parts: &parts[rto..rto + rtl],\n"
+            "        }\n"
+            "    }).collect()\n"
+            "});\n"
+        )
+        text = text[: m.start()] + repl + text[m.end() :]
+
+    # 7. ENCODING_IDS: &[(&str,usize)] (when inline, e.g. amdgpu)
+    m = re.search(r"static ENCODING_IDS: &\[\(&str,usize\)\] = &\[\n(.*?)\n\];\n", text, re.S)
+    if m:
+        id_pool = bytearray()
+        rows_buf = bytearray()
+        id_re = re.compile(r'^\("((?:[^"\\]|\\.)*)",(\d+)\),$')
+        for line in m.group(1).splitlines():
+            im = id_re.match(line.strip())
+            if not im:
+                raise ValueError(f"unexpected ENCODING_IDS line: {line[:120]!r}")
+            name_b = _unescape_rust_str(im.group(1)).encode("utf-8")
+            off = len(id_pool)
+            id_pool += name_b
+            rows_buf += struct.pack("<III", off, len(name_b), int(im.group(2)))
+        (tbl_dir / "encoding-ids.utf8").write_bytes(id_pool)
+        (tbl_dir / "encoding-ids.tbl").write_bytes(rows_buf)
+        repl = (
+            "static ENCODING_IDS: std::sync::LazyLock<Vec<(&'static str, usize)>> = std::sync::LazyLock::new(|| {\n"
+            '    static NAMES: &str = include_str!("encoding-ids.utf8");\n'
+            '    const ROWS: &[u8] = include_bytes!("encoding-ids.tbl");\n'
+            "    ROWS.chunks_exact(12).map(|r| {\n"
+            "        let off = u32::from_le_bytes([r[0], r[1], r[2], r[3]]) as usize;\n"
+            "        let len = u32::from_le_bytes([r[4], r[5], r[6], r[7]]) as usize;\n"
+            "        let idx = u32::from_le_bytes([r[8], r[9], r[10], r[11]]) as usize;\n"
+            "        (&NAMES[off..off + len], idx)\n"
+            "    }).collect()\n"
+            "});\n"
+        )
+        text = text[: m.start()] + repl + text[m.end() :]
+
+    text = text.replace("else{break DECODE_ORDER;};", "else{break &DECODE_ORDER[..];};")
+    rs_path.write_text(text)
+
+    if decode_rs_path is not None and decode_rs_path.exists():
+        dtext = decode_rs_path.read_text()
+        dtext = dtext.replace("else{break DECODE_ORDER;};", "else{break &DECODE_ORDER[..];};")
+        decode_rs_path.write_text(dtext)
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -670,6 +966,9 @@ def main() -> int:
         regenerate_family(repo, mkasm_repo, FAMILIES[name], args.allow_dirty, args.input)
         if name == "arc":
             split_arc_crates(repo)
+        elif name == "amdgpu":
+            amd_dir = repo / "crates" / "carve-isa-amdgpu" / "src" / "codec"
+            pack_large_tables(amd_dir / "mod.rs", amd_dir)
     return 0
 
 

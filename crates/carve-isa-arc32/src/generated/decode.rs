@@ -10,7 +10,7 @@ pub(super) fn decode_candidates(src:&[u8])->&'static[u32]{
     let mut node=0;loop{
         let (bit,zero,one)=DECODE_TREE[node];
         if bit==u32::MAX{break &DECODE_CANDIDATES[zero as usize..zero as usize+one as usize];}
-        let Some(&byte)=src.get(bit as usize/8)else{break DECODE_ORDER;};
+        let Some(&byte)=src.get(bit as usize/8)else{break &DECODE_ORDER[..];};
         node=if byte&(1<<(bit%8))==0{zero as usize}else{one as usize};
     }
 }
