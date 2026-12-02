@@ -1,0 +1,8 @@
+mkasm generated codec
+
+Module: github.com/bryanmatteson/mkasm
+Revision: a2711945d5ea74224fdb791ac876a02229f0a5a8
+Schema: 1
+Target: powerpc64
+Surface: template
+Input: pkg/powerpc/testdata/llvm-22.1.8-powerpc.json.gz

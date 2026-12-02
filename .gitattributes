@@ -1,0 +1,19 @@
+* text=auto
+*.rs text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.carve text eol=lf
+*.json text eol=lf
+*.tbl binary
+*.utf8 binary
+*.bin binary
+*.elf binary
+*.dylib binary
+*.dll binary
+*.so binary
+*.o binary

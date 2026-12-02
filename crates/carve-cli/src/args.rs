@@ -1,0 +1,623 @@
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+#[derive(Parser)]
+#[command(
+    name = "carve",
+    version,
+    about = "Search, extract, compare, and patch binary data",
+    after_help = "Search is the default command.
+
+  carve '50 4b 03 04' archive.zip
+  carve --literal VERSION --byte-regex 'build-[0-9]+' assets/
+  carve --asm 'add ecx, 1; add edx, 1' image.bin
+  carve extract '<52 43> n=u8 data=??#{n.value}' records.bin --select data -o payload.bin
+  carve dump -s 0x20 -l 64 image.bin
+  carve diff old.bin new.bin --patch | carve apply old.bin -o copy.bin
+  carve patch data.bin --find '00 01' --replace '00 02'
+  carve run -e 'tag=<52 43> n=u8 => tag {n.value + 1}:u8' data.bin -o updated.bin
+  carve run update.carve data.bin -o updated.bin
+  carve completions zsh
+
+Use 'carve search --help' for search options.
+Built-in --asm covers 24 processor families (x86/x86_64, arm64, riscv, wasm, mips, powerpc, sparc, loongarch, systemz, hexagon, xtensa, tricore, v850, arc, ebpf, avr, msp430, mcs51, pic, 6502, 65816, z80, ebc, amdgpu).
+Need format-aware Mach-O/ELF/PE patching & signing, decompilation, or live instrumentation? Try Splice: https://barewordlabs.com"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Find byte sequences, text, byte regexes, assembly, or structural Carve patterns.
+    #[command(visible_alias = "find")]
+    Search(Search),
+    /// Extract matching bytes or a named capture (binary stdout by default).
+    Extract(Search),
+    /// Print an addressed hex/ASCII dump or plain hex (-p).
+    Dump(Dump),
+    /// Reconstruct bytes from an addressed dump or plain hex (-p).
+    Undump(Undump),
+    /// Compare two binary files and optionally produce a replayable patch.
+    Diff(Diff),
+    /// Validate and replay or reverse a diff, rewrite preview, or inline edits.
+    Apply(Apply),
+    /// Preview or apply a replacement by pattern or absolute file offset.
+    Patch(Patch),
+    /// Execute inline rewrite rules or .carve scripts, in order.
+    Run(Run),
+    /// Compile a rule, pattern, or pattern library and report errors.
+    Check(SourceCommand),
+    /// Print the canonical formatting of a rule, pattern, or library.
+    Fmt(SourceCommand),
+    /// Generate shell completion scripts (bash, zsh, fish, powershell, elvish).
+    Completions(Completions),
+}
+
+#[derive(Args)]
+pub struct Completions {
+    /// Target shell for completion generation.
+    pub shell: clap_complete::Shell,
+}
+
+#[derive(Args, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RangeArgs {
+    /// Start at this absolute byte offset (decimal or 0x-prefixed hex).
+    #[arg(short = 's', long, value_parser = number)]
+    pub offset: Option<u64>,
+    /// Read at most this many bytes from the offset.
+    #[arg(short = 'l', long, value_parser = number)]
+    pub length: Option<u64>,
+}
+
+#[derive(Args, Clone, Default)]
+pub struct Language {
+    /// Load a Carve pattern library, including its relative imports.
+    #[arg(long, value_name = "FILE")]
+    pub library: Option<PathBuf>,
+    /// Directory containing the files imported as std/... .
+    #[arg(long, value_name = "DIR")]
+    pub stdlib: Option<PathBuf>,
+    /// Inline Carve library declarations or imports. Repeatable.
+    #[arg(short = 'D', long = "define", value_name = "DECLARATION")]
+    pub definitions: Vec<String>,
+    /// Set a typed parameter, e.g. limit:Int=5 or tag:Bytes=cafe. Repeatable.
+    #[arg(short = 'b', long = "bind", value_name = "NAME[:TYPE]=VALUE")]
+    pub bindings: Vec<String>,
+    /// Declare rule enum values, e.g. Flavor=old,new. Repeatable.
+    #[arg(long = "enum", value_name = "TYPE=VALUES")]
+    pub enums: Vec<String>,
+    /// Supply a rule's typed target schema and facts as inline JSON.
+    #[arg(long, value_name = "JSON")]
+    pub target: Option<String>,
+    /// Select the instruction architecture. Overrides --asm inference, including on raw input.
+    #[arg(
+        long,
+        value_name = "ARCH",
+        long_help = "Select an installed raw processor profile for instruction templates on every input. Overrides --asm inference."
+    )]
+    pub arch: Option<String>,
+    /// Resolve --asm from the instructions alone. Ambiguous syntax requires --arch.
+    #[arg(long, requires = "asm")]
+    pub syntax_only: bool,
+}
+
+impl Language {
+    pub fn is_empty(&self) -> bool {
+        self.arch.is_none()
+            && !self.syntax_only
+            && self.library.is_none()
+            && self.stdlib.is_none()
+            && self.definitions.is_empty()
+            && self.bindings.is_empty()
+            && self.enums.is_empty()
+            && self.target.is_none()
+    }
+}
+
+#[derive(Args)]
+pub struct Search {
+    /// Pattern followed by files or directories. With -e/-f, all operands are paths.
+    #[arg(value_name = "PATTERN_OR_PATH")]
+    pub operands: Vec<PathBuf>,
+    /// Add a pattern in the selected default syntax. Repeatable.
+    #[arg(short = 'e', long, allow_hyphen_values = true)]
+    pub expression: Vec<String>,
+    /// Read a Carve pattern (an instruction sequence under --asm), or - for stdin. Repeatable.
+    #[arg(short = 'f', long, value_name = "FILE")]
+    pub pattern_file: Vec<PathBuf>,
+    /// Add a literal UTF-8 expression to a mixed search. Repeatable.
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+    pub literal: Vec<String>,
+    /// Add a byte regular expression to a mixed search. Repeatable.
+    #[arg(long, value_name = "REGEX", allow_hyphen_values = true)]
+    pub byte_regex: Vec<String>,
+    /// Add an inline native Carve pattern to a mixed search. Repeatable.
+    #[arg(long, value_name = "PATTERN", allow_hyphen_values = true)]
+    pub structural: Vec<String>,
+    #[arg(skip)]
+    pub ordered: Vec<SearchInput>,
+    /// Search for literal UTF-8 text.
+    #[arg(
+        short = 'F',
+        long = "text",
+        visible_alias = "fixed-strings",
+        group = "syntax"
+    )]
+    pub fixed_strings: bool,
+    /// Search with a byte regex (ASCII classes, arbitrary bytes).
+    #[arg(short = 'E', long, group = "syntax")]
+    pub regex: bool,
+    /// Interpret even bare hexadecimal names as Carve source.
+    #[arg(long, group = "syntax")]
+    pub carve: bool,
+    /// Search instruction sequences. Separate instructions with semicolons or newlines.
+    #[arg(long, group = "syntax")]
+    pub asm: bool,
+    /// Decode instructions from this known file offset and match only complete instructions.
+    #[arg(long, requires = "asm", value_parser = number, value_name = "OFFSET")]
+    pub code_start: Option<u64>,
+    /// Fold ASCII case in literal text and byte regex expressions.
+    #[arg(short = 'i', long)]
+    pub ignore_case: bool,
+    /// Print the number of matches per file.
+    #[arg(short = 'c', long, group = "report")]
+    pub count: bool,
+    /// Print each matching path once.
+    #[arg(short = 'l', long, group = "report")]
+    pub files_with_matches: bool,
+    /// Print paths with no qualifying matches.
+    #[arg(long, group = "report")]
+    pub files_without_match: bool,
+    /// Suppress output and stop on the first match.
+    #[arg(short = 'q', long, group = "report")]
+    pub quiet: bool,
+    /// Print one JSON object per match, including named captures.
+    #[arg(long, group = "report")]
+    pub json: bool,
+    /// Concatenate selected bytes on stdout.
+    #[arg(long, group = "report")]
+    pub raw: bool,
+    /// Print selected bytes as one plain hexadecimal line per match.
+    #[arg(long, group = "report")]
+    pub hex: bool,
+    /// Print one absolute hexadecimal byte offset per match.
+    #[arg(long, group = "report")]
+    pub offsets: bool,
+    /// Project a capture, e.g. record.body, a named regex group, or its number.
+    #[arg(long, value_name = "CAPTURE")]
+    pub select: Option<String>,
+    /// Write results to a new file after a successful search.
+    #[arg(short, long, value_name = "FILE")]
+    pub output: Option<PathBuf>,
+    /// End filenames with NUL in either file-list mode.
+    #[arg(short = '0', long)]
+    pub null: bool,
+    /// Include named captures in human-readable output.
+    #[arg(long)]
+    pub captures: bool,
+    /// Show up to N surrounding bytes on either side of each match.
+    #[arg(short = 'C', long, default_value_t = 0, value_name = "N")]
+    pub context: usize,
+    /// Bytes before a result. Overrides the before side of -C.
+    #[arg(short = 'B', long, value_name = "N")]
+    pub before_context: Option<usize>,
+    /// Bytes after a result. Overrides the after side of -C.
+    #[arg(short = 'A', long, value_name = "N")]
+    pub after_context: Option<usize>,
+    /// Accept matches whose absolute start is a multiple of N.
+    #[arg(long, value_parser = positive_number, default_value = "1")]
+    pub align: u64,
+    /// Skip whole matches overlapping a previously selected match in this file.
+    #[arg(long)]
+    pub no_overlap: bool,
+    /// Stop after N matches per input.
+    #[arg(short = 'm', long, value_name = "N")]
+    pub max_count: Option<u64>,
+    /// Include paths matching a glob, or exclude with !GLOB. Repeatable.
+    #[arg(short = 'g', long, value_name = "GLOB")]
+    pub glob: Vec<String>,
+    /// Include hidden files when searching directories.
+    #[arg(long)]
+    pub hidden: bool,
+    /// Disregard ignore files such as .gitignore and .ignore.
+    #[arg(long)]
+    pub no_ignore: bool,
+    /// Follow symbolic links during directory traversal.
+    #[arg(short = 'L', long)]
+    pub follow: bool,
+    /// Start searching at this absolute byte offset in each input.
+    #[arg(short = 's', long, value_parser = number, default_value = "0")]
+    pub offset: u64,
+    /// Search at most this many bytes in each input.
+    #[arg(long, value_parser = number)]
+    pub length: Option<u64>,
+    #[command(flatten)]
+    pub language: Language,
+}
+
+#[derive(Args)]
+pub struct Dump {
+    /// Input file, or - for stdin.
+    #[arg(default_value = "-")]
+    pub input: PathBuf,
+    /// Write to a new file. The default is stdout.
+    #[arg(short, long, value_name = "FILE")]
+    pub output: Option<PathBuf>,
+    /// Emit plain hex, or read plain hex with -r.
+    #[arg(short = 'p', long)]
+    pub plain: bool,
+    /// Copy the selected byte range directly.
+    #[arg(long, conflicts_with_all = ["plain", "reverse", "bits", "upper", "autoskip", "cols", "group"])]
+    pub raw: bool,
+    /// Display or decode eight binary digits per byte.
+    #[arg(short = 'b', long, conflicts_with = "plain")]
+    pub bits: bool,
+    /// Print uppercase hex bytes.
+    #[arg(short = 'u', long, conflicts_with_all = ["reverse", "bits"])]
+    pub upper: bool,
+    /// Collapse runs of full zero rows into a star in an addressed dump.
+    #[arg(short = 'a', long, conflicts_with_all = ["plain", "reverse"])]
+    pub autoskip: bool,
+    /// Reverse the dump (equivalent to carve undump).
+    #[arg(short = 'r', long, conflicts_with_all = ["offset", "length", "cols", "group"])]
+    pub reverse: bool,
+    /// Bytes per line (default 16 in hex, 6 in bits, 30 in plain mode).
+    #[arg(short = 'c', long, value_name = "N", value_parser = columns)]
+    pub cols: Option<usize>,
+    /// Bytes per hex group (default 2, 0 for one continuous group).
+    #[arg(short = 'g', long, value_name = "N")]
+    pub group: Option<usize>,
+    #[command(flatten)]
+    pub range: RangeArgs,
+}
+
+#[derive(Args)]
+pub struct Undump {
+    /// Input dump, or - for stdin.
+    #[arg(default_value = "-")]
+    pub input: PathBuf,
+    /// Write to a new file. The default is stdout.
+    #[arg(short, long, value_name = "FILE")]
+    pub output: Option<PathBuf>,
+    /// Decode whitespace-separated plain hex digits.
+    #[arg(short = 'p', long)]
+    pub plain: bool,
+    /// Decode addressed binary digits produced by dump -b or xxd -b.
+    #[arg(short = 'b', long, conflicts_with = "plain")]
+    pub bits: bool,
+}
+
+#[derive(Args)]
+pub struct Diff {
+    /// Original binary, or - for stdin.
+    pub before: PathBuf,
+    /// Updated binary, or - for stdin.
+    pub after: PathBuf,
+    /// Emit a checked JSON edit step for carve apply.
+    #[arg(long, visible_alias = "patch", group = "format")]
+    pub json: bool,
+    /// Report just the hunk and changed-byte counts.
+    #[arg(long, group = "format")]
+    pub stat: bool,
+    /// Suppress output and return 1 for different inputs.
+    #[arg(short, long, group = "format", conflicts_with = "output")]
+    pub quiet: bool,
+    /// Return 1 for different inputs (default 0 on successful comparison).
+    #[arg(long)]
+    pub exit_code: bool,
+    /// Include equal gaps of at most N bytes in the same hunk.
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    pub merge_gap: usize,
+    /// Write the report or JSON edit step to a new file.
+    #[arg(short, long, value_name = "FILE")]
+    pub output: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct Apply {
+    /// Binary to edit, or - for stdin.
+    pub input: PathBuf,
+    /// Read JSON edit steps from a file, or - for stdin (default).
+    #[arg(short = 'f', long = "patch", group = "source", value_name = "FILE")]
+    pub patch: Option<PathBuf>,
+    /// Give complete JSON edit steps directly on the command line.
+    #[arg(long, group = "source", value_name = "JSON")]
+    pub patch_json: Option<String>,
+    /// Checked offset:old_hex:new_hex edit in original coordinates. Repeatable.
+    #[arg(short = 'e', long = "edit", group = "source", value_name = "EDIT")]
+    pub edits: Vec<String>,
+    /// Require a rule or offset precondition in every step, including when reversing.
+    #[arg(long, conflicts_with = "edits_only")]
+    pub checked: bool,
+    /// Apply only the byte deltas, even if the preview contains rule preconditions.
+    #[arg(long)]
+    pub edits_only: bool,
+    /// Undo the supplied steps, verifying the replacement bytes.
+    #[arg(short = 'R', long)]
+    pub reverse: bool,
+    #[command(flatten)]
+    pub destination: Destination,
+}
+
+#[derive(Args, Default)]
+pub struct Destination {
+    /// Print one JSON preview per step, including original and replacement bytes.
+    #[arg(long, conflicts_with_all = ["in_place", "output"])]
+    pub json: bool,
+    /// Print the planned offsets and before/after bytes (default).
+    #[arg(long, group = "destination")]
+    pub dry_run: bool,
+    /// Atomically replace the input file.
+    #[arg(short = 'i', long, group = "destination")]
+    pub in_place: bool,
+    /// Write the result to a new file, or - for binary stdout.
+    #[arg(short, long, value_name = "FILE", group = "destination")]
+    pub output: Option<PathBuf>,
+}
+
+#[derive(Args, Default)]
+pub struct RewriteOptions {
+    /// Match only complete instructions decoded from this known file offset.
+    #[arg(long, requires = "asm", value_parser = number, value_name = "OFFSET")]
+    pub code_start: Option<u64>,
+    /// Expected match count per rule: N, MIN..MAX, or MIN.. (default 1).
+    #[arg(long, value_name = "COUNT", conflicts_with = "all")]
+    pub expect: Option<String>,
+    /// Replace every match, requiring at least one (equivalent to --expect 1..).
+    #[arg(long)]
+    pub all: bool,
+    /// Allow replacements to grow or shrink the file.
+    #[arg(long)]
+    pub resize: bool,
+    #[command(flatten)]
+    pub range: RangeArgs,
+    #[command(flatten)]
+    pub destination: Destination,
+}
+
+#[derive(Args)]
+#[command(group(clap::ArgGroup::new("location").required(true).args(["find", "at"])),
+    group(clap::ArgGroup::new("replacement").required(true).args(["replace", "emit"])))]
+pub struct Patch {
+    /// File to patch, or - for stdin.
+    pub input: PathBuf,
+    /// Find this hex sequence, Carve pattern, or --asm instruction sequence.
+    #[arg(long, value_name = "PATTERN")]
+    pub find: Option<String>,
+    /// Replace bytes at this absolute offset.
+    #[arg(long, value_parser = number, conflicts_with_all = ["offset", "length", "expect", "all", "library", "definitions", "bindings", "enums", "emit", "target", "stdlib"])]
+    pub at: Option<u64>,
+    /// Replacement bytes in hex, UTF-8 with --text, or instructions with --asm. Empty deletes.
+    #[arg(long, value_name = "BYTES", allow_hyphen_values = true)]
+    pub replace: Option<String>,
+    /// Use a Carve emission, including captures, expressions or guarded arms.
+    #[arg(
+        long,
+        requires = "find",
+        conflicts_with = "text",
+        value_name = "EMISSION"
+    )]
+    pub emit: Option<String>,
+    /// Check these original bytes before applying an offset edit.
+    #[arg(long, requires = "at", conflicts_with = "remove", value_name = "BYTES")]
+    pub expect_bytes: Option<String>,
+    /// Number of original bytes to replace at --at (0 inserts).
+    #[arg(long, requires = "at", value_parser = number)]
+    pub remove: Option<u64>,
+    /// Interpret find, replacement, and expected bytes as literal UTF-8.
+    #[arg(short = 'F', long)]
+    pub text: bool,
+    /// Interpret find and replacement as semicolon- or newline-separated instructions.
+    #[arg(long, conflicts_with = "text")]
+    pub asm: bool,
+    #[command(flatten)]
+    pub options: RewriteOptions,
+    #[command(flatten)]
+    pub language: Language,
+}
+
+#[derive(Args)]
+pub struct Run {
+    /// Use instruction sequences on each side of =>, with no backticks.
+    #[arg(long)]
+    pub asm: bool,
+    /// SCRIPT [INPUT], or just [INPUT] with -e/-f. A positional script runs in argv order.
+    #[arg(value_name = "FILE", num_args = 0..=2)]
+    pub files: Vec<PathBuf>,
+    /// Execute an inline rule or a multi-stage script. Repeat -e and -f in order.
+    #[arg(
+        short = 'e',
+        long = "rule",
+        visible_alias = "eval",
+        allow_hyphen_values = true,
+        value_name = "RULE"
+    )]
+    pub rules: Vec<String>,
+    /// Execute a script file, or - for script source on stdin.
+    #[arg(
+        short = 'f',
+        long = "script",
+        visible_alias = "then",
+        value_name = "SCRIPT"
+    )]
+    pub scripts: Vec<PathBuf>,
+    /// Address of file offset zero for relocation emission.
+    #[arg(long, value_parser = number, value_name = "ADDRESS")]
+    pub base: Option<u64>,
+    /// Bind a relocation symbol to its coordinate. Repeatable.
+    #[arg(long = "symbol", value_name = "NAMESPACE:NAME=ADDRESS")]
+    pub symbols: Vec<String>,
+    #[arg(skip)]
+    pub ordered: Vec<RuleInput>,
+    #[command(flatten)]
+    pub options: RewriteOptions,
+    #[command(flatten)]
+    pub language: Language,
+}
+
+#[derive(Clone, Debug)]
+pub enum RuleInput {
+    Inline(String),
+    File(PathBuf),
+}
+
+#[derive(Clone, Debug)]
+pub enum SearchInput {
+    Default(String),
+    Literal(String),
+    Regex(String),
+    Structural(String),
+    File(PathBuf),
+}
+
+/// Clap groups values by option. Restore argv order for ties and sequential rules.
+fn add_indexed<T, V>(
+    inputs: &mut Vec<(usize, T)>,
+    matches: &clap::ArgMatches,
+    id: &str,
+    values: &mut Vec<V>,
+    wrap: fn(V) -> T,
+) {
+    inputs.extend(
+        matches
+            .indices_of(id)
+            .into_iter()
+            .flatten()
+            .zip(values.drain(..).map(wrap)),
+    );
+}
+
+fn in_order<T>(mut inputs: Vec<(usize, T)>) -> Vec<T> {
+    inputs.sort_unstable_by_key(|(index, _)| *index);
+    inputs.into_iter().map(|(_, value)| value).collect()
+}
+
+impl Search {
+    pub fn order_inputs(&mut self, matches: &clap::ArgMatches) {
+        let mut inputs = Vec::new();
+        add_indexed(
+            &mut inputs,
+            matches,
+            "expression",
+            &mut self.expression,
+            SearchInput::Default,
+        );
+        add_indexed(
+            &mut inputs,
+            matches,
+            "pattern_file",
+            &mut self.pattern_file,
+            SearchInput::File,
+        );
+        add_indexed(
+            &mut inputs,
+            matches,
+            "literal",
+            &mut self.literal,
+            SearchInput::Literal,
+        );
+        add_indexed(
+            &mut inputs,
+            matches,
+            "byte_regex",
+            &mut self.byte_regex,
+            SearchInput::Regex,
+        );
+        add_indexed(
+            &mut inputs,
+            matches,
+            "structural",
+            &mut self.structural,
+            SearchInput::Structural,
+        );
+        self.ordered = in_order(inputs);
+    }
+}
+
+impl Run {
+    pub fn order_inputs(&mut self, matches: &clap::ArgMatches) {
+        let mut inputs = Vec::new();
+        add_indexed(
+            &mut inputs,
+            matches,
+            "rules",
+            &mut self.rules,
+            RuleInput::Inline,
+        );
+        add_indexed(
+            &mut inputs,
+            matches,
+            "scripts",
+            &mut self.scripts,
+            RuleInput::File,
+        );
+        if (self.files.len() == 2 || inputs.is_empty())
+            && let Some(index) = matches.indices_of("files").and_then(|mut i| i.next())
+        {
+            inputs.push((index, RuleInput::File(self.files.remove(0))));
+        }
+        self.ordered = in_order(inputs);
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum SourceKind {
+    Rule,
+    Pattern,
+    Library,
+}
+
+#[derive(Args)]
+pub struct SourceCommand {
+    /// Interpret rules or patterns as bare assembly sequences.
+    #[arg(long)]
+    pub asm: bool,
+    #[command(flatten)]
+    pub source: SourceArgs,
+    #[command(flatten)]
+    pub language: Language,
+}
+
+#[derive(Args)]
+pub struct SourceArgs {
+    /// Carve source file, or - for stdin.
+    #[arg(required_unless_present = "expression", conflicts_with = "expression")]
+    pub source: Option<PathBuf>,
+    /// Use inline source.
+    #[arg(short = 'e', long, value_name = "SOURCE", allow_hyphen_values = true)]
+    pub expression: Option<String>,
+    /// Select the Carve source form.
+    #[arg(long, value_enum, default_value = "rule")]
+    pub kind: SourceKind,
+}
+
+pub fn number(text: &str) -> Result<u64, String> {
+    let parsed = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => text.parse(),
+    };
+    parsed
+        .map_err(|_| format!("expected a nonnegative decimal or hexadecimal number, got '{text}'"))
+}
+
+fn columns(value: &str) -> Result<usize, String> {
+    value
+        .parse()
+        .ok()
+        .filter(|cols| (1..=4096).contains(cols))
+        .ok_or_else(|| "columns must be between 1 and 4096".to_owned())
+}
+
+fn positive_number(value: &str) -> Result<u64, String> {
+    number(value).and_then(|n| {
+        if n > 0 {
+            Ok(n)
+        } else {
+            Err("alignment must be positive".into())
+        }
+    })
+}

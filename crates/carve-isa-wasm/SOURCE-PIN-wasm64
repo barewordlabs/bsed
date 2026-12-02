@@ -1,0 +1,8 @@
+mkasm generated codec
+
+Module: github.com/bryanmatteson/mkasm
+Revision: a2711945d5ea74224fdb791ac876a02229f0a5a8
+Schema: 1
+Target: wasm64
+Surface: template
+Input: pkg/wasm/testdata/wasm-opcodes.json

@@ -1,0 +1,115 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/carve-lang",
+    "crates/carve-isa-amdgpu",
+    "crates/carve-isa-arc",
+    "crates/carve-isa-arc32",
+    "crates/carve-isa-arc32-tables",
+    "crates/carve-isa-arc32be",
+    "crates/carve-isa-arc32be-tables",
+    "crates/carve-isa-arm64",
+    "crates/carve-isa-avr",
+    "crates/carve-isa-ebc",
+    "crates/carve-isa-ebpf",
+    "crates/carve-isa-hexagon",
+    "crates/carve-isa-loongarch",
+    "crates/carve-isa-mcs51",
+    "crates/carve-isa-mips",
+    "crates/carve-isa-mos6502",
+    "crates/carve-isa-msp430",
+    "crates/carve-isa-pic",
+    "crates/carve-isa-powerpc",
+    "crates/carve-isa-riscv",
+    "crates/carve-isa-sparc",
+    "crates/carve-isa-systemz",
+    "crates/carve-isa-tricore",
+    "crates/carve-isa-v850",
+    "crates/carve-isa-w65c816",
+    "crates/carve-isa-wasm",
+    "crates/carve-isa-x86",
+    "crates/carve-isa-xtensa",
+    "crates/carve-isa-z80",
+    "crates/carve-isa",
+    "crates/carve-cli",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.94"
+license = "Apache-2.0"
+repository = "https://github.com/barewordlabs/carve"
+homepage = "https://barewordlabs.com/product/patching/"
+
+[workspace.dependencies]
+anyhow = "1"
+bytes = "1"
+carve-isa = { path = "crates/carve-isa", version = "1.0.0" }
+carve-isa-amdgpu = { path = "crates/carve-isa-amdgpu", version = "1.0.0" }
+carve-isa-arc = { path = "crates/carve-isa-arc", version = "1.0.0" }
+carve-isa-arc32 = { path = "crates/carve-isa-arc32", version = "1.0.0" }
+carve-isa-arc32-tables = { path = "crates/carve-isa-arc32-tables", version = "1.0.0" }
+carve-isa-arc32be = { path = "crates/carve-isa-arc32be", version = "1.0.0" }
+carve-isa-arc32be-tables = { path = "crates/carve-isa-arc32be-tables", version = "1.0.0" }
+carve-isa-arm64 = { path = "crates/carve-isa-arm64", version = "1.0.0" }
+carve-isa-avr = { path = "crates/carve-isa-avr", version = "1.0.0" }
+carve-isa-ebc = { path = "crates/carve-isa-ebc", version = "1.0.0" }
+carve-isa-ebpf = { path = "crates/carve-isa-ebpf", version = "1.0.0" }
+carve-isa-hexagon = { path = "crates/carve-isa-hexagon", version = "1.0.0" }
+carve-isa-loongarch = { path = "crates/carve-isa-loongarch", version = "1.0.0" }
+carve-isa-mcs51 = { path = "crates/carve-isa-mcs51", version = "1.0.0" }
+carve-isa-mips = { path = "crates/carve-isa-mips", version = "1.0.0" }
+carve-isa-mos6502 = { path = "crates/carve-isa-mos6502", version = "1.0.0" }
+carve-isa-msp430 = { path = "crates/carve-isa-msp430", version = "1.0.0" }
+carve-isa-pic = { path = "crates/carve-isa-pic", version = "1.0.0" }
+carve-isa-powerpc = { path = "crates/carve-isa-powerpc", version = "1.0.0" }
+carve-isa-riscv = { path = "crates/carve-isa-riscv", version = "1.0.0" }
+carve-isa-sparc = { path = "crates/carve-isa-sparc", version = "1.0.0" }
+carve-isa-systemz = { path = "crates/carve-isa-systemz", version = "1.0.0" }
+carve-isa-tricore = { path = "crates/carve-isa-tricore", version = "1.0.0" }
+carve-isa-v850 = { path = "crates/carve-isa-v850", version = "1.0.0" }
+carve-isa-w65c816 = { path = "crates/carve-isa-w65c816", version = "1.0.0" }
+carve-isa-wasm = { path = "crates/carve-isa-wasm", version = "1.0.0" }
+carve-isa-x86 = { path = "crates/carve-isa-x86", version = "1.0.0" }
+carve-isa-xtensa = { path = "crates/carve-isa-xtensa", version = "1.0.0" }
+carve-isa-z80 = { path = "crates/carve-isa-z80", version = "1.0.0" }
+carve-lang = { path = "crates/carve-lang", version = "1.0.0" }
+clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
+criterion = "0.8.2"
+hex = "0.4"
+ignore = "0.4"
+im = { version = "15.1.0", default-features = false }
+leb128fmt = { version = "=0.1.0", default-features = false }
+lzma-rust2 = { version = "=0.15.7", default-features = false, features = ["std"] }
+memchr = "2"
+object = { version = "0.40.0", default-features = false, features = ["read", "write", "elf", "std", "compression"] }
+proptest = "1.8.0"
+regex = "1"
+rustix = { version = "1.1.4", features = ["fs", "pipe", "process", "time"] }
+schemars = { version = "1", features = ["chrono04", "derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11.0"
+similar = { version = "2.7", default-features = false }
+tempfile = "3"
+thiserror = "2"
+
+[workspace.lints.rust]
+missing_docs = "allow"
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all                     = { level = "warn", priority = -1 }
+large_enum_variant      = "allow"
+missing_errors_doc      = "allow"
+missing_panics_doc      = "allow"
+module_name_repetitions = "allow"
+must_use_candidate      = "allow"
+result_large_err        = "allow"
+too_many_arguments      = "allow"
+type_complexity         = "allow"
+
+[profile.release]
+strip = "symbols"

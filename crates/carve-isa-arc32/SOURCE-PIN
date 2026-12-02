@@ -1,0 +1,8 @@
+mkasm generated codec
+
+Module: github.com/bryanmatteson/mkasm
+Revision: aeebce80c1600fa5e15391ea57f7241c0f5dfb72
+Schema: 1
+Target: arc32-sleigh
+Surface: template
+Input: pkg/ghidra/data/languages/arc.json.gz

@@ -1,0 +1,601 @@
+//! File-backed execution of a single compiled rule. All matching coordinates
+//! refer to the original input. Emission advances a separate output cursor.
+use std::{collections::BTreeMap, fs::File, io, ops::Range};
+
+use super::{CompiledRulePlan, RuleBindingValue, TargetFacts};
+use crate::{
+    BindingValue, CandidateEvidence, Cardinality, CarveError, CarveWorkCharge, CompiledRule,
+    GuardedRewriteError, MatchNoneEvidence, Runtime, State, WidthPolicy, add_external, emit,
+    guarded_rewriting::select_arm,
+    pattern_library::ScanLayout,
+    scan_filter::StartFilter,
+    syntax::{Atom, Emission, Repetition, RuleBody},
+};
+
+mod boundaries;
+mod input;
+mod states;
+pub(crate) use boundaries::Boundaries;
+pub(crate) use input::{FileCaptures, FileInput, FileSpan, read_error};
+pub(crate) use states::{Priority, States};
+
+/// One consecutive piece of the rewritten file. Input ranges are logical
+/// offsets relative to the supplied file origin; byte slices live for the callback.
+pub enum RewritePiece<'a> {
+    Input(Range<u64>),
+    Bytes(&'a [u8]),
+    /// Repeated consecutive fixed replacements.
+    Repeat(&'a [u8], u64),
+}
+
+/// A completed emission in this stage's input and output coordinates. A batch
+/// groups adjacent matches of uniform input width and uniform output width.
+pub struct RewriteBatch {
+    pub input: Range<u64>,
+    pub output: Range<u64>,
+    pub count: u64,
+    pub arm: Option<u64>,
+}
+
+/// Parameters of a file rewrite. The receiver of its pieces must stage them
+/// until the entire scan and its cardinality and overlap checks succeed.
+pub struct FileRewrite<'a> {
+    pub rule: &'a CompiledRule,
+    pub expected: Cardinality,
+    pub width: WidthPolicy,
+    pub parameters: &'a BTreeMap<String, RuleBindingValue>,
+    pub target: Option<&'a TargetFacts>,
+    pub code_start: Option<u64>,
+    pub resolver: Option<&'a dyn crate::relocation::RelocationResolver>,
+}
+
+impl FileRewrite<'_> {
+    pub fn write(
+        &self,
+        file: File,
+        origin: u64,
+        length: u64,
+        range: Range<u64>,
+        output: impl FnMut(RewritePiece<'_>) -> io::Result<()>,
+    ) -> Result<(), GuardedRewriteError> {
+        self.write_observed(file, origin, length, range, 0, output, |_| Ok(()))
+            .map(|_| ())
+    }
+
+    /// Report source and replacement ranges as soon as they have been emitted.
+    /// Both callbacks are provisional until the complete rule succeeds.
+    pub fn write_observed(
+        &self,
+        file: File,
+        origin: u64,
+        length: u64,
+        range: Range<u64>,
+        relocation_base: u64,
+        mut output: impl FnMut(RewritePiece<'_>) -> io::Result<()>,
+        mut matched: impl FnMut(RewriteBatch) -> io::Result<()>,
+    ) -> Result<u64, GuardedRewriteError> {
+        let compiled = self.rule;
+        if compiled.owner != self.expected.owner() {
+            return Err(CarveError::ForeignEngine.into());
+        }
+        compiled.validate_bindings(self.parameters, self.target)?;
+        if range.end > length || range.start > range.end || origin.checked_add(length).is_none() {
+            return Err(CarveError::Range.into());
+        }
+        let len = usize::try_from(length).map_err(|_| CarveError::Range)?;
+        let input = FileInput::new(file, origin, len);
+        let range = range.start as usize..range.end as usize;
+        let layout = ScanLayout::default();
+        let rule = &compiled.rule;
+        let expressions = match &compiled.expressions {
+            CompiledRulePlan::Emission(plan)
+            | CompiledRulePlan::Relocation {
+                expressions: plan, ..
+            } => plan,
+            CompiledRulePlan::Guarded(plan) => &plan.base,
+        };
+        let bindings = self
+            .parameters
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_matcher_binding()))
+            .collect();
+        let limits = compiled.limits.resolved_for(
+            range.len() as u64,
+            crate::scan_filter::pattern_weight(&rule.pattern, &compiled.library, range.len()),
+        );
+        for (name, required, configured) in [
+            ("input_bytes", length, limits.input_bytes),
+            ("scan_bytes", range.len() as u64, limits.scan_bytes),
+        ] {
+            if required > configured {
+                return Err(CarveError::ResourceLimit {
+                    name,
+                    required,
+                    configured,
+                }
+                .into());
+            }
+        }
+        if let RuleBody::Guarded { arms } = &rule.body
+            && arms.len() as u64 > limits.guarded_arms
+        {
+            return Err(CarveError::ResourceLimit {
+                name: "guarded_arms",
+                required: arms.len() as u64,
+                configured: limits.guarded_arms,
+            }
+            .into());
+        }
+        let boundaries = self
+            .code_start
+            .map(|anchor| {
+                let arch = compiled.schema.assembly_arch().ok_or_else(|| {
+                    CarveError::Evaluation("missing instruction architecture".into())
+                })?;
+                Boundaries::build(&input, arch, anchor, range.clone())
+            })
+            .transpose()?;
+        let mut runtime = Runtime {
+            layout: &layout,
+            library: &compiled.library,
+            expressions,
+            file: Some(&input),
+            input: &[],
+            boundary_file: boundaries.as_ref(),
+            region_start: range.start,
+            region_end: range.end,
+            limits,
+            charge: CarveWorkCharge::default(),
+            target: self.target,
+            schema: Some(&compiled.schema),
+        };
+        let mut scan = Starts::new(&input, &rule.pattern, &compiled.library, range.clone());
+        let (mut previous, mut output_end, mut count) = (0..0u64, 0u64, 0u64);
+        let (mut overlap, mut emission_error, mut digest) = (None, None, None);
+        let mut guard_evaluations = 0;
+        let alignment = crate::pattern_library::start_alignment(&rule.pattern);
+        let fixed = match rule.pattern.alternatives.as_slice() {
+            [seq] if rule.predicate.is_none() => match seq.as_slice() {
+                [term] if term.capture.is_none() && term.repetition == Repetition::Once => {
+                    match &term.atom {
+                        Atom::Bytes(atoms) => Some(atoms.as_slice()),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let repeated = match (&rule.body, fixed, self.code_start) {
+            (RuleBody::Emission { emission }, Some([atom]), None) => match emission.as_slice() {
+                [Emission::Bytes(bytes)] => Some((*atom, bytes.as_slice())),
+                [] => Some((*atom, &[][..])),
+                _ => None,
+            },
+            _ => None,
+        };
+        while let Some(at) = scan.next()? {
+            if !at.is_multiple_of(alignment) || !runtime.admits(at)? {
+                continue;
+            }
+            let (state, amount) = if let Some(atoms) = fixed {
+                if atoms.len() > range.end - at
+                    || !input.bytes(at, atoms.len(), |b| {
+                        crate::match_bytes(atoms, b, 0, b.len())
+                    })?
+                {
+                    continue;
+                }
+                let amount = if let Some((atom, _)) = repeated {
+                    scan.run(at, atom)?
+                } else {
+                    1
+                };
+                runtime.add("matcher_steps", amount.saturating_mul(2))?;
+                runtime.add("candidates", amount)?;
+                runtime.add("items", amount)?;
+                (State::at(at + atoms.len()), amount)
+            } else {
+                input.histories.reset();
+                let Some(state) = runtime.candidate(rule, at, &bindings)? else {
+                    continue;
+                };
+                (state, 1)
+            };
+            count = count.checked_add(amount).ok_or(CarveError::Range)?;
+            let end = (state.cursor as u64)
+                .checked_add(amount - 1)
+                .ok_or(CarveError::Range)?;
+            let candidate = at as u64..end;
+            if candidate.start < previous.end && overlap.is_none() {
+                overlap = Some(CarveError::EditOverlap {
+                    first_start: previous.start,
+                    first_end: previous.end,
+                    second_start: candidate.start,
+                    second_end: candidate.end,
+                });
+            }
+            if overlap.is_none() && emission_error.is_none() {
+                let result = (|| {
+                    let output_start = output_end
+                        .checked_add(candidate.start - previous.end)
+                        .ok_or(CarveError::Range)?;
+                    if previous.end < candidate.start {
+                        output(RewritePiece::Input(previous.end..candidate.start))
+                            .map_err(read_error)?;
+                    }
+                    let (after, arm) = if let Some((_, bytes)) = repeated {
+                        let width = bytes.len() as u64;
+                        if self.width == WidthPolicy::Preserve && width != 1 {
+                            return Err(CarveError::ReplacementSize {
+                                start: at as u64,
+                                expected: 1,
+                                actual: width,
+                            }
+                            .into());
+                        }
+                        let n = width.checked_mul(amount).ok_or(CarveError::Range)?;
+                        add_external(
+                            &mut runtime.charge.emitted_bytes,
+                            limits.emitted_bytes,
+                            "emitted_bytes",
+                            n,
+                        )?;
+                        add_external(
+                            &mut runtime.charge.output_growth_bytes,
+                            limits.output_growth_bytes,
+                            "output_growth_bytes",
+                            n.saturating_sub(amount),
+                        )?;
+                        output(RewritePiece::Repeat(bytes, amount)).map_err(read_error)?;
+                        (n, None)
+                    } else {
+                        self.emit_candidate(
+                            &state,
+                            candidate.clone(),
+                            output_start,
+                            relocation_base,
+                            &mut runtime,
+                            &bindings,
+                            &input,
+                            &mut digest,
+                            &mut guard_evaluations,
+                            &mut output,
+                        )?
+                    };
+                    output_end = output_start.checked_add(after).ok_or(CarveError::Range)?;
+                    matched(RewriteBatch {
+                        input: candidate.clone(),
+                        output: output_start..output_end,
+                        count: amount,
+                        arm,
+                    })
+                    .map_err(read_error)?;
+                    Ok(())
+                })();
+                emission_error = result.err();
+            }
+            previous = candidate;
+        }
+        if !self.expected.admits(count) {
+            let minimum = self.expected.minimum();
+            let maximum = self.expected.maximum();
+            return Err(if count == 0 {
+                CarveError::MatchNone {
+                    minimum,
+                    maximum,
+                    evidence: Box::new(MatchNoneEvidence {
+                        region_start: range.start as u64,
+                        region_end: range.end as u64,
+                        partials: vec![],
+                        first_terms: vec![],
+                        scanned_boundaries: 0,
+                        total_boundaries: (range.len() as u64).saturating_add(1),
+                        nearest_fixed_run: None,
+                    }),
+                }
+            } else {
+                CarveError::CardinalityMismatch {
+                    minimum,
+                    maximum,
+                    actual: count,
+                    evidence: Box::new(CandidateEvidence {
+                        region_start: range.start as u64,
+                        region_end: range.end as u64,
+                        total: count,
+                        ..Default::default()
+                    }),
+                }
+            }
+            .into());
+        }
+        if let Some(e) = overlap {
+            return Err(e.into());
+        }
+        if let Some(e) = emission_error {
+            return Err(e);
+        }
+        output_end
+            .checked_add(length - previous.end)
+            .ok_or(CarveError::Range)?;
+        if previous.end < length {
+            output(RewritePiece::Input(previous.end..length)).map_err(read_error)?;
+        }
+        Ok(count)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_candidate(
+        &self,
+        state: &State,
+        candidate: Range<u64>,
+        at: u64,
+        relocation_base: u64,
+        runtime: &mut Runtime<'_>,
+        bindings: &BTreeMap<String, BindingValue>,
+        input: &FileInput,
+        digest: &mut Option<String>,
+        guard_evaluations: &mut u64,
+        output: &mut impl FnMut(RewritePiece<'_>) -> io::Result<()>,
+    ) -> Result<(u64, Option<u64>), GuardedRewriteError> {
+        let rule = self.rule;
+        let region = runtime.region_for(state);
+        let original = candidate.end - candidate.start;
+        let mut n = 0u64;
+        let mut emission = None;
+        let mut arm = None;
+        match (&rule.rule.body, &rule.expressions) {
+            (RuleBody::Emission { emission: items }, CompiledRulePlan::Emission(plan)) => {
+                emission = Some((items, plan))
+            }
+            (RuleBody::Guarded { arms }, CompiledRulePlan::Guarded(plan)) => {
+                let index = select_arm(
+                    candidate.start,
+                    &state.captures,
+                    bindings,
+                    region,
+                    self.target,
+                    Some(&rule.schema),
+                    plan,
+                    guard_evaluations,
+                    runtime.limits,
+                )?;
+                arm = Some(index as u64);
+                emission = Some((&arms[index].emission, &plan.arms[index]));
+            }
+            (_, CompiledRulePlan::Relocation { program, .. }) => {
+                if digest.is_none() {
+                    use sha2::{Digest, Sha256};
+                    let mut hasher = Sha256::new();
+                    use std::io::Read;
+                    let mut reader = input.reader(0..input.len);
+                    let mut chunk = vec![0; input::BLOCK];
+                    loop {
+                        let n = reader.read(&mut chunk).map_err(read_error)?;
+                        if n == 0 {
+                            break;
+                        }
+                        hasher.update(&chunk[..n]);
+                    }
+                    *digest = Some(hex::encode(hasher.finalize()));
+                }
+                let relocated = program
+                    .emit(
+                        digest.as_ref().unwrap(),
+                        relocation_base.checked_add(at).ok_or(CarveError::Range)?,
+                        self.resolver,
+                    )
+                    .map_err(|e| CarveError::Relocation {
+                        error: Box::new(e),
+                        location: None,
+                    })?;
+                n = relocated.bytes.len() as u64;
+                output(RewritePiece::Bytes(&relocated.bytes)).map_err(read_error)?;
+            }
+            _ => return Err(CarveError::Range.into()),
+        }
+        if let Some((items, plan)) = emission {
+            for item in items {
+                let length = if let Emission::Capture(name) = item
+                    && let Some(span) = state
+                        .file_captures
+                        .bytes
+                        .get(name.strip_suffix(".bytes").unwrap_or(name))
+                {
+                    let start = span.at - input.origin;
+                    output(RewritePiece::Input(start..start + span.len as u64))
+                        .map_err(read_error)?;
+                    span.len as u64
+                } else if let Emission::Bytes(bytes) = item {
+                    output(RewritePiece::Bytes(bytes)).map_err(read_error)?;
+                    bytes.len() as u64
+                } else {
+                    let bytes = emit(
+                        std::slice::from_ref(item),
+                        &state.captures,
+                        bindings,
+                        region,
+                        at.checked_add(n).ok_or(CarveError::Range)?,
+                        self.target,
+                        Some(&rule.schema),
+                        plan,
+                    )?;
+                    output(RewritePiece::Bytes(&bytes)).map_err(read_error)?;
+                    bytes.len() as u64
+                };
+                n = n.checked_add(length).ok_or(CarveError::Range)?;
+            }
+            if self.width == WidthPolicy::Preserve
+                && n < original
+                && let Some(arch) = items.iter().find_map(|item| match item {
+                    Emission::Assembly { architecture, .. } => Some(architecture),
+                    _ => None,
+                })
+            {
+                // A multiple of both A64's 4 bytes and x86's longest canonical NOP.
+                const FILL_BLOCK: usize = 36 * 1024;
+                let remaining = original - n;
+                let block =
+                    crate::canonical_nop_fill(arch, remaining.min(FILL_BLOCK as u64) as usize)?;
+                let mut left = remaining;
+                while left >= block.len() as u64 {
+                    output(RewritePiece::Bytes(&block)).map_err(read_error)?;
+                    left -= block.len() as u64;
+                }
+                if left > 0 {
+                    output(RewritePiece::Bytes(&crate::canonical_nop_fill(
+                        arch,
+                        left as usize,
+                    )?))
+                    .map_err(read_error)?;
+                }
+                n = original;
+            }
+        }
+        add_external(
+            &mut runtime.charge.emitted_bytes,
+            runtime.limits.emitted_bytes,
+            "emitted_bytes",
+            n,
+        )?;
+        add_external(
+            &mut runtime.charge.output_growth_bytes,
+            runtime.limits.output_growth_bytes,
+            "output_growth_bytes",
+            n.saturating_sub(original),
+        )?;
+        if self.width == WidthPolicy::Preserve && n != original {
+            return Err(CarveError::ReplacementSize {
+                start: candidate.start,
+                expected: original,
+                actual: n,
+            }
+            .into());
+        }
+        Ok((n, arm))
+    }
+}
+
+struct Starts<'a> {
+    input: &'a FileInput,
+    filter: StartFilter,
+    cursor: usize,
+    end: usize,
+    extent: Range<usize>,
+    halo: Option<usize>,
+    anchored: bool,
+    done: bool,
+    allocated: Range<usize>,
+}
+impl<'a> Starts<'a> {
+    fn new(
+        input: &'a FileInput,
+        pattern: &crate::syntax::Pattern,
+        library: &crate::PatternLibrary,
+        range: Range<usize>,
+    ) -> Self {
+        let filter = StartFilter::of(pattern, library);
+        let halo = if filter.first_in_block(&[0]).is_none() {
+            Some(0)
+        } else {
+            pattern
+                .alternatives
+                .iter()
+                .map(|seq| {
+                    let first = seq.first()?;
+                    if first.repetition != Repetition::Once {
+                        return None;
+                    }
+                    match &first.atom {
+                        Atom::Bytes(atoms) => atoms.iter().position(|a| !a.matches(0)),
+                        Atom::Assembly {
+                            program: Some(p), ..
+                        } if !p.could_match(&[0; 64], 0) => Some(63),
+                        _ => None,
+                    }
+                })
+                .collect::<Option<Vec<_>>>()
+                .and_then(|halos| halos.into_iter().max())
+        };
+        let anchored = pattern.alternatives.iter().all(|s| {
+            s.first().is_some_and(|t| {
+                matches!(t.atom, Atom::AnchorStart) && matches!(t.repetition, Repetition::Once)
+            })
+        });
+        Self {
+            input,
+            filter,
+            cursor: range.start,
+            end: range.end,
+            extent: 0..0,
+            halo,
+            anchored,
+            done: false,
+            allocated: 0..0,
+        }
+    }
+    // Consecutive matches of one byte are disjoint and can share one emission.
+    fn run(&mut self, at: usize, atom: crate::syntax::ByteAtom) -> Result<u64, CarveError> {
+        let end = if atom.matches(0) {
+            if at >= self.allocated.end {
+                self.allocated = self
+                    .input
+                    .extent(at..self.end)?
+                    .unwrap_or(self.end..self.end);
+            }
+            if at < self.allocated.start {
+                self.allocated.start
+            } else {
+                self.allocated
+                    .end
+                    .min(at.saturating_add(input::BLOCK - at % input::BLOCK))
+            }
+        } else {
+            self.end
+                .min(at.saturating_add(input::BLOCK - at % input::BLOCK))
+        };
+        self.cursor = if at < self.allocated.start && atom.matches(0) {
+            end
+        } else {
+            at + self.input.bytes(at, end - at, |b| {
+                b.iter().position(|v| !atom.matches(*v)).unwrap_or(b.len())
+            })?
+        };
+        Ok((self.cursor - at) as u64)
+    }
+    fn next(&mut self) -> Result<Option<usize>, CarveError> {
+        if self.done {
+            return Ok(None);
+        }
+        if self.anchored {
+            self.done = true;
+            return Ok(Some(self.cursor));
+        }
+        while self.cursor < self.end {
+            if self.cursor >= self.extent.end {
+                self.extent = if let Some(halo) = self.halo {
+                    let Some(r) = self.input.extent(self.cursor..self.end)? else {
+                        self.cursor = self.end;
+                        break;
+                    };
+                    self.cursor = self.cursor.max(r.start.saturating_sub(halo));
+                    self.cursor..r.end
+                } else {
+                    self.cursor..self.end
+                };
+            }
+            // Use stable page boundaries so repeated small hits reuse the cached page.
+            let n = (self.extent.end - self.cursor).min(input::BLOCK - self.cursor % input::BLOCK);
+            let next = self
+                .input
+                .bytes(self.cursor, n, |b| self.filter.first_in_block(b))?;
+            if let Some(delta) = next {
+                self.cursor += delta + 1;
+                return Ok(Some(self.cursor - 1));
+            }
+            self.cursor += n;
+        }
+        self.done = true;
+        Ok(self.filter.accepts_eof().then_some(self.end))
+    }
+}

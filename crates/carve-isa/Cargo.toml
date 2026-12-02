@@ -1,0 +1,98 @@
+[package]
+name = "carve-isa"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = ["crates-io"]
+description = "Open-source multi-ISA assembly backend for Carve (24 processor families via mkasm template codecs)"
+keywords = ["assembly", "disassembly", "binary", "pattern", "carve"]
+categories = ["encoding", "parser-implementations", "development-tools"]
+
+[lib]
+name = "carve_isa"
+path = "src/lib.rs"
+
+[features]
+default = [
+    "amdgpu",
+    "arc",
+    "arm64",
+    "avr",
+    "ebc",
+    "ebpf",
+    "hexagon",
+    "loongarch",
+    "mcs51",
+    "mips",
+    "mos6502",
+    "msp430",
+    "pic",
+    "powerpc",
+    "riscv",
+    "sparc",
+    "systemz",
+    "tricore",
+    "v850",
+    "w65c816",
+    "wasm",
+    "x86",
+    "xtensa",
+    "z80",
+]
+amdgpu = ["dep:carve-isa-amdgpu"]
+arc = ["dep:carve-isa-arc"]
+arm64 = ["dep:carve-isa-arm64"]
+avr = ["dep:carve-isa-avr"]
+ebc = ["dep:carve-isa-ebc"]
+ebpf = ["dep:carve-isa-ebpf"]
+hexagon = ["dep:carve-isa-hexagon"]
+loongarch = ["dep:carve-isa-loongarch"]
+mcs51 = ["dep:carve-isa-mcs51"]
+mips = ["dep:carve-isa-mips"]
+mos6502 = ["dep:carve-isa-mos6502"]
+msp430 = ["dep:carve-isa-msp430"]
+pic = ["dep:carve-isa-pic"]
+powerpc = ["dep:carve-isa-powerpc"]
+riscv = ["dep:carve-isa-riscv"]
+sparc = ["dep:carve-isa-sparc"]
+systemz = ["dep:carve-isa-systemz"]
+tricore = ["dep:carve-isa-tricore"]
+v850 = ["dep:carve-isa-v850"]
+w65c816 = ["dep:carve-isa-w65c816"]
+wasm = ["dep:carve-isa-wasm"]
+x86 = ["dep:carve-isa-x86"]
+xtensa = ["dep:carve-isa-xtensa"]
+z80 = ["dep:carve-isa-z80"]
+
+[dependencies]
+carve-isa-amdgpu = { workspace = true, optional = true }
+carve-isa-arc = { workspace = true, optional = true }
+carve-isa-arm64 = { workspace = true, optional = true }
+carve-isa-avr = { workspace = true, optional = true }
+carve-isa-ebc = { workspace = true, optional = true }
+carve-isa-ebpf = { workspace = true, optional = true }
+carve-isa-hexagon = { workspace = true, optional = true }
+carve-isa-loongarch = { workspace = true, optional = true }
+carve-isa-mcs51 = { workspace = true, optional = true }
+carve-isa-mips = { workspace = true, optional = true }
+carve-isa-mos6502 = { workspace = true, optional = true }
+carve-isa-msp430 = { workspace = true, optional = true }
+carve-isa-pic = { workspace = true, optional = true }
+carve-isa-powerpc = { workspace = true, optional = true }
+carve-isa-riscv = { workspace = true, optional = true }
+carve-isa-sparc = { workspace = true, optional = true }
+carve-isa-systemz = { workspace = true, optional = true }
+carve-isa-tricore = { workspace = true, optional = true }
+carve-isa-v850 = { workspace = true, optional = true }
+carve-isa-w65c816 = { workspace = true, optional = true }
+carve-isa-wasm = { workspace = true, optional = true }
+carve-isa-x86 = { workspace = true, optional = true }
+carve-isa-xtensa = { workspace = true, optional = true }
+carve-isa-z80 = { workspace = true, optional = true }
+carve-lang.workspace = true
+
+[lints]
+workspace = true

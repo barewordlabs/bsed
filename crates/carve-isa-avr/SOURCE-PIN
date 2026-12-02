@@ -1,0 +1,8 @@
+mkasm generated codec
+
+Module: github.com/bryanmatteson/mkasm
+Revision: a2711945d5ea74224fdb791ac876a02229f0a5a8
+Schema: 1
+Target: avr
+Surface: template
+Input: pkg/avr/testdata/llvm-22.1.8-avr.json.gz

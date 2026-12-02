@@ -1,0 +1,52 @@
+Xtensa core configuration tables (testdata/cores/*.json) are exported from
+Tensilica-generated configuration files. Each file below carries the
+Tensilica MIT notice that follows, with the copyright line shown. The QEMU
+files are taken individually: QEMU as a whole is GPL-licensed, but these
+generated files carry only the Tensilica MIT notice.
+
+  esp32: https://github.com/espressif/xtensa-overlays @ ef3bd5ed567e363e714d32402e73f2be99f03cfe
+    xtensa_esp32/binutils/bfd/xtensa-modules.c (458,345 bytes)
+    Copyright (c) 2003-2016 Tensilica Inc.
+  esp32s2: https://github.com/espressif/xtensa-overlays @ ef3bd5ed567e363e714d32402e73f2be99f03cfe
+    xtensa_esp32s2/binutils/bfd/xtensa-modules.c (282,283 bytes)
+    Customer ID=14525; Build=0x787b1; Copyright (c) 2003-2018 Tensilica Inc.
+  esp32s3: https://github.com/espressif/xtensa-overlays @ ef3bd5ed567e363e714d32402e73f2be99f03cfe
+    xtensa_esp32s3/binutils/bfd/xtensa-modules.c (1,312,521 bytes)
+    Customer ID=15128; Build=0x90f1f; Copyright (c) 2003-2021 Tensilica Inc.
+  esp8266: https://github.com/espressif/xtensa-overlays @ ef3bd5ed567e363e714d32402e73f2be99f03cfe
+    xtensa_esp8266/binutils/bfd/xtensa-modules.c (172,482 bytes)
+    Copyright (c) 2003-2010 Tensilica Inc.
+  dc233l: https://github.com/foss-xtensa/xtensa-overlay @ ef26a471d03e68dfb16ee19fce6de8abee9307e2
+    xtensa_D_233L_pif128_LC.tar.gz (100,712 bytes): binutils/bfd/xtensa-modules.c (383,195 bytes)
+    Copyright (c) 2003-2016 Tensilica Inc.
+  de233_fpu: https://github.com/qemu/qemu @ 07a10df87d170aabf4466d8f2f54e601065bdd8a
+    target/xtensa/core-de233_fpu/xtensa-modules.c.inc (502,470 bytes)
+    Copyright (c) 2003-2020 Tensilica Inc.
+  dsp3400: https://github.com/qemu/qemu @ 07a10df87d170aabf4466d8f2f54e601065bdd8a
+    target/xtensa/core-dsp3400/xtensa-modules.c.inc (3,270,224 bytes)
+    Copyright (c) 2003-2010 Tensilica Inc.
+  test_mmuhifi_c3: https://github.com/qemu/qemu @ 07a10df87d170aabf4466d8f2f54e601065bdd8a
+    target/xtensa/core-test_mmuhifi_c3/xtensa-modules.c.inc (944,649 bytes)
+    Copyright (c) 2003-2019 Tensilica Inc.
+  test_kc705_be: https://github.com/qemu/qemu @ 07a10df87d170aabf4466d8f2f54e601065bdd8a
+    target/xtensa/core-test_kc705_be/xtensa-modules.c.inc (1,183,764 bytes)
+    Copyright (c) 2003-2015 Tensilica Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

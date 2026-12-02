@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt -p carve-lang -p carve-isa -p carve-cli -- --check
+      - name: Test carve-lang
+        run: cargo test -p carve-lang --lib --test all
+      - name: Test carve-isa
+        run: cargo test -p carve-isa --lib
+      - name: Test carve-cli (with builtin-isa)
+        run: cargo test -p carve-cli --test all
+      - name: Check carve-cli without builtin-isa (embeddable mode)
+        run: cargo check -p carve-cli --no-default-features --lib
+      - name: Clippy
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo clippy -p carve-lang -p carve-isa -p carve-cli --all-targets -- -D warnings

@@ -1,0 +1,18 @@
+//! Command-line tests execute the standalone binary with real files and pipes.
+#[cfg(feature = "builtin-isa")]
+#[path = "builtin_isa.rs"]
+mod builtin_isa;
+#[path = "checked_workflows.rs"]
+mod checked_workflows;
+#[path = "cli.rs"]
+mod cli;
+#[path = "header_search.rs"]
+mod header_search;
+#[path = "offset_writes.rs"]
+mod offset_writes;
+#[path = "pattern_writes.rs"]
+mod pattern_writes;
+#[path = "run_bounded.rs"]
+mod run_bounded;
+#[path = "workflows.rs"]
+mod workflows;
