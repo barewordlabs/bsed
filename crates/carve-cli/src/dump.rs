@@ -248,7 +248,7 @@ fn decode_rows(
                         && group.bytes().all(|b| matches!(b, b'0' | b'1')),
                     "line {number}: invalid bit group '{group}'"
                 );
-                for byte in group.as_bytes().chunks_exact(8) {
+                for byte in group.as_bytes().as_chunks::<8>().0 {
                     row.push(byte.iter().fold(0, |value, b| (value << 1) | (b - b'0')));
                 }
             } else {

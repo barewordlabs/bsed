@@ -1507,7 +1507,7 @@ pub(super) fn lex_literal_bytes(
     if !compact.len().is_multiple_of(2) {
         return Ok(None);
     }
-    for pair in compact.as_bytes().chunks_exact(2) {
+    for pair in compact.as_bytes().as_chunks::<2>().0 {
         let pair = std::str::from_utf8(pair)
             .map_err(|_| CarveError::Evaluation("invalid byte literal".into()))?;
         bytes.push(

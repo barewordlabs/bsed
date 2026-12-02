@@ -11,8 +11,8 @@ pub(super) fn decode(input: &[u8], table: &[u8], size: usize) -> Option<Vec<u8>>
     }
     let (sizes, mut tail) = input.split_at_checked(STREAMS * 4)?;
     let mut streams = [b"".as_slice(); STREAMS];
-    for (stream, len) in streams.iter_mut().zip(sizes.chunks_exact(4)) {
-        let length = u32::from_le_bytes(len.try_into().ok()?) as usize;
+    for (stream, len) in streams.iter_mut().zip(sizes.as_chunks::<4>().0) {
+        let length = u32::from_le_bytes(*len) as usize;
         (*stream, tail) = tail.split_at_checked(length)?;
     }
     if !tail.is_empty() {

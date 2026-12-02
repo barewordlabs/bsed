@@ -31,8 +31,8 @@ impl HistoryStore {
         let at = file.seek(SeekFrom::End(0)).map_err(read_error)?;
         let mut record = [0; 8 * (HISTORY_BLOCK + 1)];
         record[..8].copy_from_slice(&previous.unwrap_or(u64::MAX).to_le_bytes());
-        for (word, value) in record[8..].chunks_exact_mut(8).zip(values) {
-            word.copy_from_slice(&value.to_le_bytes());
+        for (word, value) in record[8..].as_chunks_mut::<8>().0.iter_mut().zip(values) {
+            *word = value.to_le_bytes();
         }
         file.write_all(&record).map_err(read_error)?;
         Ok(at)
@@ -45,8 +45,10 @@ impl HistoryStore {
         let previous = u64::from_le_bytes(record[..8].try_into().unwrap());
         into.extend(
             record[8..]
-                .chunks_exact(8)
-                .map(|b| u64::from_le_bytes(b.try_into().unwrap())),
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|b| u64::from_le_bytes(*b)),
         );
         Ok((previous != u64::MAX).then_some(previous))
     }

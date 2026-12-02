@@ -86,7 +86,7 @@ pub(super) fn open(hex: Value, base: Value, fuel: &Cell<usize>) -> Result<Value,
         base.checked_add((hex.len() / 2) as u64)
             .ok_or_else(|| "cursor window exceeds UInt64".to_owned())?;
         let mut decoded = Vec::with_capacity(hex.len() / 2);
-        for pair in hex.as_bytes().chunks_exact(2) {
+        for pair in hex.as_bytes().as_chunks::<2>().0 {
             let digit = |value| {
                 (value as char)
                     .to_digit(16)

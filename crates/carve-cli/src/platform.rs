@@ -186,7 +186,7 @@ pub mod publish {
         #[cfg(unix)]
         file: File,
         #[cfg(not(unix))]
-        path: PathBuf,
+        path: std::path::PathBuf,
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]

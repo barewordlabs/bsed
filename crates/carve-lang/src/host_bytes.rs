@@ -619,8 +619,7 @@ impl HostBuiltin {
                 }
                 charge(fuel, data.len + data.len / 2)?;
                 let data = data.as_slice();
-                let units = data.chunks_exact(2).map(|pair| {
-                    let pair = [pair[0], pair[1]];
+                let units = data.as_chunks::<2>().0.iter().map(|&pair| {
                     if little_endian {
                         u16::from_le_bytes(pair)
                     } else {

@@ -80,7 +80,7 @@ impl InstructionOrder {
                 }
             }
             Self::BpfBigEndian => {
-                for slot in bytes.chunks_exact_mut(8) {
+                for slot in bytes.as_chunks_mut::<8>().0 {
                     slot[1] = slot[1].rotate_left(4);
                     slot[2..4].reverse();
                     slot[4..8].reverse();

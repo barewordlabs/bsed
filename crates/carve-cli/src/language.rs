@@ -264,7 +264,7 @@ pub fn pattern_arg(text: &str) -> Result<String> {
             token.len().is_multiple_of(2),
             "incomplete hex byte in '{token}'"
         );
-        for pair in token.as_bytes().chunks_exact(2) {
+        for pair in token.as_bytes().as_chunks::<2>().0 {
             // A nibble wildcard is CLI shorthand for a native Carve bit mask.
             if pair.contains(&b'?') && pair != b"??" {
                 result.push_str("0b");
