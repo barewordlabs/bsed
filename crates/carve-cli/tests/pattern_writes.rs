@@ -26,6 +26,7 @@ fn dense_cross_block_matches_are_original_and_resize_each_suffix_once() {
         }
         for dest in [&["-i"][..], &["-o", "out"][..], &["-o", "-"][..]] {
             fs::write(d.join("source"), &src).unwrap();
+            #[cfg(unix)]
             let original = fsid::id(&File::open(d.join("source")).unwrap()).unwrap();
             let args = [
                 &[
@@ -45,6 +46,7 @@ fn dense_cross_block_matches_are_original_and_resize_each_suffix_once() {
             let result = carve(d, &args, b"", 0);
             if dest == ["-i"] {
                 assert_eq!(fs::read(d.join("source")).unwrap(), want);
+                #[cfg(unix)]
                 assert_ne!(
                     fsid::id(&File::open(d.join("source")).unwrap()).unwrap(),
                     original

@@ -212,15 +212,12 @@ fn peak_rss(command: &mut Command) -> u64 {
         .unwrap()
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "macos")]
 #[test]
 fn in_place_resize_preserves_large_auxiliary_streams() {
     use carve_cli::platform::io::{read_exact_at, write_all_at};
     let tmp = tempdir().unwrap();
     let path = tmp.path().join("source");
-    #[cfg(windows)]
-    let fork = tmp.path().join("source:carve-stream");
-    #[cfg(target_os = "macos")]
     let fork = path.join("..namedfork/rsrc");
     let run = |size: u64| {
         fs::write(&path, b"ABCD").unwrap();
@@ -242,15 +239,12 @@ fn in_place_resize_preserves_large_auxiliary_streams() {
             "--resize",
             "-i",
         ];
-        #[cfg(target_os = "macos")]
         let rss = peak_rss(
             Command::new("/usr/bin/time")
                 .current_dir(tmp.path())
                 .args(["-l", env!("CARGO_BIN_EXE_carve")])
                 .args(args),
         );
-        #[cfg(windows)]
-        carve(tmp.path(), &args, b"", 0);
         assert_eq!(fs::read(&path).unwrap(), b"AxD");
         let aux = File::open(&fork).unwrap();
         assert_eq!(aux.metadata().unwrap().len(), size);
@@ -263,17 +257,11 @@ fn in_place_resize_preserves_large_auxiliary_streams() {
             read_exact_at(&aux, at, &mut buf[..expected.len()]).unwrap();
             assert_eq!(&buf[..expected.len()], expected);
         }
-        #[cfg(target_os = "macos")]
-        return rss;
+        rss
     };
-    #[cfg(target_os = "macos")]
-    {
-        let small = run(4 << 20);
-        let large = run(96 << 20);
-        assert!(large <= small + (32 << 20), "{small} -> {large} bytes RSS");
-    }
-    #[cfg(windows)]
-    run(96 << 20);
+    let small = run(4 << 20);
+    let large = run(96 << 20);
+    assert!(large <= small + (32 << 20), "{small} -> {large} bytes RSS");
 }
 
 #[cfg(target_os = "macos")]

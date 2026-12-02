@@ -42,9 +42,11 @@ pub fn open_input(path: &Path) -> Result<(File, u64, Option<u64>)> {
     };
     if let Ok(stat) = file.metadata()
         && stat.is_file()
+        && let Ok(origin) = file.stream_position()
+        && let Ok(end) = file.seek(SeekFrom::End(0))
     {
-        let origin = file.stream_position()?;
-        return Ok((file, origin, Some(stat.len().saturating_sub(origin))));
+        file.seek(SeekFrom::Start(origin))?;
+        return Ok((file, origin, Some(end.saturating_sub(origin))));
     }
     Ok((file, 0, None))
 }
