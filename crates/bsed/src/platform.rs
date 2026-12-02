@@ -1,4 +1,4 @@
-//! Standalone filesystem, locking, and atomic publication helpers for `bsed-cli`.
+//! Standalone filesystem, locking, and atomic publication helpers for `bsed`.
 
 use std::{
     ffi::OsStr,

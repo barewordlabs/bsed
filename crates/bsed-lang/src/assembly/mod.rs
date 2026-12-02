@@ -1986,7 +1986,7 @@ pub(crate) fn fill(architecture: Architecture, mut count: usize) -> Result<Vec<u
     Ok(output)
 }
 
-// Note: real-ISA assembly tests live in `bsed-isa` (`crates/bsed-isa`) and `bsed-cli`.
+// Note: real-ISA assembly tests live in `bsed-isa` (`crates/bsed-isa`) and `bsed`.
 
 #[cfg(test)]
 mod tests {

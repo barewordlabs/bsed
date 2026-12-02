@@ -1,4 +1,4 @@
-# bsed-cli (`bsed`)
+# `bsed`
 
 **`ripgrep` + `sed` + `xxd` + `bsdiff` — with built-in multi-ISA assembly search and checked binary patching.**
 
@@ -7,24 +7,25 @@ Install:
 ```sh
 brew install barewordlabs/tap/bsed
 # or
-cargo binstall bsed-cli
+cargo binstall bsed
 # or
-cargo install --locked bsed-cli
+cargo install --locked bsed
 ```
 
 Examples:
 
 ```sh
+bsed cheatsheet
 bsed '50 4b 03 04' downloads/ -g '*.zip'
 bsed --asm 'add ecx, 1; add edx, 1' app.bin --offsets
 bsed --asm --arch x86_64 'add $r:gpr32, 1; add $r, 2' app.bin --captures
 bsed patch app.bin --asm --find 'add x1, x1, #1' --replace 'add x1, x1, #2' -o updated.bin
-bsed extract '<52 43> n=u8 payload=??#{n.value}' records.bin --select payload -o payloads.bin
+bsed extract '"RC":ascii n=u8 payload=??#{n.value}' records.bin --select payload -o payloads.bin
 bsed diff original.bin updated.bin --patch | bsed apply original.bin -o copy.bin
 bsed completions zsh
 ```
 
-Built-in assembly covers **24 processor families** (`x86`/`x86_64`, `arm64`/`arm64e`, `riscv32`/`riscv64`, `wasm32`/`wasm64`, `mips`, `powerpc`, `sparc`, `loongarch`, `systemz`, `hexagon`, `xtensa`, `tricore`, `v850`, `arc`, `ebpf`, `ebc`, `avr`, `msp430`, `mcs51`, `pic`/`dspic`, `mos6502`, `w65c816`, `z80`/`gbz80`, and `amdgpu`), powered by template-only `mkasm` codecs.
+Built-in assembly covers **7 mainstream processor families** by default (`x86`/`x86_64`, `arm64`/`arm64e`, `riscv32`/`riscv64`, `wasm32`/`wasm64`, `mips`, `powerpc`, `ebpf`), with **17 additional families** available via `--features all-isas` (`sparc`, `loongarch`, `systemz`, `hexagon`, `xtensa`, `tricore`, `v850`, `arc`, `ebc`, `avr`, `msp430`, `mcs51`, `pic`/`dspic`, `mos6502`, `w65c816`, `z80`/`gbz80`, `amdgpu`), powered by template-only `mkasm` codecs.
 
 For a durable Program Database, format-aware Mach-O/ELF/PE patching & signing, decompilation, emulation, and live instrumentation, see [Splice](https://barewordlabs.com/get/) (free Community edition).
 

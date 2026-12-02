@@ -43,8 +43,11 @@ winget install BarewordLabs.bsed
 # Linux (.deb, .rpm, and static musl .tar.gz for x86_64 & arm64)
 # Download from https://github.com/barewordlabs/bsed/releases
 
-# Build from source via Cargo (add --features all-isas for all 24 processor families)
-cargo install --git https://github.com/barewordlabs/bsed bsed-cli
+# Prebuilt binary via cargo-binstall
+cargo binstall bsed
+
+# Build from source via crates.io (add --features all-isas for all 24 processor families)
+cargo install --locked bsed
 ```
 
 Get started immediately in your terminal with the built-in cheatsheet or enable shell completions (`bash`, `zsh`, `fish`, `powershell`, `elvish`):
@@ -194,8 +197,8 @@ See the complete target, alias, alignment, and syntax table in [**docs/assembly.
 
 ```toml
 [dependencies]
-bsed-lang = { git = "https://github.com/barewordlabs/bsed" }
-bsed-isa  = { git = "https://github.com/barewordlabs/bsed", default-features = false, features = ["x86", "arm64"] }
+bsed-lang = "1.1"
+bsed-isa  = { version = "1.1", default-features = false, features = ["x86", "arm64"] }
 ```
 
 ```rust
@@ -215,7 +218,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Crate | Purpose | License |
 | --- | --- | --- |
-| `bsed-cli` | Standalone `bsed` binary (`builtin-isa` on by default; disable for custom hosts) | Apache-2.0 |
+| `bsed` | Standalone `bsed` binary (`builtin-isa` on by default; disable for custom hosts) | Apache-2.0 |
 | `bsed-lang` | Embeddable byte-pattern compiler, streaming matcher, and checked rewriter (zero ISA deps) | Apache-2.0 |
 | `bsed-isa` | Open-source `AssemblyBackend` registering all 24 processor families (per-family feature flags) | Apache-2.0 |
 | `bsed-isa-*` | Focused template-only `mkasm` codec crates (each packaged < 8 MiB for crates.io) | Permissive (MIT / Apache-2.0 / BSD) |
@@ -239,4 +242,4 @@ splice ui ./program
 
 ## License
 
-Bsed (`bsed-lang`, `bsed-isa`, `bsed-cli`) is licensed under the [Apache License, Version 2.0](LICENSE). Vendored `bsed-isa-*` codec crates carry their own permissive licenses (MIT / Apache-2.0 / BSD); see [NOTICE](NOTICE) and each crate's `LICENSE` file.
+Bsed (`bsed-lang`, `bsed-isa`, `bsed`) is licensed under the [Apache License, Version 2.0](LICENSE). Vendored `bsed-isa-*` codec crates carry their own permissive licenses (MIT / Apache-2.0 / BSD); see [NOTICE](NOTICE) and each crate's `LICENSE` file.

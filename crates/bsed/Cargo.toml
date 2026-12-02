@@ -1,5 +1,5 @@
 [package]
-name = "bsed-cli"
+name = "bsed"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,7 +14,7 @@ categories = ["command-line-utilities", "development-tools"]
 autotests = false
 
 [lib]
-name = "bsed_cli"
+name = "bsed"
 path = "src/lib.rs"
 
 [[bin]]
