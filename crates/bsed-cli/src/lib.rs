@@ -1,0 +1,184 @@
+mod args;
+mod assembly;
+mod bindings;
+mod cheatsheet;
+mod color;
+mod diagnostic;
+mod dump;
+mod files;
+mod input;
+mod language;
+pub mod platform;
+mod rewrite;
+mod script;
+mod search;
+mod symbols;
+
+use std::{
+    ffi::OsString,
+    io::{self, BufWriter, Write},
+    process::ExitCode,
+};
+
+use anyhow::Result;
+use args::{Cli, Command};
+use clap::{CommandFactory, FromArgMatches};
+use color::{ColorChoice, ColorConfig};
+
+pub fn main() -> ExitCode {
+    let mut stdout = BufWriter::new(io::stdout().lock());
+    let mut stderr = io::stderr().lock();
+    ExitCode::from(run_argv(
+        std::env::args_os().collect(),
+        &mut stdout,
+        &mut stderr,
+    ))
+}
+
+fn early_color_config(argv: &[OsString]) -> ColorConfig {
+    let mut choice = ColorChoice::Auto;
+    let mut no_colors = false;
+    let mut idx = 1;
+    while let Some(arg) = argv.get(idx).and_then(|s| s.to_str()) {
+        if arg == "--" {
+            break;
+        }
+        match arg {
+            "--no-colors" | "--no-color" => no_colors = true,
+            "--color=always" => choice = ColorChoice::Always,
+            "--color=never" => choice = ColorChoice::Never,
+            "--color=auto" => choice = ColorChoice::Auto,
+            "--color" => {
+                if let Some(val) = argv.get(idx + 1).and_then(|s| s.to_str()) {
+                    match val {
+                        "always" => choice = ColorChoice::Always,
+                        "never" => choice = ColorChoice::Never,
+                        "auto" => choice = ColorChoice::Auto,
+                        _ => {}
+                    }
+                    idx += 1;
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    ColorConfig::new(choice, no_colors)
+}
+
+pub fn run_argv(mut argv: Vec<OsString>, stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
+    // The default invocation has the same parser and help as 'bsed search'.
+    // Skip leading global color flags so `bsed --no-colors dump file` still
+    // dispatches to `dump` rather than injecting `search`.
+    let mut first_index = 1;
+    while let Some(arg) = argv.get(first_index).and_then(|s| s.to_str()) {
+        if matches!(arg, "--no-colors" | "--no-color") || arg.starts_with("--color=") {
+            first_index += 1;
+        } else if arg == "--color" {
+            first_index += 2;
+        } else {
+            break;
+        }
+    }
+    let early_color = early_color_config(&argv);
+    let clap_color = if early_color.stdout().enabled {
+        clap::ColorChoice::Always
+    } else {
+        clap::ColorChoice::Never
+    };
+    if let Some(first) = argv.get(first_index) {
+        let known = first.to_str().is_some_and(|name| {
+            matches!(name, "-h" | "--help" | "-V" | "--version" | "help")
+                || Cli::command().find_subcommand(name).is_some()
+        });
+        if !known {
+            argv.insert(first_index, "search".into());
+        }
+    }
+    let matches = match Cli::command().color(clap_color).try_get_matches_from(argv) {
+        Ok(matches) => matches,
+        Err(error) => {
+            let code = error.exit_code() as u8;
+            let text = if error.use_stderr() && early_color.stderr().enabled
+                || !error.use_stderr() && early_color.stdout().enabled
+            {
+                error.render().ansi().to_string()
+            } else {
+                error.render().to_string()
+            };
+            if error.use_stderr() {
+                let _ = write!(stderr, "{text}");
+            } else {
+                let _ = write!(stdout, "{text}");
+            }
+            let _ = stdout.flush();
+            return code;
+        }
+    };
+    let mut cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(error) => {
+            let code = error.exit_code() as u8;
+            let text = error.render();
+            if error.use_stderr() {
+                let _ = write!(stderr, "{text}");
+            } else {
+                let _ = write!(stdout, "{text}");
+            }
+            let _ = stdout.flush();
+            return code;
+        }
+    };
+    if let Some((_, sub)) = matches.subcommand() {
+        match &mut cli.command {
+            Command::Search(a) | Command::Extract(a) => a.order_inputs(sub),
+            Command::Run(a) => a.order_inputs(sub),
+            _ => {}
+        }
+    }
+    let color = ColorConfig::new(cli.color, cli.no_colors);
+    let result = execute(cli.command, color, stdout, stderr).and_then(|code| {
+        stdout.flush()?;
+        Ok(code)
+    });
+    match result {
+        Ok(code) => code,
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) =>
+        {
+            0
+        }
+        Err(error) => {
+            let _ = diagnostic::render_error(&error, color.stderr(), stderr);
+            2
+        }
+    }
+}
+
+fn execute(
+    command: Command,
+    color: ColorConfig,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<u8> {
+    match command {
+        Command::Search(args) => return search::run(args, false, color, out, err),
+        Command::Extract(args) => return search::run(args, true, color, out, err),
+        Command::Dump(args) => dump::run(args, color, out)?,
+        Command::Undump(args) => dump::reverse(args, out)?,
+        Command::Diff(args) => return rewrite::delta::diff(args, color, out),
+        Command::Apply(args) => rewrite::delta::apply(args, color, out)?,
+        Command::Patch(args) => rewrite::patch(args, color, out)?,
+        Command::Run(args) => rewrite::run(args, color, out)?,
+        Command::Check(args) => language::check(args)?,
+        Command::Fmt(args) => language::format(args, out)?,
+        Command::Cheatsheet(args) => cheatsheet::run(args.topic, color, out)?,
+        Command::Completions(args) => {
+            let mut cmd = Cli::command();
+            clap_complete::generate(args.shell, &mut cmd, "bsed", out);
+        }
+    }
+    Ok(0)
+}

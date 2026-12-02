@@ -1,80 +1,80 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/carve-lang",
-    "crates/carve-isa-amdgpu",
-    "crates/carve-isa-arc",
-    "crates/carve-isa-arc32",
-    "crates/carve-isa-arc32-tables",
-    "crates/carve-isa-arc32be",
-    "crates/carve-isa-arc32be-tables",
-    "crates/carve-isa-arm64",
-    "crates/carve-isa-avr",
-    "crates/carve-isa-ebc",
-    "crates/carve-isa-ebpf",
-    "crates/carve-isa-hexagon",
-    "crates/carve-isa-loongarch",
-    "crates/carve-isa-mcs51",
-    "crates/carve-isa-mips",
-    "crates/carve-isa-mos6502",
-    "crates/carve-isa-msp430",
-    "crates/carve-isa-pic",
-    "crates/carve-isa-powerpc",
-    "crates/carve-isa-riscv",
-    "crates/carve-isa-sparc",
-    "crates/carve-isa-systemz",
-    "crates/carve-isa-tricore",
-    "crates/carve-isa-v850",
-    "crates/carve-isa-w65c816",
-    "crates/carve-isa-wasm",
-    "crates/carve-isa-x86",
-    "crates/carve-isa-xtensa",
-    "crates/carve-isa-z80",
-    "crates/carve-isa",
-    "crates/carve-cli",
+    "crates/bsed-lang",
+    "crates/bsed-isa-amdgpu",
+    "crates/bsed-isa-arc",
+    "crates/bsed-isa-arc32",
+    "crates/bsed-isa-arc32-tables",
+    "crates/bsed-isa-arc32be",
+    "crates/bsed-isa-arc32be-tables",
+    "crates/bsed-isa-arm64",
+    "crates/bsed-isa-avr",
+    "crates/bsed-isa-ebc",
+    "crates/bsed-isa-ebpf",
+    "crates/bsed-isa-hexagon",
+    "crates/bsed-isa-loongarch",
+    "crates/bsed-isa-mcs51",
+    "crates/bsed-isa-mips",
+    "crates/bsed-isa-mos6502",
+    "crates/bsed-isa-msp430",
+    "crates/bsed-isa-pic",
+    "crates/bsed-isa-powerpc",
+    "crates/bsed-isa-riscv",
+    "crates/bsed-isa-sparc",
+    "crates/bsed-isa-systemz",
+    "crates/bsed-isa-tricore",
+    "crates/bsed-isa-v850",
+    "crates/bsed-isa-w65c816",
+    "crates/bsed-isa-wasm",
+    "crates/bsed-isa-x86",
+    "crates/bsed-isa-xtensa",
+    "crates/bsed-isa-z80",
+    "crates/bsed-isa",
+    "crates/bsed-cli",
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.94"
 license = "Apache-2.0"
-repository = "https://github.com/barewordlabs/carve"
+repository = "https://github.com/barewordlabs/bsed"
 homepage = "https://barewordlabs.com/product/patching/"
 
 [workspace.dependencies]
 anyhow = "1"
 bytes = "1"
-carve-isa = { path = "crates/carve-isa", version = "1.0.0" }
-carve-isa-amdgpu = { path = "crates/carve-isa-amdgpu", version = "1.0.0" }
-carve-isa-arc = { path = "crates/carve-isa-arc", version = "1.0.0" }
-carve-isa-arc32 = { path = "crates/carve-isa-arc32", version = "1.0.0" }
-carve-isa-arc32-tables = { path = "crates/carve-isa-arc32-tables", version = "1.0.0" }
-carve-isa-arc32be = { path = "crates/carve-isa-arc32be", version = "1.0.0" }
-carve-isa-arc32be-tables = { path = "crates/carve-isa-arc32be-tables", version = "1.0.0" }
-carve-isa-arm64 = { path = "crates/carve-isa-arm64", version = "1.0.0" }
-carve-isa-avr = { path = "crates/carve-isa-avr", version = "1.0.0" }
-carve-isa-ebc = { path = "crates/carve-isa-ebc", version = "1.0.0" }
-carve-isa-ebpf = { path = "crates/carve-isa-ebpf", version = "1.0.0" }
-carve-isa-hexagon = { path = "crates/carve-isa-hexagon", version = "1.0.0" }
-carve-isa-loongarch = { path = "crates/carve-isa-loongarch", version = "1.0.0" }
-carve-isa-mcs51 = { path = "crates/carve-isa-mcs51", version = "1.0.0" }
-carve-isa-mips = { path = "crates/carve-isa-mips", version = "1.0.0" }
-carve-isa-mos6502 = { path = "crates/carve-isa-mos6502", version = "1.0.0" }
-carve-isa-msp430 = { path = "crates/carve-isa-msp430", version = "1.0.0" }
-carve-isa-pic = { path = "crates/carve-isa-pic", version = "1.0.0" }
-carve-isa-powerpc = { path = "crates/carve-isa-powerpc", version = "1.0.0" }
-carve-isa-riscv = { path = "crates/carve-isa-riscv", version = "1.0.0" }
-carve-isa-sparc = { path = "crates/carve-isa-sparc", version = "1.0.0" }
-carve-isa-systemz = { path = "crates/carve-isa-systemz", version = "1.0.0" }
-carve-isa-tricore = { path = "crates/carve-isa-tricore", version = "1.0.0" }
-carve-isa-v850 = { path = "crates/carve-isa-v850", version = "1.0.0" }
-carve-isa-w65c816 = { path = "crates/carve-isa-w65c816", version = "1.0.0" }
-carve-isa-wasm = { path = "crates/carve-isa-wasm", version = "1.0.0" }
-carve-isa-x86 = { path = "crates/carve-isa-x86", version = "1.0.0" }
-carve-isa-xtensa = { path = "crates/carve-isa-xtensa", version = "1.0.0" }
-carve-isa-z80 = { path = "crates/carve-isa-z80", version = "1.0.0" }
-carve-lang = { path = "crates/carve-lang", version = "1.0.0" }
+bsed-isa = { path = "crates/bsed-isa", version = "1.1.0" }
+bsed-isa-amdgpu = { path = "crates/bsed-isa-amdgpu", version = "1.1.0" }
+bsed-isa-arc = { path = "crates/bsed-isa-arc", version = "1.1.0" }
+bsed-isa-arc32 = { path = "crates/bsed-isa-arc32", version = "1.1.0" }
+bsed-isa-arc32-tables = { path = "crates/bsed-isa-arc32-tables", version = "1.1.0" }
+bsed-isa-arc32be = { path = "crates/bsed-isa-arc32be", version = "1.1.0" }
+bsed-isa-arc32be-tables = { path = "crates/bsed-isa-arc32be-tables", version = "1.1.0" }
+bsed-isa-arm64 = { path = "crates/bsed-isa-arm64", version = "1.1.0" }
+bsed-isa-avr = { path = "crates/bsed-isa-avr", version = "1.1.0" }
+bsed-isa-ebc = { path = "crates/bsed-isa-ebc", version = "1.1.0" }
+bsed-isa-ebpf = { path = "crates/bsed-isa-ebpf", version = "1.1.0" }
+bsed-isa-hexagon = { path = "crates/bsed-isa-hexagon", version = "1.1.0" }
+bsed-isa-loongarch = { path = "crates/bsed-isa-loongarch", version = "1.1.0" }
+bsed-isa-mcs51 = { path = "crates/bsed-isa-mcs51", version = "1.1.0" }
+bsed-isa-mips = { path = "crates/bsed-isa-mips", version = "1.1.0" }
+bsed-isa-mos6502 = { path = "crates/bsed-isa-mos6502", version = "1.1.0" }
+bsed-isa-msp430 = { path = "crates/bsed-isa-msp430", version = "1.1.0" }
+bsed-isa-pic = { path = "crates/bsed-isa-pic", version = "1.1.0" }
+bsed-isa-powerpc = { path = "crates/bsed-isa-powerpc", version = "1.1.0" }
+bsed-isa-riscv = { path = "crates/bsed-isa-riscv", version = "1.1.0" }
+bsed-isa-sparc = { path = "crates/bsed-isa-sparc", version = "1.1.0" }
+bsed-isa-systemz = { path = "crates/bsed-isa-systemz", version = "1.1.0" }
+bsed-isa-tricore = { path = "crates/bsed-isa-tricore", version = "1.1.0" }
+bsed-isa-v850 = { path = "crates/bsed-isa-v850", version = "1.1.0" }
+bsed-isa-w65c816 = { path = "crates/bsed-isa-w65c816", version = "1.1.0" }
+bsed-isa-wasm = { path = "crates/bsed-isa-wasm", version = "1.1.0" }
+bsed-isa-x86 = { path = "crates/bsed-isa-x86", version = "1.1.0" }
+bsed-isa-xtensa = { path = "crates/bsed-isa-xtensa", version = "1.1.0" }
+bsed-isa-z80 = { path = "crates/bsed-isa-z80", version = "1.1.0" }
+bsed-lang = { path = "crates/bsed-lang", version = "1.1.0" }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 criterion = "0.8.2"
@@ -111,28 +111,28 @@ result_large_err        = "allow"
 too_many_arguments      = "allow"
 type_complexity         = "allow"
 
-[profile.dev.package.carve-isa-amdgpu]
+[profile.dev.package.bsed-isa-amdgpu]
 debug = 0
 
-[profile.dev.package.carve-isa-arc32]
+[profile.dev.package.bsed-isa-arc32]
 debug = 0
 
-[profile.dev.package.carve-isa-arc32-tables]
+[profile.dev.package.bsed-isa-arc32-tables]
 debug = 0
 
-[profile.dev.package.carve-isa-arc32be]
+[profile.dev.package.bsed-isa-arc32be]
 debug = 0
 
-[profile.dev.package.carve-isa-arc32be-tables]
+[profile.dev.package.bsed-isa-arc32be-tables]
 debug = 0
 
-[profile.dev.package.carve-isa-arm64]
+[profile.dev.package.bsed-isa-arm64]
 debug = 0
 
-[profile.dev.package.carve-isa-mips]
+[profile.dev.package.bsed-isa-mips]
 debug = 0
 
-[profile.dev.package.carve-isa-x86]
+[profile.dev.package.bsed-isa-x86]
 debug = 0
 
 [profile.release]

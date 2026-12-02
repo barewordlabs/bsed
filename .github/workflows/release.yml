@@ -24,17 +24,15 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Format check
-        run: cargo fmt -p carve-lang -p carve-isa -p carve-cli -- --check
-      - name: Test carve-lang
-        run: cargo test --locked -p carve-lang --lib --test all
-      - name: Pre-build large generated ISA crates (memory-bounded)
-        run: cargo build --locked -j 1 -p carve-isa-arc32 -p carve-isa-arc32be -p carve-isa-amdgpu --lib
-      - name: Test carve-isa
-        run: cargo test --locked -p carve-isa --lib
-      - name: Test carve-cli
-        run: cargo test --locked -p carve-cli --lib --test all
+        run: cargo fmt -p bsed-lang -p bsed-isa -p bsed-cli -- --check
+      - name: Test bsed-lang
+        run: cargo test --locked -p bsed-lang --lib --test all
+      - name: Test bsed-isa
+        run: cargo test --locked -p bsed-isa --lib
+      - name: Test bsed-cli
+        run: cargo test --locked -p bsed-cli --lib --test all
       - name: Clippy
-        run: cargo clippy --locked -p carve-lang -p carve-isa -p carve-cli --all-targets -- -D warnings
+        run: cargo clippy --locked -p bsed-lang -p bsed-isa -p bsed-cli --all-targets -- -D warnings
 
   build:
     needs: verify
@@ -45,43 +43,56 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-latest
             archive: tar.gz
-            bin: carve
+            bin: bsed
+            musl: false
           - target: x86_64-apple-darwin
             os: macos-15-intel
             archive: tar.gz
-            bin: carve
-          - target: x86_64-unknown-linux-gnu
+            bin: bsed
+            musl: false
+          - target: x86_64-unknown-linux-musl
             os: ubuntu-22.04
             archive: tar.gz
-            bin: carve
-          - target: aarch64-unknown-linux-gnu
+            bin: bsed
+            musl: true
+          - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             archive: tar.gz
-            bin: carve
+            bin: bsed
+            musl: true
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
-            bin: carve.exe
+            bin: bsed.exe
+            musl: false
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
             archive: zip
-            bin: carve.exe
+            bin: bsed.exe
+            musl: false
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Install musl toolchain (Linux static builds)
+        if: matrix.musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Pre-build large generated ISA crates (memory-bounded)
-        run: cargo build --release --locked -j 1 -p carve-isa-arc32 -p carve-isa-arc32be -p carve-isa-amdgpu --target ${{ matrix.target }}
       - name: Build release binary
-        run: cargo build --release --locked -p carve-cli --target ${{ matrix.target }}
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: cargo build --release --locked -p bsed-cli --target ${{ matrix.target }}
       - name: Smoke test binary
         shell: bash
         run: |
           BIN="target/${{ matrix.target }}/release/${{ matrix.bin }}"
           "$BIN" --version
+          "$BIN" cheatsheet > /dev/null
           OUT=$(printf '21040091' | "$BIN" undump -p | "$BIN" run --asm -e 'add x1, x1, #1 => add x1, x1, #2' -o - | "$BIN" dump -p)
           test "$OUT" = "21080091"
       - name: Package archive (Unix)
@@ -96,7 +107,7 @@ jobs:
           STAGE=$(mktemp -d)
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$STAGE/"
           cp LICENSE NOTICE README.md "$STAGE/"
-          tar -C "$STAGE" -czf "dist/carve-${VERSION}-${{ matrix.target }}.tar.gz" .
+          tar -C "$STAGE" -czf "dist/bsed-${VERSION}-${{ matrix.target }}.tar.gz" .
       - name: Package archive (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
@@ -106,80 +117,175 @@ jobs:
             $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
           }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $stage = Join-Path $env:RUNNER_TEMP "carve-stage"
+          $stage = Join-Path $env:RUNNER_TEMP "bsed-stage"
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stage
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" $stage
           Copy-Item LICENSE, NOTICE, README.md $stage
-          Compress-Archive -Path "$stage\*" -DestinationPath "dist\carve-$version-${{ matrix.target }}.zip" -Force
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\bsed-$version-${{ matrix.target }}.zip" -Force
       - uses: actions/upload-artifact@v4
         with:
-          name: carve-${{ matrix.target }}
+          name: bsed-${{ matrix.target }}
           path: dist/*
 
   publish:
     needs: [verify, build]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    env:
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
-      - name: Generate SHA256SUMS and Homebrew formula
+      - name: Build Linux .deb and .rpm packages
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.1
+          NFPM="$(go env GOPATH)/bin/nfpm"
+
+          # Generate shell completions once using the x86_64 musl binary.
+          WORK=$(mktemp -d)
+          tar -C "$WORK" -xzf "artifacts/bsed-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          mkdir -p "$WORK/completions"
+          "$WORK/bsed" completions bash > "$WORK/completions/bsed.bash"
+          "$WORK/bsed" completions zsh > "$WORK/completions/_bsed"
+          "$WORK/bsed" completions fish > "$WORK/completions/bsed.fish"
+
+          package_arch() {
+            local rust_target="$1"
+            local deb_arch="$2"
+            local rpm_arch="$3"
+            local stage="$WORK/pkg-${deb_arch}"
+            mkdir -p "$stage"
+            tar -C "$stage" -xzf "artifacts/bsed-${VERSION}-${rust_target}.tar.gz"
+            sed 's/^  //' > "$stage/nfpm.yaml" <<YAML
+            name: bsed
+            arch: ${deb_arch}
+            platform: linux
+            version: ${VERSION}
+            section: utils
+            priority: optional
+            maintainer: Bareword Labs <support@barewordlabs.com>
+            description: Binary search, extraction, diffing, and safe patching across 7 mainstream ISAs
+            vendor: Bareword Labs
+            homepage: https://github.com/barewordlabs/bsed
+            license: Apache-2.0
+            contents:
+              - src: ${stage}/bsed
+                dst: /usr/bin/bsed
+                file_info:
+                  mode: 0755
+              - src: ${stage}/LICENSE
+                dst: /usr/share/doc/bsed/LICENSE
+              - src: ${stage}/NOTICE
+                dst: /usr/share/doc/bsed/NOTICE
+              - src: ${WORK}/completions/bsed.bash
+                dst: /usr/share/bash-completion/completions/bsed
+              - src: ${WORK}/completions/_bsed
+                dst: /usr/share/zsh/vendor-completions/_bsed
+              - src: ${WORK}/completions/bsed.fish
+                dst: /usr/share/fish/vendor_completions.d/bsed.fish
+          YAML
+            "$NFPM" package --config "$stage/nfpm.yaml" --packager deb --target "artifacts/bsed_${VERSION}_${deb_arch}.deb"
+            sed "s/^arch: ${deb_arch}/arch: ${rpm_arch}/" "$stage/nfpm.yaml" > "$stage/nfpm-rpm.yaml"
+            "$NFPM" package --config "$stage/nfpm-rpm.yaml" --packager rpm --target "artifacts/bsed-${VERSION}-1.${rpm_arch}.rpm"
+          }
+
+          package_arch "x86_64-unknown-linux-musl" "amd64" "x86_64"
+          package_arch "aarch64-unknown-linux-musl" "arm64" "aarch64"
+          ls -lh artifacts/
+      - name: Generate SHA256SUMS, Homebrew formula, and Scoop manifest
         shell: bash
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           cd artifacts
-          sha256sum carve-* > SHA256SUMS
+          sha256sum bsed-* bsed_* > SHA256SUMS
           cat SHA256SUMS
           sha_of() {
             awk -v f="$1" '$2 == f { print $1; exit }' SHA256SUMS
           }
-          SHA_DARWIN_ARM64=$(sha_of "carve-${VERSION}-aarch64-apple-darwin.tar.gz")
-          SHA_DARWIN_X64=$(sha_of "carve-${VERSION}-x86_64-apple-darwin.tar.gz")
-          SHA_LINUX_ARM64=$(sha_of "carve-${VERSION}-aarch64-unknown-linux-gnu.tar.gz")
-          SHA_LINUX_X64=$(sha_of "carve-${VERSION}-x86_64-unknown-linux-gnu.tar.gz")
-          cat > carve.rb <<EOF
-          class Carve < Formula
-            desc "Binary search, extraction, diffing, and safe patching across 24 processor families"
-            homepage "https://github.com/barewordlabs/carve"
+          SHA_DARWIN_ARM64=$(sha_of "bsed-${VERSION}-aarch64-apple-darwin.tar.gz")
+          SHA_DARWIN_X64=$(sha_of "bsed-${VERSION}-x86_64-apple-darwin.tar.gz")
+          SHA_LINUX_ARM64=$(sha_of "bsed-${VERSION}-aarch64-unknown-linux-musl.tar.gz")
+          SHA_LINUX_X64=$(sha_of "bsed-${VERSION}-x86_64-unknown-linux-musl.tar.gz")
+          SHA_WIN_X64=$(sha_of "bsed-${VERSION}-x86_64-pc-windows-msvc.zip")
+          SHA_WIN_ARM64=$(sha_of "bsed-${VERSION}-aarch64-pc-windows-msvc.zip")
+
+          cat > bsed.rb <<EOF
+          class Bsed < Formula
+            desc "Binary search, extraction, diffing, and safe patching across 7 mainstream ISAs"
+            homepage "https://github.com/barewordlabs/bsed"
             version "${VERSION}"
             license "Apache-2.0"
 
             on_macos do
               if Hardware::CPU.arm?
-                url "https://github.com/barewordlabs/carve/releases/download/v${VERSION}/carve-${VERSION}-aarch64-apple-darwin.tar.gz"
+                url "https://github.com/barewordlabs/bsed/releases/download/v${VERSION}/bsed-${VERSION}-aarch64-apple-darwin.tar.gz"
                 sha256 "${SHA_DARWIN_ARM64}"
               else
-                url "https://github.com/barewordlabs/carve/releases/download/v${VERSION}/carve-${VERSION}-x86_64-apple-darwin.tar.gz"
+                url "https://github.com/barewordlabs/bsed/releases/download/v${VERSION}/bsed-${VERSION}-x86_64-apple-darwin.tar.gz"
                 sha256 "${SHA_DARWIN_X64}"
               end
             end
 
             on_linux do
               if Hardware::CPU.arm?
-                url "https://github.com/barewordlabs/carve/releases/download/v${VERSION}/carve-${VERSION}-aarch64-unknown-linux-gnu.tar.gz"
+                url "https://github.com/barewordlabs/bsed/releases/download/v${VERSION}/bsed-${VERSION}-aarch64-unknown-linux-musl.tar.gz"
                 sha256 "${SHA_LINUX_ARM64}"
               else
-                url "https://github.com/barewordlabs/carve/releases/download/v${VERSION}/carve-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+                url "https://github.com/barewordlabs/bsed/releases/download/v${VERSION}/bsed-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
                 sha256 "${SHA_LINUX_X64}"
               end
             end
 
             def install
-              bin.install "carve"
-              generate_completions_from_executable(bin/"carve", "completions")
+              bin.install "bsed"
+              generate_completions_from_executable(bin/"bsed", "completions")
             end
 
             test do
-              assert_match version.to_s, shell_output("#{bin}/carve --version")
-              out = shell_output("printf '21040091' | #{bin}/carve undump -p | #{bin}/carve run --asm -e 'add x1, x1, #1 => add x1, x1, #2' -o - | #{bin}/carve dump -p")
+              assert_match version.to_s, shell_output("#{bin}/bsed --version")
+              out = shell_output("printf '21040091' | #{bin}/bsed undump -p | #{bin}/bsed run --asm -e 'add x1, x1, #1 => add x1, x1, #2' -o - | #{bin}/bsed dump -p")
               assert_equal "21080091", out.strip
             end
           end
           EOF
-          cat carve.rb
+
+          cat > bsed.json <<EOF
+          {
+            "version": "${VERSION}",
+            "description": "Binary search, extraction, diffing, and safe patching across 7 mainstream ISAs",
+            "homepage": "https://github.com/barewordlabs/bsed",
+            "license": "Apache-2.0",
+            "architecture": {
+              "64bit": {
+                "url": "https://github.com/barewordlabs/bsed/releases/download/v${VERSION}/bsed-${VERSION}-x86_64-pc-windows-msvc.zip",
+                "hash": "${SHA_WIN_X64}"
+              },
+              "arm64": {
+                "url": "https://github.com/barewordlabs/bsed/releases/download/v${VERSION}/bsed-${VERSION}-aarch64-pc-windows-msvc.zip",
+                "hash": "${SHA_WIN_ARM64}"
+              }
+            },
+            "bin": "bsed.exe",
+            "checkver": {
+              "github": "https://github.com/barewordlabs/bsed"
+            },
+            "autoupdate": {
+              "architecture": {
+                "64bit": {
+                  "url": "https://github.com/barewordlabs/bsed/releases/download/v\$version/bsed-\$version-x86_64-pc-windows-msvc.zip"
+                },
+                "arm64": {
+                  "url": "https://github.com/barewordlabs/bsed/releases/download/v\$version/bsed-\$version-aarch64-pc-windows-msvc.zip"
+                }
+              }
+            }
+          }
+          EOF
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -191,20 +297,50 @@ jobs:
         shell: bash
         run: |
           if [ -z "$TAP_TOKEN" ]; then
-            echo "::notice::HOMEBREW_TAP_TOKEN secret is not set; skipping automated push to barewordlabs/homebrew-tap (carve.rb was uploaded to the GitHub Release)."
+            echo "::notice::HOMEBREW_TAP_TOKEN secret is not set; skipping automated push to barewordlabs/homebrew-tap (bsed.rb was uploaded to the GitHub Release)."
             exit 0
           fi
           VERSION="${GITHUB_REF_NAME#v}"
           git clone "https://x-access-token:${TAP_TOKEN}@github.com/barewordlabs/homebrew-tap.git" tap
           mkdir -p tap/Formula
-          cp artifacts/carve.rb tap/Formula/carve.rb
+          cp artifacts/bsed.rb tap/Formula/bsed.rb
           cd tap
           git config user.name "barewordlabs-bot"
           git config user.email "bot@barewordlabs.com"
-          git add Formula/carve.rb
+          git add Formula/bsed.rb
           if git diff --cached --quiet; then
-            echo "Formula/carve.rb already up to date."
+            echo "Formula/bsed.rb already up to date."
             exit 0
           fi
-          git commit -m "carve ${VERSION}"
+          git commit -m "bsed ${VERSION}"
           git push origin main
+      - name: Update barewordlabs/scoop-bucket
+        env:
+          BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN || secrets.HOMEBREW_TAP_TOKEN }}
+        shell: bash
+        run: |
+          if [ -z "$BUCKET_TOKEN" ]; then
+            echo "::notice::SCOOP_BUCKET_TOKEN / HOMEBREW_TAP_TOKEN secret is not set; skipping automated push to barewordlabs/scoop-bucket (bsed.json was uploaded to the GitHub Release)."
+            exit 0
+          fi
+          VERSION="${GITHUB_REF_NAME#v}"
+          git clone "https://x-access-token:${BUCKET_TOKEN}@github.com/barewordlabs/scoop-bucket.git" bucket
+          mkdir -p bucket/bucket
+          cp artifacts/bsed.json bucket/bucket/bsed.json
+          cd bucket
+          git config user.name "barewordlabs-bot"
+          git config user.email "bot@barewordlabs.com"
+          git add bucket/bsed.json
+          if git diff --cached --quiet; then
+            echo "bucket/bsed.json already up to date."
+            exit 0
+          fi
+          git commit -m "bsed ${VERSION}"
+          git push origin main
+      - name: Publish to Winget (when WINGET_TOKEN is configured)
+        if: env.WINGET_TOKEN != ''
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: BarewordLabs.bsed
+          token: ${{ secrets.WINGET_TOKEN }}
+          installers-regex: '\.zip$'

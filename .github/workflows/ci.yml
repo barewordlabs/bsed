@@ -25,17 +25,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Format check
         if: matrix.os == 'ubuntu-latest'
-        run: cargo fmt -p carve-lang -p carve-isa -p carve-cli -- --check
-      - name: Test carve-lang
-        run: cargo test --locked -p carve-lang --lib --test all
-      - name: Pre-build large generated ISA crates (memory-bounded)
-        run: cargo build --locked -j 1 -p carve-isa-arc32 -p carve-isa-arc32be -p carve-isa-amdgpu --lib
-      - name: Test carve-isa
-        run: cargo test --locked -p carve-isa --lib
-      - name: Test carve-cli (with builtin-isa)
-        run: cargo test --locked -p carve-cli --lib --test all
-      - name: Check carve-cli without builtin-isa (embeddable mode)
-        run: cargo check --locked -p carve-cli --no-default-features --lib
+        run: cargo fmt -p bsed-lang -p bsed-isa -p bsed-cli -- --check
+      - name: Test bsed-lang
+        run: cargo test --locked -p bsed-lang --lib --test all
+      - name: Test bsed-isa (default 7 mainstream families)
+        run: cargo test --locked -p bsed-isa --lib
+      - name: Test bsed-cli (default builtin-isa)
+        run: cargo test --locked -p bsed-cli --lib --test all
+      - name: Check bsed-cli without builtin-isa (embeddable mode)
+        run: cargo check --locked -p bsed-cli --no-default-features --lib
       - name: Clippy
         if: matrix.os == 'ubuntu-latest'
-        run: cargo clippy --locked -p carve-lang -p carve-isa -p carve-cli --all-targets -- -D warnings
+        run: cargo clippy --locked -p bsed-lang -p bsed-isa -p bsed-cli --all-targets -- -D warnings

@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Regenerate Carve's vendored template-only instruction codecs using mkasm's
+# Regenerate Bsed's vendored template-only instruction codecs using mkasm's
 # `--surface template` mode (no semantics, recipes, effects, requirements, or
 # object helpers).
 #
@@ -22,11 +22,11 @@ case "$target" in
     trap 'rm -rf -- "$tmp"' EXIT
     input=${2:?pass path to opcodesDB x86_64.json.xz}
     xz -dc "$input" | (cd "$mkasm_repo" && go run ./cmd/mkasm --arch x86_64 --codegen rust --surface template --output "$tmp/x86" -)
-    rm -rf "$repo/crates/carve-isa-x86/src"
-    mkdir -p "$repo/crates/carve-isa-x86/src"
-    cp -R "$tmp/x86/src/." "$repo/crates/carve-isa-x86/src/"
+    rm -rf "$repo/crates/bsed-isa-x86/src"
+    mkdir -p "$repo/crates/bsed-isa-x86/src"
+    cp -R "$tmp/x86/src/." "$repo/crates/bsed-isa-x86/src/"
     for f in LICENSE INTEL-XED-LICENSE INTEL-XED-SOURCE SOURCE-PIN; do
-      [ -f "$tmp/x86/$f" ] && cp "$tmp/x86/$f" "$repo/crates/carve-isa-x86/$f"
+      [ -f "$tmp/x86/$f" ] && cp "$tmp/x86/$f" "$repo/crates/bsed-isa-x86/$f"
     done
     ;;
   aarch64)
@@ -34,11 +34,11 @@ case "$target" in
     trap 'rm -rf -- "$tmp"' EXIT
     input=${2:-"https://developer.arm.com/-/cdn-downloads/permalink/Exploration-Tools-A64-ISA/ISA_A64/ISA_A64_xml_A_profile-2026-06.tar.gz"}
     (cd "$mkasm_repo" && go run ./cmd/mkasm --arch aarch64 --codegen rust --surface template --output "$tmp/arm64" "$input")
-    rm -rf "$repo/crates/carve-isa-arm64/src"
-    mkdir -p "$repo/crates/carve-isa-arm64/src"
-    cp -R "$tmp/arm64/src/." "$repo/crates/carve-isa-arm64/src/"
+    rm -rf "$repo/crates/bsed-isa-arm64/src"
+    mkdir -p "$repo/crates/bsed-isa-arm64/src"
+    cp -R "$tmp/arm64/src/." "$repo/crates/bsed-isa-arm64/src/"
     for f in LICENSE SOURCE-PIN; do
-      [ -f "$tmp/arm64/$f" ] && cp "$tmp/arm64/$f" "$repo/crates/carve-isa-arm64/$f"
+      [ -f "$tmp/arm64/$f" ] && cp "$tmp/arm64/$f" "$repo/crates/bsed-isa-arm64/$f"
     done
     ;;
   mips)

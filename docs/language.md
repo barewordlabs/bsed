@@ -1,14 +1,14 @@
-# Carve Pattern & Rewrite Language
+# Bsed Pattern & Rewrite Language
 
 > **Docs:** [README](../README.md) · [CLI Reference](cli.md) · [Assembly Guide](assembly.md) · **Pattern Language** · [Patching & Safety](patching-and-safety.md)
 
-The Carve language lets you describe binary structures, constraints, and safe byte-level rewrites declaratively — without writing ad-hoc Python unpacking scripts. Every pattern and rule compiles to a bounded-memory streaming matcher via `carve-lang`.
+The Bsed language lets you describe binary structures, constraints, and safe byte-level rewrites declaratively — without writing ad-hoc Python unpacking scripts. Every pattern and rule compiles to a bounded-memory streaming matcher via `bsed-lang`.
 
 ---
 
 ## 1. Byte patterns & masks
 
-```carve
+```bsed
 // Exact hex bytes (angle brackets in full grammar; bare hex also works on the CLI)
 <50 4b 03 04>
 
@@ -40,7 +40,7 @@ Double-quoted string literals with an explicit encoding suffix (`"text":<encodin
 
 Supported escapes inside `"..."`: `\"`, `\\`, `\n`, `\r`, `\t`, `\0`, and `\u{...}` (1–6 hex digits for any Unicode scalar, e.g. `"\u{1f600}":utf8`).
 
-```carve
+```bsed
 // Combine string literals with typed integers and dynamic lengths
 "RC":ascii n=u8 payload=??#{n.value}
 
@@ -51,7 +51,7 @@ Supported escapes inside `"..."`: `\"`, `\\`, `\n`, `\r`, `\t`, `\0`, and `\u{..
 "v1":utf8z => "v2":utf8z
 ```
 
-For quick UTF-8 one-liners on the CLI without writing Carve syntax, use `-F` / `--text`, `--literal`, or `carve patch --text` (see [CLI Reference](cli.md)).
+For quick UTF-8 one-liners on the CLI without writing Bsed syntax, use `-F` / `--text`, `--literal`, or `bsed patch --text` (see [CLI Reference](cli.md)).
 
 ---
 
@@ -70,7 +70,7 @@ Assign any term to a capture name with `name=TERM`. Typed integer fields decode 
 
 Use `#{expr}` to repeat a byte term by a previously captured integer:
 
-```carve
+```bsed
 // Magic "RC", 1-byte length, followed by exactly that many payload bytes
 <52 43> n=u8 payload=??#{n.value}
 ```
@@ -78,8 +78,8 @@ Use `#{expr}` to repeat a byte term by a previously captured integer:
 Run it directly on the CLI:
 
 ```sh
-carve '<52 43> n=u8 payload=??#{n.value}' records.bin --captures
-carve extract '<52 43> n=u8 payload=??#{n.value}' records.bin --select payload -o payloads.bin
+bsed '<52 43> n=u8 payload=??#{n.value}' records.bin --captures
+bsed extract '<52 43> n=u8 payload=??#{n.value}' records.bin --select payload -o payloads.bin
 ```
 
 ---
@@ -89,7 +89,7 @@ carve extract '<52 43> n=u8 payload=??#{n.value}' records.bin --select payload -
 Attach boolean `where { ... }` guards to filter matches by decoded values, arithmetic, or caller-supplied parameters:
 
 ```sh
-carve 'tag=<52 45 43> size=u16le where { size.value >= minimum && size.value <= 4096 }' \
+bsed 'tag=<52 45 43> size=u16le where { size.value >= minimum && size.value <= 4096 }' \
   --bind minimum:Int=16 --json records.bin
 ```
 
@@ -111,16 +111,16 @@ A rewrite rule has the form `PATTERN => REPLACEMENT`. Replacement expressions ca
 
 ```sh
 # Increment a u16le counter after a 3-byte magic header
-carve run -e 'tag=<52 45 43> n=u16le => tag {n.value + 1}:u16le' record.bin -o updated.bin
+bsed run -e 'tag=<52 45 43> n=u16le => tag {n.value + 1}:u16le' record.bin -o updated.bin
 ```
 
-### Multi-stage `.carve` scripts
+### Multi-stage `.bsed` scripts
 
-Put reusable rules in a `.carve` file and execute them in order with `carve run`:
+Put reusable rules in a `.bsed` file and execute them in order with `bsed run`:
 
-```carve
-#!/usr/bin/env -S carve run
-// bump-header.carve — validate header version and increment payload counter
+```bsed
+#!/usr/bin/env -S bsed run
+// bump-header.bsed — validate header version and increment payload counter
 pattern magic = <52 45 43>
 
 magic ver=u8 n=u16le where { ver.value == 1 } => magic ver {n.value + 1}:u16le
@@ -129,8 +129,8 @@ magic ver=u8 n=u16le where { ver.value == 1 } => magic ver {n.value + 1}:u16le
 Validate or format any pattern, rule, or library without touching input files:
 
 ```sh
-carve check bump-header.carve
-carve fmt bump-header.carve
+bsed check bump-header.bsed
+bsed fmt bump-header.bsed
 ```
 
 ### Libraries & imports
@@ -138,26 +138,26 @@ carve fmt bump-header.carve
 Define reusable named patterns inline with `-D`, or load a library file with `--library FILE` (relative imports resolve beside the library; `std/...` imports resolve under `--stdlib DIR`):
 
 ```sh
-carve -D 'pattern png_sig = <89 50 4e 47 0d 0a 1a 0a>' --carve 'png_sig' assets/
+bsed -D 'pattern png_sig = <89 50 4e 47 0d 0a 1a 0a>' --bsed 'png_sig' assets/
 ```
 
 ---
 
-## 6. Embedding Carve in Rust
+## 6. Embedding Bsed in Rust
 
-Carve is split into clean, `#![forbid(unsafe_code)]` crates you can embed directly:
+Bsed is split into clean, `#![forbid(unsafe_code)]` crates you can embed directly:
 
 | Crate | Role | Dependencies |
 | --- | --- | --- |
-| `carve-lang` | Pattern compiler, streaming matcher, rewrite planner, formatter | Zero ISA deps |
-| `carve-isa` | Open-source `AssemblyBackend` covering 24 processor families (feature-gated per family) | `carve-lang` + selected `carve-isa-*` |
-| `carve-cli` | CLI front-end (`--no-default-features` omits `carve-isa` so custom hosts can register their own backend) | `carve-lang` (+ optional `carve-isa`) |
+| `bsed-lang` | Pattern compiler, streaming matcher, rewrite planner, formatter | Zero ISA deps |
+| `bsed-isa` | Open-source `AssemblyBackend` covering 24 processor families (feature-gated per family) | `bsed-lang` + selected `bsed-isa-*` |
+| `bsed-cli` | CLI front-end (`--no-default-features` omits `bsed-isa` so custom hosts can register their own backend) | `bsed-lang` (+ optional `bsed-isa`) |
 
 ### Minimal Rust example
 
 ```rust
-use carve_isa::register;
-use carve_lang::{assemble_instructions, check_assembly_atom};
+use bsed_isa::register;
+use bsed_lang::{assemble_instructions, check_assembly_atom};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Register the built-in open-source 24-family backend once at startup.
@@ -170,10 +170,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-To keep compile times and binary sizes small when embedding `carve-isa`, select only the families you need:
+To keep compile times and binary sizes small when embedding `bsed-isa`, select only the families you need:
 
 ```toml
 [dependencies]
-carve-lang = "1"
-carve-isa = { version = "1", default-features = false, features = ["x86", "arm64"] }
+bsed-lang = "1"
+bsed-isa = { version = "1", default-features = false, features = ["x86", "arm64"] }
 ```

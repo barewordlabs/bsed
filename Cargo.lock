@@ -162,6 +162,201 @@ dependencies = [
 ]
 
 [[package]]
+name = "bsed-cli"
+version = "1.1.0"
+dependencies = [
+ "anyhow",
+ "bsed-isa",
+ "bsed-lang",
+ "clap",
+ "clap_complete",
+ "hex",
+ "ignore",
+ "memchr",
+ "object",
+ "regex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "similar",
+ "tempfile",
+]
+
+[[package]]
+name = "bsed-isa"
+version = "1.1.0"
+dependencies = [
+ "bsed-isa-amdgpu",
+ "bsed-isa-arc",
+ "bsed-isa-arm64",
+ "bsed-isa-avr",
+ "bsed-isa-ebc",
+ "bsed-isa-ebpf",
+ "bsed-isa-hexagon",
+ "bsed-isa-loongarch",
+ "bsed-isa-mcs51",
+ "bsed-isa-mips",
+ "bsed-isa-mos6502",
+ "bsed-isa-msp430",
+ "bsed-isa-pic",
+ "bsed-isa-powerpc",
+ "bsed-isa-riscv",
+ "bsed-isa-sparc",
+ "bsed-isa-systemz",
+ "bsed-isa-tricore",
+ "bsed-isa-v850",
+ "bsed-isa-w65c816",
+ "bsed-isa-wasm",
+ "bsed-isa-x86",
+ "bsed-isa-xtensa",
+ "bsed-isa-z80",
+ "bsed-lang",
+]
+
+[[package]]
+name = "bsed-isa-amdgpu"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-isa-arc"
+version = "1.1.0"
+dependencies = [
+ "bsed-isa-arc32",
+ "bsed-isa-arc32be",
+]
+
+[[package]]
+name = "bsed-isa-arc32"
+version = "1.1.0"
+dependencies = [
+ "bsed-isa-arc32-tables",
+]
+
+[[package]]
+name = "bsed-isa-arc32-tables"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-isa-arc32be"
+version = "1.1.0"
+dependencies = [
+ "bsed-isa-arc32be-tables",
+]
+
+[[package]]
+name = "bsed-isa-arc32be-tables"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-isa-arm64"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-isa-avr"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-isa-ebc"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-isa-ebpf"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-isa-hexagon"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-isa-loongarch"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-isa-mcs51"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-isa-mips"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-isa-mos6502"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-isa-msp430"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-isa-pic"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-isa-powerpc"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-isa-riscv"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-isa-sparc"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-isa-systemz"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-isa-tricore"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-isa-v850"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-isa-w65c816"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-isa-wasm"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-isa-x86"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-isa-xtensa"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-isa-z80"
+version = "1.1.0"
+
+[[package]]
+name = "bsed-lang"
+version = "1.1.0"
+dependencies = [
+ "bytes",
+ "criterion",
+ "hex",
+ "im",
+ "leb128fmt",
+ "lzma-rust2",
+ "memchr",
+ "proptest",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "bstr"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -182,201 +377,6 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
-
-[[package]]
-name = "carve-cli"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "carve-isa",
- "carve-lang",
- "clap",
- "clap_complete",
- "hex",
- "ignore",
- "memchr",
- "object",
- "regex",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
- "similar",
- "tempfile",
-]
-
-[[package]]
-name = "carve-isa"
-version = "1.0.0"
-dependencies = [
- "carve-isa-amdgpu",
- "carve-isa-arc",
- "carve-isa-arm64",
- "carve-isa-avr",
- "carve-isa-ebc",
- "carve-isa-ebpf",
- "carve-isa-hexagon",
- "carve-isa-loongarch",
- "carve-isa-mcs51",
- "carve-isa-mips",
- "carve-isa-mos6502",
- "carve-isa-msp430",
- "carve-isa-pic",
- "carve-isa-powerpc",
- "carve-isa-riscv",
- "carve-isa-sparc",
- "carve-isa-systemz",
- "carve-isa-tricore",
- "carve-isa-v850",
- "carve-isa-w65c816",
- "carve-isa-wasm",
- "carve-isa-x86",
- "carve-isa-xtensa",
- "carve-isa-z80",
- "carve-lang",
-]
-
-[[package]]
-name = "carve-isa-amdgpu"
-version = "1.0.0"
-
-[[package]]
-name = "carve-isa-arc"
-version = "1.0.0"
-dependencies = [
- "carve-isa-arc32",
- "carve-isa-arc32be",
-]
-
-[[package]]
-name = "carve-isa-arc32"
-version = "1.0.0"
-dependencies = [
- "carve-isa-arc32-tables",
-]
-
-[[package]]
-name = "carve-isa-arc32-tables"
-version = "1.0.0"
-
-[[package]]
-name = "carve-isa-arc32be"
-version = "1.0.0"
-dependencies = [
- "carve-isa-arc32be-tables",
-]
-
-[[package]]
-name = "carve-isa-arc32be-tables"
-version = "1.0.0"
-
-[[package]]
-name = "carve-isa-arm64"
-version = "1.0.0"
-
-[[package]]
-name = "carve-isa-avr"
-version = "1.0.0"
-
-[[package]]
-name = "carve-isa-ebc"
-version = "1.0.0"
-
-[[package]]
-name = "carve-isa-ebpf"
-version = "1.0.0"
-
-[[package]]
-name = "carve-isa-hexagon"
-version = "1.0.0"
-
-[[package]]
-name = "carve-isa-loongarch"
-version = "1.0.0"
-
-[[package]]
-name = "carve-isa-mcs51"
-version = "1.0.0"
-
-[[package]]
-name = "carve-isa-mips"
-version = "1.0.0"
-
-[[package]]
-name = "carve-isa-mos6502"
-version = "1.0.0"
-
-[[package]]
-name = "carve-isa-msp430"
-version = "1.0.0"
-
-[[package]]
-name = "carve-isa-pic"
-version = "1.0.0"
-
-[[package]]
-name = "carve-isa-powerpc"
-version = "1.0.0"
-
-[[package]]
-name = "carve-isa-riscv"
-version = "1.0.0"
-
-[[package]]
-name = "carve-isa-sparc"
-version = "1.0.0"
-
-[[package]]
-name = "carve-isa-systemz"
-version = "1.0.0"
-
-[[package]]
-name = "carve-isa-tricore"
-version = "1.0.0"
-
-[[package]]
-name = "carve-isa-v850"
-version = "1.0.0"
-
-[[package]]
-name = "carve-isa-w65c816"
-version = "1.0.0"
-
-[[package]]
-name = "carve-isa-wasm"
-version = "1.0.0"
-
-[[package]]
-name = "carve-isa-x86"
-version = "1.0.0"
-
-[[package]]
-name = "carve-isa-xtensa"
-version = "1.0.0"
-
-[[package]]
-name = "carve-isa-z80"
-version = "1.0.0"
-
-[[package]]
-name = "carve-lang"
-version = "1.0.0"
-dependencies = [
- "bytes",
- "criterion",
- "hex",
- "im",
- "leb128fmt",
- "lzma-rust2",
- "memchr",
- "proptest",
- "schemars",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
-]
 
 [[package]]
 name = "cast"

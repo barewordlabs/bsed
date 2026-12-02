@@ -1,35 +1,53 @@
-# Carve on the command line
+# `bsed` on the command line
 
 > **Docs:** [README](../README.md) · **CLI Reference** · [Assembly Guide](assembly.md) · [Pattern Language](language.md) · [Patching & Safety](patching-and-safety.md)
 
-`carve` searches, inspects, and patches binary files using byte offsets, hex
+`bsed` searches, inspects, and patches binary files using byte offsets, hex
 masks, strings, byte regexes, typed structural patterns, and multi-ISA assembly
-templates. Install it via `brew install barewordlabs/tap/carve`,
-`cargo binstall carve-cli`, `winget install BarewordLabs.Carve`, or
-`cargo install --locked carve-cli`. Run `carve --help` for commands and
-`carve search --help` for search options.
+templates. Install it via `brew install barewordlabs/tap/bsed`, Scoop
+(`scoop bucket add barewordlabs https://github.com/barewordlabs/scoop-bucket && scoop install bsed`),
+Winget (`winget install BarewordLabs.bsed`), Linux `.deb`/`.rpm`/static `musl`
+archives from [GitHub Releases](https://github.com/barewordlabs/bsed/releases),
+or from source via `cargo install --git https://github.com/barewordlabs/bsed bsed-cli`.
+Run `bsed cheatsheet` for a quick-reference guide, `bsed --help` for commands,
+and `bsed search --help` for search options.
 
-The standalone `carve` binary includes built-in open-source assembly support
-for **24 processor families** (x86/x86-64, ARM64/ARM64e, RISC-V, WebAssembly,
-MIPS, PowerPC, SPARC, LoongArch, SystemZ, Hexagon, Xtensa, TriCore, V850, ARC,
-eBPF, EBC, AVR, MSP430, MCS-51, PIC/dsPIC, MOS 6502, WDC 65C816, Z80/GBZ80, and
-AMDGPU) via focused `mkasm --surface template` codecs. For durable Program
-Databases, format-aware Mach-O/ELF/PE structural patching and signing,
-decompilation, emulation, and live instrumentation, see
-[Splice](https://barewordlabs.com/get/) (free Community edition).
+The standalone `bsed` release binary includes built-in open-source assembly
+support for **7 mainstream processor families** (x86/x86-64, ARM64/ARM64e,
+RISC-V, WebAssembly, MIPS, PowerPC, and eBPF) via focused
+`mkasm --surface template` codecs. **17 additional families** (SPARC,
+LoongArch, SystemZ, Hexagon, Xtensa, TriCore, V850, ARC, EBC, AVR, MSP430,
+MCS-51, PIC/dsPIC, MOS 6502, WDC 65C816, Z80/GBZ80, and AMDGPU) are available
+when building from source with `--features all-isas` or
+`--features bsed-isa/<family>`. For durable Program Databases, format-aware
+Mach-O/ELF/PE structural patching and signing, decompilation, emulation, and
+live instrumentation, see [Splice](https://barewordlabs.com/get/) (free
+Community edition).
+
+## Terminal colors
+
+Human-readable output (`search`, `dump`, `diff`, `patch`/`run`/`apply` previews,
+and `stderr` diagnostics) uses ANSI 16-color styling automatically when writing
+to an interactive terminal (`--color auto`). Pass `--no-colors` (or alias
+`--no-color`) or `--color never` anywhere on the command line to disable ANSI
+escape codes, or `--color always` to force them through pipes. In `auto` mode,
+`NO_COLOR` and `TERM=dumb` disable color and `CLICOLOR_FORCE` enables it.
+Machine-readable and binary modes (`--json`, `--patch`, `--raw`, `--hex`,
+`--offsets`, `--plain`, `-l`, `-L`, `-0`, `undump`, `fmt`, `completions`) and
+named `-o FILE` outputs never emit ANSI escape codes.
 
 ## Search
 
 ```sh
-carve '50 4b 03 04' downloads/ -g '*.zip'
-carve 'ab ?? c? ?4' data.bin -C 8
-carve -Fi 'version' assets/ -l0
-carve -E '(?P<tag>REC)[\x00-\x7f]{2}' data.bin --json
-carve 'tag=<52 45 43> size=u16le where { size.value >= minimum }' \
+bsed '50 4b 03 04' downloads/ -g '*.zip'
+bsed 'ab ?? c? ?4' data.bin -C 8
+bsed -Fi 'version' assets/ -l0
+bsed -E '(?P<tag>REC)[\x00-\x7f]{2}' data.bin --json
+bsed 'tag=<52 45 43> size=u16le where { size.value >= minimum }' \
     --bind minimum:Int=16 --json records.bin
-carve -D 'pattern header = <43 56>' --carve 'header' assets/
-carve -e '89 50 4e 47' -e 'ff d8 ff' assets/ --json
-carve --literal 'VERSION' --byte-regex 'build-[0-9]+' --structural 'tag=<52 43> size=u16le' data.bin
+bsed -D 'pattern header = <43 56>' --bsed 'header' assets/
+bsed -e '89 50 4e 47' -e 'ff d8 ff' assets/ --json
+bsed --literal 'VERSION' --byte-regex 'build-[0-9]+' --structural 'tag=<52 43> size=u16le' data.bin
 ```
 
 Search is the default command. Supply a positional pattern or repeat `-e EXPR`
@@ -38,8 +56,8 @@ Results are ordered by file, then by the start of the whole match. Ties use
 command-line order. Multiple patterns matching at the same offset each count.
 JSON identifies them with a one-based `pattern` number. Compact and spaced hex accept
 `??` for one byte and `A?` or `?F` for one nibble. Other expressions use the
-Carve grammar. Use `--carve` to disambiguate a name such as `face`. Pattern
-files use the Carve grammar by default and plain assembly under `--asm`. `-F` searches literal UTF-8. `-E` searches
+Bsed grammar. Use `--bsed` to disambiguate a name such as `face`. Pattern
+files use the Bsed grammar by default and plain assembly under `--asm`. `-F` searches literal UTF-8. `-E` searches
 byte regexes, including NUL and non-UTF-8 bytes. `-i` folds ASCII case.
 Use `--literal TEXT`, `--byte-regex REGEX`, and `--structural PATTERN` to mix
 syntaxes in one invocation. Each accepts a complete inline expression and
@@ -50,7 +68,7 @@ Files and directories can be mixed. Directory searches recurse in sorted
 order and honor ignore files. `--hidden`, `--no-ignore`, `-L` (follow
 symlinks), and repeatable `-g GLOB` control traversal. As in ripgrep, an
 explicit matching glob takes precedence over ignore and hidden-file filters.
-With no path, Carve
+With no path, Bsed
 reads piped stdin or searches the current directory at a terminal. Use `-` to
 select stdin explicitly. Explicitly named FIFOs and shell process substitutions also accept byte ranges. If stdin supplies a pattern, the default search root
 is the current directory.
@@ -84,29 +102,29 @@ semicolons or newlines. A single-quoted shell argument preserves semicolons,
 
 ~~~sh
 # Find two adjacent x86 instructions anywhere in a file, including a raw blob.
-carve --asm 'add ecx, 1; add edx, 1' data.bin --offsets
+bsed --asm 'add ecx, 1; add edx, 1' data.bin --offsets
 
 # Capture a register, then require that same register in the second instruction.
-carve --asm --arch x86_64 'add $r:gpr32, 1; add $r, 2' data.bin --captures
+bsed --asm --arch x86_64 'add $r:gpr32, 1; add $r, 2' data.bin --captures
 
 # Choose the x86 interpretation of an ambiguous mnemonic, even inside an ARM image.
-carve --asm --arch x86_64 'nop' image.bin
+bsed --asm --arch x86_64 'nop' image.bin
 
 # Preview a sequence rewrite that reuses the captured register.
-carve patch data.bin --asm --find 'add ecx, 1; add $r:gpr32, 1' \
+bsed patch data.bin --asm --find 'add ecx, 1; add $r:gpr32, 1' \
     --replace 'add ecx, 2; add $r, 2'
 
 # Assemble concrete instructions at a checked file offset and write a new file.
-carve patch data.bin --asm --at 0x20 --expect-bytes 21040091 \
+bsed patch data.bin --asm --at 0x20 --expect-bytes 21040091 \
     --replace 'add x1, x1, #2' -o updated.bin
 
 # Run a rule entirely in a pipe. This prints 21080091.
-printf '21040091' | carve undump -p | \
-    carve run --asm -e 'add x1, x1, #1 => add x1, x1, #2' -o - | carve dump -p
+printf '21040091' | bsed undump -p | \
+    bsed run --asm -e 'add x1, x1, #1 => add x1, x1, #2' -o - | bsed dump -p
 ~~~
 
 Architecture belongs to the instruction sequence. An explicit `--arch ARCH`
-selects its instruction set for every input. Otherwise Carve compiles the whole
+selects its instruction set for every input. Otherwise Bsed compiles the whole
 sequence against its instruction-template backends. For rewrites, the search
 and replacement must compile together. Distinctive operands such as `ecx` or
 `x1, x1, #1` can resolve the dialect even on raw stdin or inside a file for a
@@ -115,14 +133,14 @@ An operand written as `_` matches any operand in that position. A named
 operand such as `$r:gpr32` keeps its register class and can be reused in the
 rest of the sequence or in the replacement.
 
-When several instruction sets accept the syntax, Carve uses each input's
+When several instruction sets accept the syntax, Bsed uses each input's
 architecture metadata to break the tie. It recognizes ELF, PE/COFF, TE, Mach-O
 (including universal binaries), and WebAssembly. It probes the original header
 once per input, even when the selected bytes are far from that header. An unresolved choice lists the candidate
 architectures and asks for `--arch`. For example, raw `nop` could mean an x86,
 ARM, or WebAssembly instruction. Add `--syntax-only` to require resolution
 from the query alone on every input. WebAssembly templates whose immediate codecs
-are independent of address width can use either width. Carve chooses wasm32 for
+are independent of address width can use either width. Bsed chooses wasm32 for
 that shared syntax. A width-dependent memory argument or a boundary decoder
 requested with `--code-start` uses the module's import, table, and memory
 declarations. For raw Wasm with instruction boundaries, use `--arch wasm32`
@@ -134,14 +152,14 @@ compatible instruction-template family.
 Searches cover the selected file bytes, including embedded code and data outside
 executable sections. Instruction matches follow the ISA's alignment in file
 coordinates. To match only whole instructions, use `--code-start OFFSET` with
-a known instruction start, such as a function's file offset. Carve decodes
+a known instruction start, such as a function's file offset. Bsed decodes
 forward from there through the end of the selected range and checks instruction
 boundaries before counting matches. A truncated final instruction is excluded.
 Use `-s` and `--length` to select the code of interest. This also works
 with `extract`, `patch` and `run`.
 
 ~~~sh
-carve patch example.o --asm --code-start 0x40 -s 0x40 --length 32 \
+bsed patch example.o --asm --code-start 0x40 -s 0x40 --length 32 \
     --find 'add ecx, 1' --emit '<83 c1 02>'
 ~~~
 
@@ -151,8 +169,8 @@ packet braces selects the ISA's duplex syntax.
 Each repeated `-e` or `-f` supplies a separate sequence and can infer its own
 architecture. `extract --asm` accepts the same queries as search. In
 `patch --asm`, `--replace` accepts assembly and `--emit` accepts native
-Carve emissions, including captured bytes, computed scalars and guarded arms.
-Existing bare assembly emissions with `--emit` also work. With `--at`, Carve uses the shortest canonical encoding of
+Bsed emissions, including captured bytes, computed scalars and guarded arms.
+Existing bare assembly emissions with `--emit` also work. With `--at`, Bsed uses the shortest canonical encoding of
 each concrete instruction and takes `--expect-bytes` in hex. When a Mach-O slice
 supplies the dialect for an offset edit, the entire removal must fit in that
 slice, including when its width comes from the assembled replacement. The usual match counts, width checks, previews, and
@@ -165,7 +183,7 @@ without input bytes. Add `--syntax-only` when checking for a unique dialect.
 `extract` uses all the search syntax and defaults to concatenating the selected
 bytes on stdout. `search --raw` does the same. Use `--hex` for one hex line per
 result or `--offsets` for absolute offsets. `--select NAME` projects a native
-capture, a dotted field from a named Carve pattern, or a numbered or named
+capture, a dotted field from a named Bsed pattern, or a numbered or named
 regex group. An absent field skips that match. `--select 0` selects the whole
 match. Alignment, ordering and overlap use whole-match positions. Context and
 output offsets use the selected field. With a selector, JSON also includes
@@ -173,11 +191,11 @@ output offsets use the selected field. With a selector, JSON also includes
 
 ~~~sh
 # Extract the payload of each length-prefixed record into one file.
-carve extract '<52 43> n=u8 payload=??#{n.value}' records.bin \
+bsed extract '<52 43> n=u8 payload=??#{n.value}' records.bin \
     --select payload -o payloads.bin
 
 # Print only the payload's offset, including when the input comes from a pipe.
-carve extract -D 'pattern record = <52 43> n=u8 payload=??#{n.value}' \
+bsed extract -D 'pattern record = <52 43> n=u8 payload=??#{n.value}' \
     'item=record' --select item.payload --offsets records.bin
 ~~~
 
@@ -190,11 +208,11 @@ one streaming pass even with several expressions or piped input.
 ## Hex dumps and reconstruction
 
 ```sh
-carve dump -s 0x20 -l 64 -c 16 -g 1 data.bin
-carve dump data.bin | carve undump -o restored.bin
-printf '52 45 43 01 00' | carve undump -p | carve dump
-carve dump -ab data.bin | carve undump -b -o restored.bin
-carve dump --raw -s 0x120 -l 48 data.bin -o header.bin
+bsed dump -s 0x20 -l 64 -c 16 -g 1 data.bin
+bsed dump data.bin | bsed undump -o restored.bin
+printf '52 45 43 01 00' | bsed undump -p | bsed dump
+bsed dump -ab data.bin | bsed undump -b -o restored.bin
+bsed dump --raw -s 0x120 -l 48 data.bin -o header.bin
 ```
 
 `dump` prints addresses, grouped hex, and printable ASCII. Set `-c` for
@@ -213,16 +231,16 @@ and `--raw` copies the specified range directly.
 ## Compare, replay, and reverse
 
 ~~~sh
-carve diff original.bin revised.bin
-carve diff original.bin revised.bin --patch -o changes.json
-carve apply original.bin -f changes.json -o rebuilt.bin
-carve apply rebuilt.bin -f changes.json --reverse -o restored.bin
+bsed diff original.bin revised.bin
+bsed diff original.bin revised.bin --patch -o changes.json
+bsed apply original.bin -f changes.json -o rebuilt.bin
+bsed apply rebuilt.bin -f changes.json --reverse -o restored.bin
 
 # Copy checked changes directly between compatible inputs.
-carve diff original.bin revised.bin --patch | carve apply another.bin -i
+bsed diff original.bin revised.bin --patch | bsed apply another.bin -i
 
 # Replace a byte, insert bytes, and delete a byte in original file coordinates.
-carve apply record.bin -e '0x4:01:02' -e '0x10::cafe' -e '0x20:ff:' -o changed.bin
+bsed apply record.bin -e '0x4:01:02' -e '0x10::cafe' -e '0x20:ff:' -o changed.bin
 ~~~
 
 `diff` reports old and new offsets, byte counts, and a sample of each changed
@@ -242,7 +260,7 @@ steps in reverse order. Rule previews from `run --json` and `patch --json`
 include their rule, bindings, selected architecture, range, match count and
 imported library sources. Applying one re-evaluates the rule and checks the
 result against the recorded edits. This includes stages that matched and made
-no change. When reversing, Carve checks the rule against the reconstructed
+no change. When reversing, Bsed checks the rule against the reconstructed
 original. Offset previews retain the expected original bytes as well.
 `apply --checked` requires these preconditions in every step. For transferring
 the byte edits alone, use `apply --edits-only`. Diff plans and older previews
@@ -252,10 +270,10 @@ retain their byte-delta behavior. All steps must succeed before publication.
 ## Patch by pattern or offset
 
 ```sh
-carve patch record.bin --find '52 45 43 01' --replace '52 45 43 02'
-carve patch record.bin --at 0x03 --expect-bytes 01 --replace 02 -i
-carve patch record.bin -F --find OLD --replace NEW --all -o updated.bin
-carve patch record.bin --find 'tag=<52 45 43> n=u8' --emit 'tag {n.value + 1}:u8' -o -
+bsed patch record.bin --find '52 45 43 01' --replace '52 45 43 02'
+bsed patch record.bin --at 0x03 --expect-bytes 01 --replace 02 -i
+bsed patch record.bin -F --find OLD --replace NEW --all -o updated.bin
+bsed patch record.bin --find 'tag=<52 45 43> n=u8' --emit 'tag {n.value + 1}:u8' -o -
 ```
 
 A rewrite previews the offsets and original/replacement bytes by default.
@@ -271,7 +289,7 @@ hard-linked to the old inode continue to refer to the old contents.
 Pattern edits require one match by default. Use `--expect 2`, `--expect 2..5`,
 or `--all` (one or more) to change the requirement. Overlapping edit ranges
 fail. `--resize` enables width changes, including an empty replacement for
-deletion. When a replacement reuses a captured branch target, Carve computes
+deletion. When a replacement reuses a captured branch target, Bsed computes
 the displacement from the instruction's final output offset. This includes
 bytes added or removed by earlier matches in the same rule.
 
@@ -280,7 +298,7 @@ replacement length by default. `--remove N` specifies the original length
 explicitly. For example, `--at 0 --remove 0 --replace cafe --resize` inserts
 two bytes at the beginning. Direct offset writes copy the unchanged prefix
 and suffix in bounded blocks, including when a resize moves the suffix.
-On macOS and Linux, Carve skips holes reported by the filesystem. An identical
+On macOS and Linux, Bsed skips holes reported by the filesystem. An identical
 in-place edit leaves the original file and its hard links intact. In-place
 publication streams macOS resource forks and Windows named data streams.
 Ordinary extended attributes are copied one value at a time.
@@ -289,23 +307,23 @@ Ordinary extended attributes are copied one value at a time.
 
 A rule contains a match pattern, an optional `where` predicate, `=>`, and an
 emission. The same source can be passed as a shell argument, read from a
-`.carve` file, or piped on stdin. Single quotes keep the shell from expanding
-Carve's backticks, dollar signs, and other punctuation.
+`.bsed` file, or piped on stdin. Single quotes keep the shell from expanding
+Bsed's backticks, dollar signs, and other punctuation.
 
 ```sh
 # Re-encode a captured scalar; the new copy has the same byte width.
-carve run -e 'tag=<52 45 43> n=u16le => tag {n.value + delta}:u16le' \
+bsed run -e 'tag=<52 45 43> n=u16le => tag {n.value + delta}:u16le' \
     --bind delta:Int=1 records.bin --all -o updated.bin
 
 # Guarded emission and two sequential steps, entirely inline.
-printf '01' | carve undump -p | \
-    carve run -e 'v=u8 => { case when { v.value == 1 } => <02> case else => v }' \
-              -e '<02> => <03>' -o - | carve dump -p
+printf '01' | bsed undump -p | \
+    bsed run -e 'v=u8 => { case when { v.value == 1 } => <02> case else => v }' \
+              -e '<02> => <03>' -o - | bsed dump -p
 
 # Validate or run the very same rule from a file.
-carve check update.carve
-carve run update.carve records.bin -o updated.bin
-carve run -f first.carve -e '<01> => <02>' -f last.carve records.bin -i
+bsed check update.bsed
+bsed run update.bsed records.bin -o updated.bin
+bsed run -f first.bsed -e '<01> => <02>' -f last.bsed records.bin -i
 ```
 
 Repeat `-e RULE` and `-f FILE` in execution order. In `run SCRIPT INPUT`, the
@@ -317,7 +335,7 @@ unspecified options from the command line. For example, this inline script
 expands every matching record tag and then changes exactly one version field.
 
 ~~~sh
-carve run records.bin -o updated.bin -e '
+bsed run records.bin -o updated.bin -e '
 --- expect=1.. resize
 <52 43> => <52 45 43>
 --- expect=1 preserve
@@ -326,18 +344,18 @@ carve run records.bin -o updated.bin -e '
 
 Each rule matches the preceding stage's bytes. Its replacements become searchable
 in the next stage. Captured branch targets keep the numeric address decoded from
-that stage's input. Carve encodes each replacement branch at its new output
+that stage's input. Bsed encodes each replacement branch at its new output
 position, including size changes from earlier matches in that stage. Ambiguous
 assembly uses the original binary's architecture header even if a rule rewrites it.
 
-All stages must succeed before Carve publishes a file, writes binary stdout, or
+All stages must succeed before Bsed publishes a file, writes binary stdout, or
 prints a preview. An in-place script whose final bytes equal the original keeps
-the original inode and its hard links. A script may begin with `#!/usr/bin/env -S carve run`.
-`carve check -e SOURCE` compiles every stage and validates supplied typed
+the original inode and its hard links. A script may begin with `#!/usr/bin/env -S bsed run`.
+`bsed check -e SOURCE` compiles every stage and validates supplied typed
 bindings, including enum values and assembly operands. Choose `--kind pattern` or
-`--kind library` to check those source forms. `carve fmt` preserves a leading
-interpreter line. Use `carve fmt --asm` for bare assembly rules or
-`carve fmt --asm --kind pattern` for searches. The formatter accepts the same
+`--kind library` to check those source forms. `bsed fmt` preserves a leading
+interpreter line. Use `bsed fmt --asm` for bare assembly rules or
+`bsed fmt --asm --kind pattern` for searches. The formatter accepts the same
 architecture and binding options as `check` and writes one instruction per
 line, preserving packet boundaries and script stages.
 
@@ -351,7 +369,7 @@ with `--enum Flavor=old,new`. An omitted binding type defaults to `Int`.
 Bytes use hex. Structural patterns and rules support the language's captures,
 alternatives, assertions, anchors, ranges, repetition, string encodings, and
 assembly atoms. Supply `--arch ARCH` when mixing backtick assembly atoms with
-other Carve syntax. Use `--asm` for a plain instruction sequence with inference.
+other Bsed syntax. Use `--asm` for a plain instruction sequence with inference.
 
 For relocation emissions, `run --base ADDRESS` sets the address of file offset
 zero (default zero). Local labels resolve within the emission. Supply external
@@ -360,7 +378,7 @@ Cartridge-owned object relocation records and automatic executable-format
 repair belong to the Splice host.
 
 ```sh
-carve run --arch x86_64 --symbol absolute:table=0x2000 \
+bsed run --arch x86_64 --symbol absolute:table=0x2000 \
     -e '<00 00 00 00> => relocate x86_64 { relocate data_abs32le target `u32le $target` symbol("absolute", "table", 4); }' \
     record.bin -o updated.bin
 ```
@@ -371,7 +389,7 @@ together. For example, this command supplies an integer property entirely
 from the shell.
 
 ```sh
-carve run -e '@0 u8 => {.version}:u8' record.bin \
+bsed run -e '@0 u8 => {.version}:u8' record.bin \
   --target '{"schema":{"root":"Record","structural":[{"name":"Record","members":[{"Property":{"name":"version","result":"Int"}}]}]},"facts":{"root":"one","nodes":[{"id":"one","kind":"Record","properties":[{"member":"version","result":{"Value":{"Int":7}}}]}]}}'
 ```
 
@@ -393,7 +411,7 @@ bytes from an optional instruction anchor. On a pipe it counts the stream to EOF
 and retains only the needed window. Actual `patch --at` writes check the
 original bytes and stream any instruction-boundary checks with bounded memory.
 A pipe is spooled to a temporary file through EOF. When a regular file is
-patched to stdout, Carve stages and checks the result before emitting bytes.
+patched to stdout, Bsed stages and checks the result before emitting bytes.
 Actual `patch --find` writes scan the original input and stage the output in
 bounded blocks, including `--all`, assembly and size changes. Captures refer to
 original byte ranges. Branches use their captured target and the final output

@@ -1,0 +1,748 @@
+//! Rich, rustc-style source diagnostics and contextual hints for CLI errors.
+use std::{
+    error::Error as StdError,
+    fmt,
+    io::{self, Write},
+};
+
+use bsed_lang::{
+    BsedError, SourceText,
+    syntax::{ErrorLocation, SyntaxError},
+};
+
+use crate::color::Palette;
+
+/// Wraps a [`BsedError`] together with its original [`SourceText`] so the CLI
+/// can render source snippets, underlined spans, and actionable hints.
+#[derive(Debug)]
+pub struct SourceDiagnostic {
+    pub kind: &'static str,
+    pub source: SourceText,
+    pub error: BsedError,
+}
+
+impl SourceDiagnostic {
+    pub fn new(kind: &'static str, source: SourceText, error: BsedError) -> Self {
+        Self {
+            kind,
+            source,
+            error,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn render(&self, p: Palette, out: &mut dyn Write) -> io::Result<()> {
+        self.render_with_context(&[], p, out)
+    }
+
+    pub fn render_with_context(
+        &self,
+        outer_context: &[String],
+        p: Palette,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
+        let base = format!(
+            "compile {} {}: {}",
+            self.kind,
+            self.source.path().display(),
+            self.error
+        );
+        let headline = if outer_context.is_empty() {
+            base
+        } else {
+            format!("{}: {base}", outer_context.join(": "))
+        };
+        writeln!(
+            out,
+            "{}error{}: {}{}{}",
+            p.bold_red(),
+            p.reset(),
+            p.bold(),
+            headline,
+            p.reset()
+        )?;
+
+        let text = self.source.text().unwrap_or_default();
+        let path = self.source.path().display();
+
+        if !text.is_empty() {
+            let span = locate_span(text, &self.error);
+            let (line_no, col_start, col_end, line_text) = line_window(text, span.start, span.end);
+            let gutter_width = line_no.to_string().len().max(2);
+
+            writeln!(
+                out,
+                "{:>width$}{}-->{} {path}:{line_no}:{col_start}",
+                "",
+                p.cyan(),
+                p.reset(),
+                width = gutter_width
+            )?;
+            writeln!(
+                out,
+                "{:>width$} {}|{}",
+                "",
+                p.cyan(),
+                p.reset(),
+                width = gutter_width
+            )?;
+            writeln!(
+                out,
+                "{}{line_no:>width$}{} {}|{} {line_text}",
+                p.cyan(),
+                p.reset(),
+                p.cyan(),
+                p.reset(),
+                width = gutter_width
+            )?;
+
+            let pad = " ".repeat(col_start.saturating_sub(1));
+            let caret_len = col_end.saturating_sub(col_start).max(1);
+            let carets = "^".repeat(caret_len);
+            if let Some(label) = span.label {
+                writeln!(
+                    out,
+                    "{:>width$} {}|{} {pad}{}{carets} {label}{}",
+                    "",
+                    p.cyan(),
+                    p.reset(),
+                    p.bold_red(),
+                    p.reset(),
+                    width = gutter_width
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "{:>width$} {}|{} {pad}{}{carets}{}",
+                    "",
+                    p.cyan(),
+                    p.reset(),
+                    p.bold_red(),
+                    p.reset(),
+                    width = gutter_width
+                )?;
+            }
+            writeln!(
+                out,
+                "{:>width$} {}|{}",
+                "",
+                p.cyan(),
+                p.reset(),
+                width = gutter_width
+            )?;
+        }
+
+        // Extra structured detail for assembly errors (expected/actual & operand classes).
+        if let BsedError::Syntax(SyntaxError::Assembly(detail)) = &self.error {
+            if let Some(arch) = &detail.architecture {
+                write_note(out, p, &format!("architecture: {arch}"))?;
+            }
+            if let (Some(expected), Some(actual)) = (&detail.expected, &detail.actual) {
+                write_note(out, p, &format!("expected {expected}, found `{actual}`"))?;
+            }
+            if !detail.classes.is_empty() {
+                let shown: Vec<String> = detail
+                    .classes
+                    .iter()
+                    .take(10)
+                    .map(|(class, kind, _)| format!("{class} ({kind})"))
+                    .collect();
+                let suffix = if detail.classes.len() > 10 {
+                    format!(", ... (+{} more)", detail.classes.len() - 10)
+                } else {
+                    String::new()
+                };
+                write_note(
+                    out,
+                    p,
+                    &format!("valid operand classes: {}{suffix}", shown.join(", ")),
+                )?;
+            }
+        }
+
+        for hint in contextual_hints(self.kind, text, &self.error) {
+            write_help(out, p, &hint)?;
+        }
+
+        Ok(())
+    }
+}
+
+impl fmt::Display for SourceDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "compile {} {}: {}",
+            self.kind,
+            self.source.path().display(),
+            self.error
+        )
+    }
+}
+
+impl StdError for SourceDiagnostic {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&self.error)
+    }
+}
+
+/// Top-level CLI error renderer. Renders structured [`SourceDiagnostic`] errors
+/// with snippets and hints, and styles multi-line `hint:`/`note:` lines on ordinary errors.
+pub fn render_error(error: &anyhow::Error, p: Palette, out: &mut dyn Write) -> io::Result<()> {
+    let mut outer_context = Vec::new();
+    for cause in error.chain() {
+        if let Some(diag) = cause.downcast_ref::<SourceDiagnostic>() {
+            return diag.render_with_context(&outer_context, p, out);
+        }
+        outer_context.push(cause.to_string());
+    }
+
+    let rendered = format!("{error:#}");
+    let mut lines = rendered.lines();
+    if let Some(first) = lines.next() {
+        writeln!(out, "{}bsed:{} {first}", p.bold_red(), p.reset())?;
+    }
+    for line in lines {
+        let trimmed = line.trim_start();
+        if let Some(help) = trimmed.strip_prefix("hint: ") {
+            write_help(out, p, help)?;
+        } else if let Some(note) = trimmed.strip_prefix("note: ") {
+            write_note(out, p, note)?;
+        } else {
+            writeln!(out, "{line}")?;
+        }
+    }
+    Ok(())
+}
+
+fn write_help(out: &mut dyn Write, p: Palette, text: &str) -> io::Result<()> {
+    writeln!(
+        out,
+        "  {}= {}help{}: {text}",
+        p.cyan(),
+        p.bold_green(),
+        p.reset()
+    )
+}
+
+fn write_note(out: &mut dyn Write, p: Palette, text: &str) -> io::Result<()> {
+    writeln!(out, "  {}= {}note{}: {text}", p.cyan(), p.bold(), p.reset())
+}
+
+struct LocatedSpan {
+    start: usize,
+    end: usize,
+    label: Option<String>,
+}
+
+fn locate_span(text: &str, error: &BsedError) -> LocatedSpan {
+    match error {
+        BsedError::Syntax(SyntaxError::Assembly(detail)) => {
+            if let Some(loc) = &detail.location {
+                return span_from_location(
+                    text,
+                    loc,
+                    detail.architecture.as_ref().map(|a| format!("in `{a}`")),
+                );
+            }
+            if let Some(pos) = text.find(&detail.atom) {
+                return LocatedSpan {
+                    start: pos,
+                    end: pos + detail.atom.len(),
+                    label: Some(detail.message.clone()),
+                };
+            }
+            full_first_line(text, Some(detail.message.clone()))
+        }
+        BsedError::Relocation {
+            error: reloc,
+            location: Some(loc),
+        } => span_from_location(text, loc, Some(reloc.to_string())),
+        BsedError::Syntax(SyntaxError::Token { token, message }) => {
+            if let Some(ch) = parse_unbalanced_delimiter_message(message) {
+                return locate_unbalanced_span(text, ch);
+            }
+            if message.contains("missing `=>`") {
+                return full_first_line(text, Some("expected `pattern => replacement`".to_owned()));
+            }
+            if let Some((start, end)) = find_token_span(text, token) {
+                return LocatedSpan {
+                    start,
+                    end,
+                    label: Some(message.clone()),
+                };
+            }
+            full_first_line(text, Some(message.clone()))
+        }
+        BsedError::Syntax(SyntaxError::Unbalanced(ch)) => locate_unbalanced_span(text, *ch),
+        BsedError::Syntax(SyntaxError::MissingArrow) => {
+            full_first_line(text, Some("expected `pattern => replacement`".to_owned()))
+        }
+        BsedError::Syntax(SyntaxError::Empty) => LocatedSpan {
+            start: 0,
+            end: 0,
+            label: Some("source is empty".to_owned()),
+        },
+        BsedError::UnknownPattern(name) => {
+            if let Some((start, end)) = find_token_span(text, name) {
+                return LocatedSpan {
+                    start,
+                    end,
+                    label: Some(format!("not a built-in type or declared pattern `{name}`")),
+                };
+            }
+            full_first_line(text, Some(format!("unknown pattern `{name}`")))
+        }
+        BsedError::UnknownCapture(name) => {
+            if let Some((start, end)) = find_token_span(text, name) {
+                return LocatedSpan {
+                    start,
+                    end,
+                    label: Some(format!("no capture or --bind named `{name}` in scope")),
+                };
+            }
+            full_first_line(text, Some(format!("unavailable capture `{name}`")))
+        }
+        BsedError::SourceExpression(msg) | BsedError::Evaluation(msg) => {
+            if let Some(open) = text.find('{') {
+                let end = text[open..]
+                    .find('}')
+                    .map_or(text.len(), |rel| open + rel + 1);
+                return LocatedSpan {
+                    start: open,
+                    end,
+                    label: Some(msg.clone()),
+                };
+            }
+            full_first_line(text, Some(msg.clone()))
+        }
+        _ => full_first_line(text, None),
+    }
+}
+
+fn parse_unbalanced_delimiter_message(message: &str) -> Option<char> {
+    let rest = message.strip_prefix("unbalanced delimiter `")?;
+    let mut chars = rest.chars();
+    let ch = chars.next()?;
+    (chars.as_str() == "`").then_some(ch)
+}
+
+fn locate_unbalanced_span(text: &str, ch: char) -> LocatedSpan {
+    if let Some(pos) = find_unbalanced_delimiter(text, ch) {
+        let label = match ch {
+            '<' => "unclosed `<` — add a matching `>`".to_owned(),
+            '(' => "unclosed `(` — add a matching `)`".to_owned(),
+            '[' => "unclosed `[` — add a matching `]`".to_owned(),
+            '{' => "unclosed `{` — add a matching `}`".to_owned(),
+            '"' => "unclosed string literal `\"`".to_owned(),
+            '`' => "unclosed assembly backtick `` ` ``".to_owned(),
+            other => format!("unmatched `{other}`"),
+        };
+        return LocatedSpan {
+            start: pos,
+            end: (pos + ch.len_utf8()).min(text.len()),
+            label: Some(label),
+        };
+    }
+    full_first_line(text, Some(format!("unbalanced `{ch}`")))
+}
+
+fn span_from_location(text: &str, loc: &ErrorLocation, label: Option<String>) -> LocatedSpan {
+    let start = loc.start.byte.min(text.len());
+    let end = loc.end.byte.clamp(start, text.len());
+    LocatedSpan { start, end, label }
+}
+
+fn full_first_line(text: &str, label: Option<String>) -> LocatedSpan {
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with("//") {
+            let lead = line.len() - line.trim_start().len();
+            let line_start = start + lead;
+            let line_end = line_start + trimmed.len();
+            return LocatedSpan {
+                start: line_start,
+                end: line_end,
+                label,
+            };
+        }
+        start += line.len();
+    }
+    LocatedSpan {
+        start: 0,
+        end: text.len(),
+        label,
+    }
+}
+
+fn find_token_span(text: &str, token: &str) -> Option<(usize, usize)> {
+    if token.is_empty() || token == "<source>" {
+        return None;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let token_is_word = token.bytes().all(is_word);
+    if token_is_word {
+        let bytes = text.as_bytes();
+        let mut search_from = 0;
+        while let Some(rel) = text[search_from..].find(token) {
+            let start = search_from + rel;
+            let end = start + token.len();
+            let left_ok = start == 0 || !is_word(bytes[start - 1]);
+            let right_ok = end == bytes.len() || !is_word(bytes[end]);
+            if left_ok && right_ok {
+                return Some((start, end));
+            }
+            search_from = start + 1;
+        }
+    }
+    text.find(token).map(|start| (start, start + token.len()))
+}
+
+fn find_unbalanced_delimiter(text: &str, target: char) -> Option<usize> {
+    let (open, close) = match target {
+        '<' | '>' => ('<', '>'),
+        '(' | ')' => ('(', ')'),
+        '[' | ']' => ('[', ']'),
+        '{' | '}' => ('{', '}'),
+        '"' => {
+            let mut in_str = false;
+            let mut escape = false;
+            let mut last_open = None;
+            for (idx, ch) in text.char_indices() {
+                if escape {
+                    escape = false;
+                    continue;
+                }
+                if ch == '\\' && in_str {
+                    escape = true;
+                    continue;
+                }
+                if ch == '"' {
+                    if in_str {
+                        in_str = false;
+                        last_open = None;
+                    } else {
+                        in_str = true;
+                        last_open = Some(idx);
+                    }
+                }
+            }
+            return last_open;
+        }
+        '`' => {
+            let mut open_idx = None;
+            for (idx, ch) in text.char_indices() {
+                if ch == '`' {
+                    open_idx = if open_idx.is_some() { None } else { Some(idx) };
+                }
+            }
+            return open_idx;
+        }
+        _ => return text.find(target),
+    };
+
+    let mut stack = Vec::new();
+    let mut in_string = false;
+    let mut escape = false;
+    let mut in_backtick = false;
+    for (idx, ch) in text.char_indices() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if in_backtick {
+            if ch == '`' {
+                in_backtick = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            continue;
+        }
+        if ch == '`' {
+            in_backtick = true;
+            continue;
+        }
+        if ch == open {
+            stack.push(idx);
+        } else if ch == close && stack.pop().is_none() && target == close {
+            return Some(idx);
+        }
+    }
+    stack.last().copied().or_else(|| text.rfind(target))
+}
+
+fn line_window(text: &str, start: usize, end: usize) -> (usize, usize, usize, String) {
+    let clamped_start = clamp_char_boundary(text, start);
+    let clamped_end = clamp_char_boundary(text, end.max(clamped_start));
+    let prefix = &text[..clamped_start];
+    let line_no = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
+    let line_end = text[line_start..]
+        .find('\n')
+        .map_or(text.len(), |rel| line_start + rel);
+    let raw_line = &text[line_start..line_end];
+
+    let span_end_on_line = clamped_end.min(line_end);
+    let col_start = text[line_start..clamped_start].chars().count() + 1;
+    let col_end = text[line_start..span_end_on_line].chars().count() + 1;
+    let display_line = raw_line.replace('\t', " ");
+    (line_no, col_start, col_end.max(col_start + 1), display_line)
+}
+
+fn clamp_char_boundary(text: &str, mut idx: usize) -> usize {
+    idx = idx.min(text.len());
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn contextual_hints(kind: &str, text: &str, error: &BsedError) -> Vec<String> {
+    let mut hints = Vec::new();
+    match error {
+        BsedError::Syntax(SyntaxError::MissingArrow) => {
+            add_missing_arrow_hints(kind, &mut hints);
+        }
+        BsedError::Syntax(SyntaxError::Unbalanced(ch)) => {
+            add_unbalanced_hint(*ch, &mut hints);
+        }
+        BsedError::Syntax(SyntaxError::Token { token, message }) => {
+            if let Some(ch) = parse_unbalanced_delimiter_message(message) {
+                add_unbalanced_hint(ch, &mut hints);
+            } else if message.contains("missing `=>`") {
+                add_missing_arrow_hints(kind, &mut hints);
+            } else {
+                add_token_hints(token, message, text, &mut hints);
+            }
+        }
+        BsedError::UnknownPattern(name) => {
+            if let Some(scalar_hint) = endianless_scalar_hint(name) {
+                hints.push(scalar_hint);
+            } else if kind == "pattern" {
+                hints.push(format!(
+                    "to search literal text, pass `-F` (`bsed -F '{text}'`) or quote with an encoding (`\"{name}\":ascii` / `\"{name}\":utf8`)"
+                ));
+                hints.push(
+                    "to declare a named pattern inline, pass `-D 'pattern name = <...>'`"
+                        .to_owned(),
+                );
+            }
+        }
+        BsedError::UnknownCapture(name) => {
+            hints.push(format!(
+                "capture `{name}` in the pattern first (e.g. `{name}=u16le` or `{name}=<...>`) or pass `--bind {name}:Int=...`"
+            ));
+        }
+        BsedError::Syntax(SyntaxError::Assembly(detail)) => {
+            if detail.architecture.is_none() {
+                hints.push(
+                    "specify a target architecture with `--arch ARCH` (e.g. `--arch x86_64`, `--arch arm64`, `--arch riscv64`)"
+                        .to_owned(),
+                );
+            }
+            hints.push(
+                "run `bsed cheatsheet asm` for assembly syntax and register-capture examples"
+                    .to_owned(),
+            );
+        }
+        _ => {}
+    }
+    hints
+}
+
+fn add_missing_arrow_hints(kind: &str, hints: &mut Vec<String>) {
+    hints.push("rewrite rules use `pattern => replacement`, e.g. `<00 01> => <00 02>`".to_owned());
+    if kind == "rule" {
+        hints.push(
+            "to validate a search pattern instead of a rewrite rule, pass `--kind pattern`"
+                .to_owned(),
+        );
+    }
+}
+
+fn add_unbalanced_hint(ch: char, hints: &mut Vec<String>) {
+    match ch {
+        '<' | '>' => hints.push(
+            "hex byte patterns are enclosed in angle brackets, e.g. `<50 4b 03 04>`".to_owned(),
+        ),
+        '{' | '}' => hints.push(
+            "predicates and computed emissions use `{ ... }`, e.g. `where { n.value > 0 }` or `{n.value + 1}:u8`"
+                .to_owned(),
+        ),
+        '`' => hints.push(
+            "assembly atoms inside structural patterns are wrapped in backticks, e.g. `` `add x1, x1, #1` `` (or use `--asm` for bare instructions)"
+                .to_owned(),
+        ),
+        '"' => hints.push(
+            "string literals require a closing quote and encoding suffix, e.g. `\"RC\":ascii` or `\"hello\":utf8`"
+                .to_owned(),
+        ),
+        _ => {}
+    }
+}
+
+fn add_token_hints(token: &str, message: &str, text: &str, hints: &mut Vec<String>) {
+    let lower_msg = message.to_ascii_lowercase();
+    if let Some(scalar_hint) = endianless_scalar_hint(token) {
+        hints.push(scalar_hint);
+        return;
+    }
+    if lower_msg.contains("encoding") || text.contains('"') && token.contains(':') {
+        hints.push(
+            "supported string encodings: `:ascii`, `:asciiz`, `:utf8`, `:utf8z`, `:utf16le`, `:utf16be` (e.g. `\"RC\":ascii`)"
+                .to_owned(),
+        );
+        return;
+    }
+    if text.contains('"') && !text.contains(':') {
+        hints.push(
+            "string literals in Bsed patterns need an encoding suffix (e.g. `\"RC\":ascii`, `\"hello\":utf8`), or pass `-F` for plain UTF-8 search"
+                .to_owned(),
+        );
+        return;
+    }
+    if lower_msg.contains("hex") || lower_msg.contains("nibble") || lower_msg.contains("byte") {
+        hints.push(
+            "hex atoms use 2-digit bytes and optional `?` nibble wildcards inside `<...>`, e.g. `<50 4b ?? a?>`"
+                .to_owned(),
+        );
+        return;
+    }
+    if lower_msg.contains("scalar") || lower_msg.contains("integer") {
+        hints.push(
+            "valid scalar types: `u8`, `i8`, `u16le`/`u16be`, `i16le`/`i16be`, `u32le`/`u32be`, `i32le`/`i32be`, `u64le`/`u64be`, `i64le`/`i64be`"
+                .to_owned(),
+        );
+        return;
+    }
+    hints.push(
+        "run `bsed cheatsheet patterns` for a quick reference of Bsed pattern syntax".to_owned(),
+    );
+}
+
+fn endianless_scalar_hint(name: &str) -> Option<String> {
+    match name {
+        "u16" | "i16" | "u32" | "i32" | "u64" | "i64" => Some(format!(
+            "multi-byte scalar `{name}` requires explicit endianness: use `{name}le` (little-endian) or `{name}be` (big-endian)"
+        )),
+        "int" | "uint" | "byte" | "u128" | "i128" => Some(
+            "supported scalar types are `u8`, `i8`, `u16le`/`u16be`, `i16le`/`i16be`, `u32le`/`u32be`, `i32le`/`i32be`, `u64le`/`u64be`, `i64le`/`i64be`"
+                .to_owned(),
+        ),
+        _ => None,
+    }
+}
+
+/// Suggest the closest matching architecture name, or note if the requested target
+/// is one of Bsed's opt-in extended ISAs (`--features all-isas`).
+pub fn unknown_arch_hint(requested: &str, available: &[&str]) -> Option<String> {
+    let lower = requested.trim().to_ascii_lowercase();
+    if let Some(feature) = opt_in_isa_feature(&lower) {
+        return Some(format!(
+            "note: `{requested}` is an opt-in ISA not bundled in the default release binary\nhint: build from source with `--features bsed-isa/{feature}` or `--features all-isas`"
+        ));
+    }
+
+    let mut best: Option<(&str, usize)> = None;
+    for &candidate in available {
+        let dist = levenshtein(&lower, &candidate.to_ascii_lowercase());
+        if dist <= 3 && best.is_none_or(|(_, best_dist)| dist < best_dist) {
+            best = Some((candidate, dist));
+        }
+    }
+    best.map(|(suggestion, _)| format!("hint: did you mean `--arch {suggestion}`?"))
+}
+
+fn opt_in_isa_feature(name: &str) -> Option<&'static str> {
+    match name {
+        "amdgpu" | "gcn" | "rdna" => Some("amdgpu"),
+        "arc" | "arc32" | "arc32be" | "arcompact" => Some("arc"),
+        "avr" => Some("avr"),
+        "ebc" => Some("ebc"),
+        "hexagon" | "q6" => Some("hexagon"),
+        "loongarch" | "loongarch32" | "loongarch64" => Some("loongarch"),
+        "mcs51" | "8051" | "i8051" => Some("mcs51"),
+        "mos6502" | "6502" => Some("mos6502"),
+        "msp430" => Some("msp430"),
+        "pic" | "pic14" | "pic16" | "pic18" | "dspic" => Some("pic"),
+        "sparc" | "sparc32" | "sparc64" | "sparcv9" => Some("sparc"),
+        "systemz" | "s390" | "s390x" => Some("systemz"),
+        "tricore" => Some("tricore"),
+        "v850" | "rh850" => Some("v850"),
+        "w65c816" | "65816" | "65c816" => Some("w65c816"),
+        "xtensa" | "esp32" | "esp8266" => Some("xtensa"),
+        "z80" | "gbz80" => Some("z80"),
+        _ => None,
+    }
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let b_chars: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0; b_chars.len() + 1];
+    for (i, ca) in a.chars().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b_chars.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_pinpoint_snippet_and_endianness_hint() {
+        let source = SourceText::new("<command-line>", b"tag=<52 43> n=u16".to_vec()).unwrap();
+        let diag = SourceDiagnostic::new(
+            "pattern",
+            source,
+            BsedError::UnknownPattern("u16".to_owned()),
+        );
+        let mut out = Vec::new();
+        diag.render(Palette::disabled(), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("<command-line>:1:15"), "{text}");
+        assert!(text.contains("^^^"), "{text}");
+        assert!(text.contains("u16le") && text.contains("u16be"), "{text}");
+    }
+
+    #[test]
+    fn locates_unclosed_angle_bracket() {
+        let source = SourceText::new("<command-line>", b"tag=<52 43".to_vec()).unwrap();
+        let diag = SourceDiagnostic::new(
+            "pattern",
+            source,
+            BsedError::Syntax(SyntaxError::Unbalanced('<')),
+        );
+        let mut out = Vec::new();
+        diag.render(Palette::disabled(), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("<command-line>:1:5"), "{text}");
+        assert!(text.contains("unclosed `<`"), "{text}");
+    }
+
+    #[test]
+    fn unknown_arch_suggests_typo_and_opt_in_isa() {
+        let available = ["x86", "x86_64", "arm64", "riscv64"];
+        let typo = unknown_arch_hint("arm65", &available).unwrap();
+        assert!(typo.contains("--arch arm64"), "{typo}");
+
+        let opt_in = unknown_arch_hint("hexagon", &available).unwrap();
+        assert!(opt_in.contains("bsed-isa/hexagon"), "{opt_in}");
+        assert!(opt_in.contains("--features all-isas"), "{opt_in}");
+    }
+}

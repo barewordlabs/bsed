@@ -7,7 +7,7 @@
 *.yaml text eol=lf
 *.sh text eol=lf
 *.py text eol=lf
-*.carve text eol=lf
+*.bsed text eol=lf
 *.json text eol=lf
 *.tbl binary
 *.utf8 binary
