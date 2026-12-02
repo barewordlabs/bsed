@@ -302,8 +302,12 @@ fn peak_rss_of_named_and_in_place_writes_stays_flat_as_the_input_grows() {
                 if remove { 3 } else { size }
             );
             let mut bytes = [0; 3];
-            bsed_cli::platform::io::read_exact_at(&File::open(&result).unwrap(), at - 1, &mut bytes)
-                .unwrap();
+            bsed_cli::platform::io::read_exact_at(
+                &File::open(&result).unwrap(),
+                at - 1,
+                &mut bytes,
+            )
+            .unwrap();
             assert_eq!(bytes, [0, 255, 0]);
             fs::remove_file(result).unwrap();
             rss
