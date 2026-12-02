@@ -25,7 +25,37 @@ The Carve language lets you describe binary structures, constraints, and safe by
 
 ---
 
-## 2. Typed integers & named captures
+## 2. String literals (ASCII & Unicode)
+
+Double-quoted string literals with an explicit encoding suffix (`"text":<encoding>`) work anywhere a byte sequence works — on both the match side and the `=>` replacement side:
+
+| Syntax | Encoding | Behavior |
+| --- | --- | --- |
+| `"PK":ascii` | ASCII bytes | Compile-time error if the string contains non-ASCII characters |
+| `"main":asciiz` | NUL-terminated ASCII | Appends `0x00`; rejects embedded `\0` |
+| `"café":utf8` | UTF-8 bytes | Encodes any valid Unicode scalar sequence |
+| `"café":utf8z` | NUL-terminated UTF-8 | Appends `0x00`; rejects embedded `\0` |
+| `"CreateFileW":utf16le` | UTF-16 little-endian | Surrogate pairs supported (e.g. Windows PE/NT wide strings) |
+| `"Hello":utf16be` | UTF-16 big-endian | Surrogate pairs supported |
+
+Supported escapes inside `"..."`: `\"`, `\\`, `\n`, `\r`, `\t`, `\0`, and `\u{...}` (1–6 hex digits for any Unicode scalar, e.g. `"\u{1f600}":utf8`).
+
+```carve
+// Combine string literals with typed integers and dynamic lengths
+"RC":ascii n=u8 payload=??#{n.value}
+
+// Match a UTF-16LE wide string (e.g. in a Windows binary)
+"CreateFileW":utf16le
+
+// Rewrite a NUL-terminated UTF-8 string
+"v1":utf8z => "v2":utf8z
+```
+
+For quick UTF-8 one-liners on the CLI without writing Carve syntax, use `-F` / `--text`, `--literal`, or `carve patch --text` (see [CLI Reference](cli.md)).
+
+---
+
+## 3. Typed integers & named captures
 
 Assign any term to a capture name with `name=TERM`. Typed integer fields decode directly into integers you can inspect with `--captures` / `--json`, reference in repeat counts, constrain with `where`, or compute on during rewrites.
 
@@ -54,7 +84,7 @@ carve extract '<52 43> n=u8 payload=??#{n.value}' records.bin --select payload -
 
 ---
 
-## 3. Predicates (`where`) & runtime parameters (`--bind`)
+## 4. Predicates (`where`) & runtime parameters (`--bind`)
 
 Attach boolean `where { ... }` guards to filter matches by decoded values, arithmetic, or caller-supplied parameters:
 
@@ -71,12 +101,12 @@ Supported parameter types with `--bind NAME[:TYPE]=VALUE`:
 
 ---
 
-## 4. Inline & scripted rewrite rules (`=>`)
+## 5. Inline & scripted rewrite rules (`=>`)
 
 A rewrite rule has the form `PATTERN => REPLACEMENT`. Replacement expressions can:
 - Re-emit captured byte slices verbatim by name (`tag`, `payload`)
 - Compute new typed integer fields (`{n.value + 1}:u16le`)
-- Emit literal hex (`<00 01>`)
+- Emit literal hex (`<00 01>`) or encoded strings (`"v2":asciiz`, `"café":utf8`, `"OK":utf16le`)
 - Re-encode captured assembly operands (`` `add $r, 2` ``)
 
 ```sh
@@ -113,7 +143,7 @@ carve -D 'pattern png_sig = <89 50 4e 47 0d 0a 1a 0a>' --carve 'png_sig' assets/
 
 ---
 
-## 5. Embedding Carve in Rust
+## 6. Embedding Carve in Rust
 
 Carve is split into clean, `#![forbid(unsafe_code)]` crates you can embed directly:
 

@@ -101,11 +101,11 @@ carve patch app.bin --asm --arch x86_64 \
 ```sh
 printf '\x00\x00RC\x05hello\xffRC\x05world' > records.bin
 
-# Match magic "RC" (<52 43>), decode 1-byte length `n`, capture exactly `n` bytes
-carve '<52 43> n=u8 payload=??#{n.value}' records.bin --captures
+# Match ASCII magic "RC", decode 1-byte length `n`, capture exactly `n` bytes
+carve '"RC":ascii n=u8 payload=??#{n.value}' records.bin --captures
 
 # Extract only the payload bytes
-carve extract '<52 43> n=u8 payload=??#{n.value}' records.bin --select payload
+carve extract '"RC":ascii n=u8 payload=??#{n.value}' records.bin --select payload
 # helloworld
 ```
 
@@ -123,12 +123,13 @@ carve apply copy.bin -f changes.json --reverse -o restored.bin
 cmp app.bin restored.bin && echo "exact match"
 ```
 
-### 5. Search trees by hex masks, strings, or byte regexes
+### 5. Search trees by hex masks, ASCII/Unicode literals, or byte regexes
 
 ```sh
 # Recursive directory search (honors .gitignore like ripgrep)
 carve '50 4b 03 04' downloads/ -g '*.zip'
 carve 'ab ?? c? ?4' firmware/ -C 8
+carve '"CreateFileW":utf16le' binaries/ -g '*.exe'
 carve --literal VERSION --byte-regex 'build-[0-9]+' assets/ --json
 ```
 
