@@ -1,5 +1,5 @@
 use super::cli::bsed;
-use bsed::platform::fsid;
+use bsed_cli::platform::fsid;
 use std::{
     fs::{self, File},
     process::Command,
@@ -215,7 +215,7 @@ fn peak_rss(command: &mut Command) -> u64 {
 #[cfg(target_os = "macos")]
 #[test]
 fn in_place_resize_preserves_large_auxiliary_streams() {
-    use bsed::platform::io::{read_exact_at, write_all_at};
+    use bsed_cli::platform::io::{read_exact_at, write_all_at};
     let tmp = tempdir().unwrap();
     let path = tmp.path().join("source");
     let fork = path.join("..namedfork/rsrc");
@@ -302,7 +302,7 @@ fn peak_rss_of_named_and_in_place_writes_stays_flat_as_the_input_grows() {
                 if remove { 3 } else { size }
             );
             let mut bytes = [0; 3];
-            bsed::platform::io::read_exact_at(&File::open(&result).unwrap(), at - 1, &mut bytes)
+            bsed_cli::platform::io::read_exact_at(&File::open(&result).unwrap(), at - 1, &mut bytes)
                 .unwrap();
             assert_eq!(bytes, [0, 255, 0]);
             fs::remove_file(result).unwrap();

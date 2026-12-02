@@ -151,7 +151,7 @@ Bsed is split into clean, `#![forbid(unsafe_code)]` crates you can embed directl
 | --- | --- | --- |
 | `bsed-lang` | Pattern compiler, streaming matcher, rewrite planner, formatter | Zero ISA deps |
 | `bsed-isa` | Open-source `AssemblyBackend` covering 24 processor families (feature-gated per family) | `bsed-lang` + selected `bsed-isa-*` |
-| `bsed` | CLI front-end (`--no-default-features` omits `bsed-isa` so custom hosts can register their own backend) | `bsed-lang` (+ optional `bsed-isa`) |
+| `bsed-cli` | CLI front-end (`--no-default-features` omits `bsed-isa` so custom hosts can register their own backend) | `bsed-lang` (+ optional `bsed-isa`) |
 
 ### Minimal Rust example
 

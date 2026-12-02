@@ -44,10 +44,10 @@ winget install BarewordLabs.bsed
 # Download from https://github.com/barewordlabs/bsed/releases
 
 # Prebuilt binary via cargo-binstall
-cargo binstall bsed
+cargo binstall bsed-cli
 
 # Build from source via crates.io
-cargo install --locked bsed
+cargo install --locked bsed-cli
 
 # Or install all 24 processor families from GitHub source
 cargo install --git https://github.com/barewordlabs/bsed bsed-all-isas
@@ -221,7 +221,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Crate | Purpose | License |
 | --- | --- | --- |
-| `bsed` | Standalone `bsed` binary (`builtin-isa` on by default; disable for custom hosts) | Apache-2.0 |
+| `bsed-cli` | Standalone `bsed` binary (`builtin-isa` on by default; disable for custom hosts) | Apache-2.0 |
 | `bsed-lang` | Embeddable byte-pattern compiler, streaming matcher, and checked rewriter (zero ISA deps) | Apache-2.0 |
 | `bsed-isa` | Open-source `AssemblyBackend` registering all 24 processor families (per-family feature flags) | Apache-2.0 |
 | `bsed-isa-*` | Focused template-only `mkasm` codec crates (each packaged < 8 MiB for crates.io) | Permissive (MIT / Apache-2.0 / BSD) |
@@ -245,4 +245,4 @@ splice ui ./program
 
 ## License
 
-Bsed (`bsed-lang`, `bsed-isa`, `bsed`) is licensed under the [Apache License, Version 2.0](LICENSE). Vendored `bsed-isa-*` codec crates carry their own permissive licenses (MIT / Apache-2.0 / BSD); see [NOTICE](NOTICE) and each crate's `LICENSE` file.
+Bsed (`bsed-lang`, `bsed-isa`, `bsed-cli`) is licensed under the [Apache License, Version 2.0](LICENSE). Vendored `bsed-isa-*` codec crates carry their own permissive licenses (MIT / Apache-2.0 / BSD); see [NOTICE](NOTICE) and each crate's `LICENSE` file.

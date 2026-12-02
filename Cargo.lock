@@ -162,32 +162,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "bsed"
-version = "1.1.0"
-dependencies = [
- "anyhow",
- "bsed-isa",
- "bsed-lang",
- "clap",
- "clap_complete",
- "hex",
- "ignore",
- "memchr",
- "object",
- "regex",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
- "similar",
- "tempfile",
-]
-
-[[package]]
 name = "bsed-all-isas"
 version = "1.1.0"
 dependencies = [
- "bsed",
+ "bsed-cli",
  "bsed-isa",
  "bsed-isa-amdgpu",
  "bsed-isa-arc",
@@ -207,6 +185,28 @@ dependencies = [
  "bsed-isa-xtensa",
  "bsed-isa-z80",
  "bsed-lang",
+]
+
+[[package]]
+name = "bsed-cli"
+version = "1.1.0"
+dependencies = [
+ "anyhow",
+ "bsed-isa",
+ "bsed-lang",
+ "clap",
+ "clap_complete",
+ "hex",
+ "ignore",
+ "memchr",
+ "object",
+ "regex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "similar",
+ "tempfile",
 ]
 
 [[package]]

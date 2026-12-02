@@ -56,7 +56,7 @@ xtensa = ["dep:bsed-isa-xtensa"]
 z80 = ["dep:bsed-isa-z80"]
 
 [dependencies]
-bsed = { path = "../bsed", version = "1.1.0", default-features = false }
+bsed-cli = { path = "../bsed-cli", version = "1.1.0", default-features = false }
 bsed-isa.workspace = true
 bsed-isa-amdgpu = { workspace = true, optional = true }
 bsed-isa-arc = { workspace = true, optional = true }

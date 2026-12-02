@@ -1,7 +1,7 @@
 use super::cli::{bsed, rows};
-use bsed::platform::fsid;
+use bsed_cli::platform::fsid;
 #[cfg(unix)]
-use bsed::platform::io::{read_exact_at, write_all_at};
+use bsed_cli::platform::io::{read_exact_at, write_all_at};
 use serde_json::json;
 use std::{
     fs::{self, File},

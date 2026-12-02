@@ -8,7 +8,7 @@ templates. Install it via `brew install barewordlabs/tap/bsed`, Scoop
 (`scoop bucket add barewordlabs https://github.com/barewordlabs/scoop-bucket && scoop install bsed`),
 Winget (`winget install BarewordLabs.bsed`), Linux `.deb`/`.rpm`/static `musl`
 archives from [GitHub Releases](https://github.com/barewordlabs/bsed/releases),
-or via Cargo (`cargo binstall bsed` or `cargo install --locked bsed`).
+or via Cargo (`cargo binstall bsed-cli` or `cargo install --locked bsed-cli`).
 Run `bsed cheatsheet` for a quick-reference guide, `bsed --help` for commands,
 and `bsed search --help` for search options.
 

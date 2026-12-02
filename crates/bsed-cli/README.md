@@ -7,9 +7,9 @@ Install:
 ```sh
 brew install barewordlabs/tap/bsed
 # or
-cargo binstall bsed
+cargo binstall bsed-cli
 # or
-cargo install --locked bsed
+cargo install --locked bsed-cli
 ```
 
 Examples:

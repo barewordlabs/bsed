@@ -1,5 +1,5 @@
 use super::cli::bsed;
-use bsed::platform::{
+use bsed_cli::platform::{
     fsid,
     io::{read_exact_at, write_all_at},
 };
