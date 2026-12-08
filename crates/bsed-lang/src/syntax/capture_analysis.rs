@@ -30,6 +30,13 @@ pub(super) fn validate_pattern(pattern: &Pattern, top_level: bool) -> Result<(),
                 }
                 _ => {}
             }
+            if !matches!(term.repetition, Repetition::Once) && atom_min_width(&term.atom) == Some(0)
+            {
+                return Err(token_error(
+                    "#",
+                    "a repeated primary must consume at least one byte",
+                ));
+            }
         }
     }
     if top_level && pattern_min_width(pattern) == Some(0) {
@@ -46,13 +53,16 @@ pub(super) fn pattern_min_width(pattern: &Pattern) -> Option<u64> {
         .iter()
         .map(|sequence| {
             sequence.iter().try_fold(0_u64, |sum, term| {
-                let atom = atom_min_width(&term.atom)?;
                 let lower = match term.repetition {
                     Repetition::Once => 1,
                     Repetition::Fixed(n) => n,
                     Repetition::Range { minimum, .. } => minimum,
                     Repetition::Expression(_) | Repetition::CaptureValue(_) => 0,
                 };
+                if lower == 0 {
+                    return Some(sum);
+                }
+                let atom = atom_min_width(&term.atom)?;
                 sum.checked_add(atom.checked_mul(lower)?)
             })
         })
@@ -74,8 +84,15 @@ pub(super) fn atom_min_width(atom: &Atom) -> Option<u64> {
 }
 
 pub(super) fn validate_capture_names(pattern: &Pattern) -> Result<(), SyntaxError> {
+    validate_capture_names_in_scope(pattern, &BTreeSet::new())
+}
+
+fn validate_capture_names_in_scope(
+    pattern: &Pattern,
+    inherited: &BTreeSet<String>,
+) -> Result<(), SyntaxError> {
     for sequence in &pattern.alternatives {
-        let mut names = BTreeSet::new();
+        let mut names = inherited.clone();
         for term in sequence {
             if let Some(name) = &term.capture
                 && !names.insert(name.clone())
@@ -83,7 +100,7 @@ pub(super) fn validate_capture_names(pattern: &Pattern) -> Result<(), SyntaxErro
                 return Err(token_error(name, "duplicate capture in lexical scope"));
             }
             if let Atom::Group(group) = &term.atom {
-                validate_capture_names(group)?;
+                validate_capture_names_in_scope(group, &names)?;
             }
             if term.capture.is_none()
                 && let Atom::Assembly { text, .. } = &term.atom
@@ -271,19 +288,70 @@ pub(super) fn expression_paths(expression: &str) -> Vec<String> {
     let mut paths = Vec::new();
     let mut cursor = 0;
     while cursor < bytes.len() {
-        if bytes[cursor].is_ascii_alphabetic() || bytes[cursor] == b'_' {
-            let start = cursor;
-            cursor += 1;
-            while cursor < bytes.len()
-                && (bytes[cursor].is_ascii_alphanumeric() || matches!(bytes[cursor], b'_' | b'.'))
-            {
+        match bytes[cursor] {
+            b'"' => {
+                cursor += 1;
+                while cursor < bytes.len() {
+                    if bytes[cursor] == b'\\' {
+                        cursor = (cursor + 2).min(bytes.len());
+                    } else if bytes[cursor] == b'"' {
+                        cursor += 1;
+                        break;
+                    } else {
+                        cursor += 1;
+                    }
+                }
+            }
+            b'<' => {
+                // Skip byte literal `<AA BB>` without skipping `<` comparison operator.
+                let mut probe = cursor + 1;
+                while probe < bytes.len()
+                    && (bytes[probe].is_ascii_hexdigit() || bytes[probe].is_ascii_whitespace())
+                {
+                    probe += 1;
+                }
+                if probe < bytes.len() && bytes[probe] == b'>' {
+                    cursor = probe + 1;
+                } else {
+                    cursor += 1;
+                }
+            }
+            b'.' => {
+                // Target root member `.foo.bar` — skip leading `.` and member chain so
+                // target properties are not mistaken for capture names.
+                cursor += 1;
+                while cursor < bytes.len()
+                    && (bytes[cursor].is_ascii_alphanumeric()
+                        || matches!(bytes[cursor], b'_' | b'.'))
+                {
+                    cursor += 1;
+                }
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = cursor;
+                cursor += 1;
+                while cursor < bytes.len()
+                    && (bytes[cursor].is_ascii_alphanumeric()
+                        || matches!(bytes[cursor], b'_' | b'.'))
+                {
+                    cursor += 1;
+                }
+                let path = expression[start..cursor].trim_end_matches('.');
+                // Skip named-argument labels (`label: expr`) and function calls (`foo(`)
+                // when not a dotted capture path.
+                let mut after = cursor;
+                while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                    after += 1;
+                }
+                let is_label =
+                    bytes.get(after) == Some(&b':') && bytes.get(after + 1) != Some(&b':');
+                if !path.is_empty() && (!is_label || path.contains('.')) {
+                    paths.push(path.to_owned());
+                }
+            }
+            _ => {
                 cursor += 1;
             }
-            if expression[start..cursor].contains('.') {
-                paths.push(expression[start..cursor].trim_end_matches('.').to_owned());
-            }
-        } else {
-            cursor += 1;
         }
     }
     paths
@@ -413,6 +481,7 @@ pub(super) const RESERVED_DECLARATION_NAMES: &[&str] = &[
     "in",
     "true",
     "false",
+    "null",
     "transform",
     "patch",
     "live",

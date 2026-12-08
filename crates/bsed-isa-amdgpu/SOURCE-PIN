@@ -1,8 +1,0 @@
-mkasm generated codec
-
-Module: github.com/bryanmatteson/mkasm
-Revision: aeebce80c1600fa5e15391ea57f7241c0f5dfb72
-Schema: 1
-Target: amdgpu
-Surface: template
-Input: pkg/amdgpu/testdata/llvm22.json.gz

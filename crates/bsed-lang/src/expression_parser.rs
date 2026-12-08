@@ -1323,7 +1323,7 @@ pub(super) fn lex_expression(source: &str) -> Result<Vec<ExprToken>, BsedError> 
                 continue;
             }
             let start = pos;
-            if rest.starts_with("0x") {
+            if rest.starts_with("0x") || rest.starts_with("0X") {
                 pos += 2;
                 let digits = pos;
                 while pos < source.len()
@@ -1343,12 +1343,13 @@ pub(super) fn lex_expression(source: &str) -> Result<Vec<ExprToken>, BsedError> 
                 }
             }
             let text = source[start..pos].replace('_', "");
-            let value = if let Some(hex) = text.strip_prefix("0x") {
-                i128::from_str_radix(hex, 16)
-            } else {
-                text.parse()
-            }
-            .map_err(|_| BsedError::Evaluation("invalid integer".into()))?;
+            let value =
+                if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+                    i128::from_str_radix(hex, 16)
+                } else {
+                    text.parse()
+                }
+                .map_err(|_| BsedError::Evaluation("invalid integer".into()))?;
             output.push(ExprToken::Int(value));
             expect_value = false;
             continue;
@@ -1539,9 +1540,19 @@ impl ExpressionParser<'_> {
 
     pub(super) fn parse_inner(&mut self, minimum: u8) -> Result<Expression, BsedError> {
         let mut left = self.parse_prefix()?;
+        let mut chain_depth = 0_u64;
         loop {
             left = match self.tokens.get(self.pos) {
                 Some(ExprToken::Dot) => {
+                    chain_depth = chain_depth.saturating_add(1);
+                    let required = self.syntax_depth.saturating_add(chain_depth);
+                    if required > self.maximum_syntax_depth {
+                        return Err(BsedError::ResourceLimit {
+                            name: "syntax_depth",
+                            configured: self.maximum_syntax_depth,
+                            required,
+                        });
+                    }
                     self.pos += 1;
                     let name = self.take_name("member name")?;
                     Expression::Member {
@@ -1550,6 +1561,15 @@ impl ExpressionParser<'_> {
                     }
                 }
                 Some(ExprToken::LParen) => {
+                    chain_depth = chain_depth.saturating_add(1);
+                    let required = self.syntax_depth.saturating_add(chain_depth);
+                    if required > self.maximum_syntax_depth {
+                        return Err(BsedError::ResourceLimit {
+                            name: "syntax_depth",
+                            configured: self.maximum_syntax_depth,
+                            required,
+                        });
+                    }
                     let arguments = self.parse_arguments()?;
                     Expression::Call {
                         callee: Box::new(left),
@@ -1557,6 +1577,15 @@ impl ExpressionParser<'_> {
                     }
                 }
                 Some(ExprToken::LBracket) => {
+                    chain_depth = chain_depth.saturating_add(1);
+                    let required = self.syntax_depth.saturating_add(chain_depth);
+                    if required > self.maximum_syntax_depth {
+                        return Err(BsedError::ResourceLimit {
+                            name: "syntax_depth",
+                            configured: self.maximum_syntax_depth,
+                            required,
+                        });
+                    }
                     self.pos += 1;
                     let start = self.parse(0)?;
                     self.expect(&ExprToken::Range, "slice requires `..<`")?;
@@ -1575,6 +1604,15 @@ impl ExpressionParser<'_> {
             let priority = precedence(operator);
             if priority < minimum || priority == 0 {
                 break;
+            }
+            chain_depth = chain_depth.saturating_add(1);
+            let required = self.syntax_depth.saturating_add(chain_depth);
+            if required > self.maximum_syntax_depth {
+                return Err(BsedError::ResourceLimit {
+                    name: "syntax_depth",
+                    configured: self.maximum_syntax_depth,
+                    required,
+                });
             }
             let operator = *operator;
             self.pos += 1;

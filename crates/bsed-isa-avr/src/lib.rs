@@ -1,4 +1,4 @@
-//! Vendored mkasm template-only avr instruction codec.
+//! Vendored template-only avr instruction codec.
 #![forbid(unsafe_code)]
 #![allow(dead_code, unused_imports, clippy::all, clippy::pedantic)]
 

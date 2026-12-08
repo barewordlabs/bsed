@@ -81,17 +81,30 @@ impl StartFilter {
             };
         }
         let literal = match pattern.alternatives.as_slice() {
-            [sequence] => match sequence.first() {
-                Some(Term {
-                    atom: Atom::Bytes(atoms),
-                    repetition: Repetition::Once,
-                    ..
-                }) if !atoms.is_empty() && atoms.iter().all(|atom| atom.mask == 0xff) => {
-                    let bytes: Vec<_> = atoms.iter().map(|atom| atom.value).collect();
-                    Some(Finder::new(&bytes).into_owned())
+            [sequence] => first_consuming_term(sequence).and_then(|term| {
+                let repeats_at_least_once = match &term.repetition {
+                    Repetition::Once => true,
+                    Repetition::Fixed(n) => *n >= 1,
+                    Repetition::Range { minimum, .. } => *minimum >= 1,
+                    Repetition::Expression(_) | Repetition::CaptureValue(_) => false,
+                };
+                if !repeats_at_least_once {
+                    return None;
                 }
-                _ => None,
-            },
+                match &term.atom {
+                    Atom::Bytes(atoms)
+                        if !atoms.is_empty() && atoms.iter().all(|atom| atom.mask == 0xff) =>
+                    {
+                        let bytes: Vec<_> = atoms.iter().map(|atom| atom.value).collect();
+                        Some(Finder::new(&bytes).into_owned())
+                    }
+                    Atom::EncodedString { value, encoding } => {
+                        let bytes = encoding.encode(value).ok()?;
+                        (!bytes.is_empty()).then(|| Finder::new(&bytes).into_owned())
+                    }
+                    _ => None,
+                }
+            }),
             _ => None,
         };
         Self {
@@ -136,6 +149,15 @@ impl StartFilter {
     }
 }
 
+fn first_consuming_term(sequence: &[Term]) -> Option<&Term> {
+    sequence.iter().find(|term| {
+        !matches!(
+            term.atom,
+            Atom::AnchorStart | Atom::Align(_) | Atom::Assertion { .. }
+        )
+    })
+}
+
 fn pattern_start(
     pattern: &Pattern,
     library: &PatternLibrary,
@@ -143,7 +165,10 @@ fn pattern_start(
 ) -> Option<ByteSet> {
     let mut set = [0; 4];
     for sequence in &pattern.alternatives {
-        set = union(set, term_start(sequence.first()?, library, active)?);
+        set = union(
+            set,
+            term_start(first_consuming_term(sequence)?, library, active)?,
+        );
     }
     Some(set)
 }
@@ -199,10 +224,14 @@ fn term_start(
     }
 }
 
+/// Cap proportional pattern weight so nested range repetitions cannot disarm
+/// default ReDoS step limits by saturating `matcher_steps` to `u64::MAX`.
+const MAX_PATTERN_WEIGHT: u64 = 1_048_576;
+
 /// The pattern's size for the proportional matcher-step budget: one per
 /// term, times how many times a repetition may try it.
 pub(crate) fn pattern_weight(pattern: &Pattern, library: &PatternLibrary, region: usize) -> u64 {
-    weight(pattern, library, region as u64, &mut BTreeSet::new())
+    weight(pattern, library, region as u64, &mut BTreeSet::new()).min(MAX_PATTERN_WEIGHT)
 }
 
 fn weight(
@@ -230,21 +259,17 @@ fn weight(
                 }
                 _ => 1,
             };
-            // A range tries every count from its maximum down, each count
-            // re-matching that many atoms.
+            // `match_term` steps linearly across counts `0..=max`.
             let tries = match &term.repetition {
                 Repetition::Once => 1,
                 Repetition::Fixed(count) => (*count).max(1),
-                Repetition::Range { maximum, .. } => {
-                    let maximum = (*maximum).min(region).saturating_add(1);
-                    maximum.saturating_mul(maximum.saturating_add(1)) / 2
-                }
+                Repetition::Range { maximum, .. } => (*maximum).min(region).saturating_add(1),
                 Repetition::Expression(_) | Repetition::CaptureValue(_) => region.saturating_add(1),
             };
-            atom.max(1).saturating_mul(tries)
+            atom.max(1).saturating_mul(tries).min(MAX_PATTERN_WEIGHT)
         })
         .fold(0_u64, u64::saturating_add)
-        .max(1)
+        .clamp(1, MAX_PATTERN_WEIGHT)
 }
 
 #[cfg(all(test, feature = "test-instrumentation"))]

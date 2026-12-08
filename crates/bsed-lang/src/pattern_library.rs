@@ -805,12 +805,26 @@ fn integer_literal(text: &str) -> Option<i128> {
     let (negative, digits) = text
         .strip_prefix('-')
         .map_or((false, text), |rest| (true, rest));
+    if digits.starts_with(['-', '+']) || digits.is_empty() {
+        return None;
+    }
     let digits = digits.replace('_', "");
-    let magnitude = match digits.strip_prefix("0x") {
-        Some(hex) => i128::from_str_radix(hex, 16).ok()?,
-        None => digits.parse::<i128>().ok()?,
+    let magnitude = match digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        Some(hex) => u128::from_str_radix(hex, 16).ok()?,
+        None => digits.parse::<u128>().ok()?,
     };
-    Some(if negative { -magnitude } else { magnitude })
+    if negative {
+        if magnitude == (i128::MAX as u128) + 1 {
+            Some(i128::MIN)
+        } else {
+            i128::try_from(magnitude).ok()?.checked_neg()
+        }
+    } else {
+        i128::try_from(magnitude).ok()
+    }
 }
 
 /// The alignment every match of `pattern` starts at: an A64 atom as the
@@ -1093,87 +1107,152 @@ pub(super) fn match_term(
     if minimum_count > maximum_count {
         return Ok(States::default());
     }
+    let is_repeated = !matches!(term.repetition, Repetition::Once);
+    let old_keys = is_repeated.then(|| state.captures.keys().cloned().collect::<BTreeSet<_>>());
+    let before = state.cursor;
+    let skip_width = match &term.atom {
+        Atom::Wildcard => Some(1),
+        Atom::Scalar(kind) => Some(kind.width()),
+        _ => None,
+    };
     let mut output = States::default();
-    for count in (minimum_count..=maximum_count).rev() {
-        runtime.add("matcher_steps", 1)?;
-        let before = state.cursor;
-        let old_keys = state.captures.keys().cloned().collect::<BTreeSet<_>>();
-        let states;
-        // Wildcards and unconstrained scalars consume a known number of bytes.
-        // The count was bounded against the remaining region above.
-        let skip_width = match &term.atom {
-            Atom::Wildcard => Some(1),
-            Atom::Scalar(kind) => Some(kind.width()),
-            _ => None,
-        };
-        if let Some(width) = skip_width {
+    if let Some(width) = skip_width {
+        for count in (minimum_count..=maximum_count).rev() {
+            runtime.add("matcher_steps", 1)?;
             runtime.add("matcher_steps", count)?;
-            let mut s = state.clone();
-            s.cursor += count as usize * width;
-            states = States::one(s);
-        } else {
-            let mut branches = States::one(state.clone());
-            for _ in 0..count {
-                let mut next_states = States::default();
-                branches.visit(runtime.file, |branch| {
-                    next_states.append(
-                        match_atom(
-                            &term.atom,
-                            branch,
-                            runtime,
-                            bindings,
-                            capture_namespace.as_deref().or(prefix),
-                            term.capture.is_some(),
-                            stack,
-                        )?,
-                        runtime.file,
-                    )
-                })?;
-                branches = next_states;
-                if branches.is_empty() {
-                    break;
-                }
-            }
-            states = branches;
+            let mut branch = state.clone();
+            branch.cursor += count as usize * width;
+            finalize_term_branch(
+                term,
+                count,
+                before,
+                branch,
+                old_keys.as_ref(),
+                prefix,
+                runtime,
+                &mut output,
+            )?;
         }
-        states.visit(runtime.file, |mut branch| {
-            if !matches!(term.repetition, Repetition::Once) {
-                branch.repetition_priority.push(count, runtime.file)?;
-                // Captures inside a repeated primary do not escape.
-                branch.captures.retain(|key, _| old_keys.contains(key));
-                branch
-                    .file_captures
-                    .bytes
-                    .retain(|key, _| old_keys.contains(key));
-            }
-            if let Some(name) = &term.capture {
-                let key = qualify(prefix, name);
-                let end = branch.cursor;
-                let bytes = runtime.capture_bytes(&mut branch, &key, before, end);
-                runtime.add("capture_bytes", (end - before) as u64)?;
-                runtime.add("items", 1)?;
-                let scalar =
-                    if count == 1 && matches!(term.atom, Atom::Scalar(_) | Atom::Computed { .. }) {
-                        runtime.bytes(before, end - before, |b| scalar_for_atom(&term.atom, b))?
-                    } else {
-                        None
-                    };
-                branch.captures.insert(
-                    key,
-                    EngineCapture {
-                        offset: before as u64,
-                        bytes,
-                        scalar,
-                        count: (!matches!(term.repetition, Repetition::Once)).then_some(count),
-                        assembly_type: None,
-                        target: None,
-                    },
-                );
-            }
-            output.push(branch, runtime.file)
+    } else if !is_repeated {
+        // Common case (`Repetition::Once`, count == 1): zero Vec/BTreeSet overhead.
+        runtime.add("matcher_steps", 1)?;
+        let states = match_atom(
+            &term.atom,
+            state,
+            runtime,
+            bindings,
+            capture_namespace.as_deref().or(prefix),
+            term.capture.is_some(),
+            stack,
+        )?;
+        states.visit(runtime.file, |branch| {
+            finalize_term_branch(term, 1, before, branch, None, prefix, runtime, &mut output)
         })?;
+    } else {
+        // Incremental O(N) stepping across `0..=maximum_count` instead of
+        // re-matching from scratch for every count (`O(N^2)`).
+        let mut layers: Vec<(u64, States)> = Vec::new();
+        let mut current = States::one(state);
+        for count in 0..=maximum_count {
+            runtime.add("matcher_steps", 1)?;
+            if count == maximum_count {
+                if count >= minimum_count {
+                    layers.push((count, current));
+                }
+                break;
+            }
+            let mut next_states = States::default();
+            let mut saved = (count >= minimum_count).then(States::default);
+            current.visit(runtime.file, |branch| {
+                if let Some(kept) = &mut saved {
+                    kept.push(branch.clone(), runtime.file)?;
+                }
+                next_states.append(
+                    match_atom(
+                        &term.atom,
+                        branch,
+                        runtime,
+                        bindings,
+                        capture_namespace.as_deref().or(prefix),
+                        term.capture.is_some(),
+                        stack,
+                    )?,
+                    runtime.file,
+                )
+            })?;
+            if let Some(kept) = saved
+                && !kept.is_empty()
+            {
+                layers.push((count, kept));
+            }
+            current = next_states;
+            if current.is_empty() {
+                break;
+            }
+        }
+        // Emit layers in descending count order to preserve greedy tie-breaking.
+        for (count, states) in layers.into_iter().rev() {
+            states.visit(runtime.file, |branch| {
+                finalize_term_branch(
+                    term,
+                    count,
+                    before,
+                    branch,
+                    old_keys.as_ref(),
+                    prefix,
+                    runtime,
+                    &mut output,
+                )
+            })?;
+        }
     }
     Ok(output)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_term_branch(
+    term: &Term,
+    count: u64,
+    before: usize,
+    mut branch: State,
+    old_keys: Option<&BTreeSet<String>>,
+    prefix: Option<&str>,
+    runtime: &mut Runtime<'_>,
+    output: &mut States,
+) -> Result<(), BsedError> {
+    if let Some(old_keys) = old_keys {
+        branch.repetition_priority.push(count, runtime.file)?;
+        // Captures inside a repeated primary do not escape.
+        branch.captures.retain(|key, _| old_keys.contains(key));
+        branch
+            .file_captures
+            .bytes
+            .retain(|key, _| old_keys.contains(key));
+    }
+    if let Some(name) = &term.capture {
+        let key = qualify(prefix, name);
+        let end = branch.cursor;
+        let bytes = runtime.capture_bytes(&mut branch, &key, before, end);
+        runtime.add("capture_bytes", (end - before) as u64)?;
+        runtime.add("items", 1)?;
+        let scalar = if count == 1 && matches!(term.atom, Atom::Scalar(_) | Atom::Computed { .. }) {
+            runtime.bytes(before, end - before, |b| scalar_for_atom(&term.atom, b))?
+        } else {
+            None
+        };
+        branch.captures.insert(
+            key,
+            EngineCapture {
+                offset: before as u64,
+                bytes,
+                scalar,
+                count: old_keys.is_some().then_some(count),
+                assembly_type: None,
+                target: None,
+            },
+        );
+    }
+    output.push(branch, runtime.file)
 }
 
 pub(super) fn match_atom(

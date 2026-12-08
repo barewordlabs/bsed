@@ -100,6 +100,9 @@ fn fat(
         }
     };
     let nfat_arch = read_u32(&header[4..8]);
+    if nfat_arch == 0 {
+        return Ok(Hints::Unknown);
+    }
     let stride: usize = if wide { 32 } else { 20 };
     let Some(directory_bytes) = u64::from(nfat_arch).checked_mul(stride as u64) else {
         return Ok(Hints::Unknown);
@@ -151,7 +154,7 @@ fn fat(
             let range = offset..end;
             let arch = mach_arch(cpu_type, cpu_subtype);
             if arch == "unknown" {
-                return Ok(Hints::Unknown);
+                continue;
             }
             if let Some(index) = &mut disk {
                 index.insert(cpu_type as i32, cpu_subtype as i32, &range)?;
@@ -185,6 +188,9 @@ fn fat(
             || Hints::Names(names.into_iter().map(str::to_owned).collect()),
             |name| Hints::Single(name.to_owned()),
         ));
+    }
+    if slices.is_empty() {
+        return Ok(Hints::Unknown);
     }
     slices.sort_unstable_by_key(|(range, _)| range.start);
     if slices
@@ -224,18 +230,42 @@ fn elf_arch(header: &[u8]) -> Hints {
     let name = match machine {
         EM_386 => "x86",
         EM_X86_64 => "x86_64",
-        EM_ARM => "arm",
+        EM_ARM => match endian {
+            Endianness::Big => "arm32eb",
+            Endianness::Little => "arm32",
+        },
         EM_AARCH64 => "arm64",
         EM_RISCV => match FileClass(header[4]) {
             ELFCLASS64 => "riscv64",
             _ => "riscv32",
         },
-        EM_MIPS => match (FileClass(header[4]), endian) {
-            (ELFCLASS64, Endianness::Big) => "mips64",
-            (ELFCLASS64, Endianness::Little) => "mips64el",
-            (_, Endianness::Big) => "mips32",
-            _ => "mips32el",
-        },
+        EM_MIPS => {
+            // Inspect ELF e_flags for MIPS R6, microMIPS, and MIPS16 ASEs.
+            let raw_flags = flags.0;
+            let mips_arch = raw_flags & 0xf000_0000;
+            let is_r6 = mips_arch == 0x9000_0000 || mips_arch == 0xa000_0000;
+            let is_micromips = raw_flags & 0x0200_0000 != 0;
+            let is_mips16 = raw_flags & 0x0400_0000 != 0;
+            let is_64 = FileClass(header[4]) == ELFCLASS64;
+            match (is_64, endian, is_r6, is_micromips, is_mips16) {
+                (true, Endianness::Big, true, _, _) => "mips64r6",
+                (true, Endianness::Little, true, _, _) => "mips64r6el",
+                (false, Endianness::Big, true, _, _) => "mips32r6",
+                (false, Endianness::Little, true, _, _) => "mips32r6el",
+                (true, Endianness::Big, false, true, _) => "micromips64",
+                (true, Endianness::Little, false, true, _) => "micromips64el",
+                (false, Endianness::Big, false, true, _) => "micromips32",
+                (false, Endianness::Little, false, true, _) => "micromips32el",
+                (true, Endianness::Big, false, false, true) => "mips16-64",
+                (true, Endianness::Little, false, false, true) => "mips16-64el",
+                (false, Endianness::Big, false, false, true) => "mips16",
+                (false, Endianness::Little, false, false, true) => "mips16el",
+                (true, Endianness::Big, false, false, false) => "mips64",
+                (true, Endianness::Little, false, false, false) => "mips64el",
+                (false, Endianness::Big, false, false, false) => "mips32",
+                (false, Endianness::Little, false, false, false) => "mips32el",
+            }
+        }
         EM_PPC => match endian {
             Endianness::Little => "powerpc32le",
             Endianness::Big => "powerpc32",
@@ -282,6 +312,7 @@ fn elf_arch(header: &[u8]) -> Hints {
             Endianness::Little => "xtensa",
         },
         EM_MSP430 => "msp430",
+        Machine(224) => "amdgpu",
         _ => return Hints::Unknown,
     };
     Hints::Single(name.to_owned())
@@ -292,8 +323,9 @@ fn pe_machine_name(machine: u16) -> Option<&'static str> {
     Some(match Machine(machine) {
         IMAGE_FILE_MACHINE_I386 => "x86",
         IMAGE_FILE_MACHINE_AMD64 => "x86_64",
-        IMAGE_FILE_MACHINE_ARMNT => "arm",
-        IMAGE_FILE_MACHINE_ARM64 => "arm64",
+        IMAGE_FILE_MACHINE_ARM => "arm32",
+        IMAGE_FILE_MACHINE_THUMB | IMAGE_FILE_MACHINE_ARMNT => "thumb",
+        IMAGE_FILE_MACHINE_ARM64 | Machine(0xa641) => "arm64",
         IMAGE_FILE_MACHINE_EBC => "ebc",
         IMAGE_FILE_MACHINE_RISCV32 => "riscv32",
         IMAGE_FILE_MACHINE_RISCV64 => "riscv64",
@@ -473,6 +505,28 @@ fn skip_wasm_const_expr(input: &mut impl Read) -> io::Result<()> {
                     }
                 }
             }
+            0x43 => {
+                let mut f32_bytes = [0u8; 4];
+                input.read_exact(&mut f32_bytes)?;
+            }
+            0x44 => {
+                let mut f64_bytes = [0u8; 8];
+                input.read_exact(&mut f64_bytes)?;
+            }
+            0xfd => {
+                // v128.const (0xfd, 0x0c, 16-byte lane payload)
+                let sub = read_leb_u32(input)?;
+                if sub != 0x0c {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid wasm vector constant expression",
+                    ));
+                }
+                let mut v128 = [0u8; 16];
+                input.read_exact(&mut v128)?;
+            }
+            // Extended constant expressions: i32/i64 add/sub/mul
+            0x6a..=0x6c | 0x7c..=0x7e => {}
             0xd0 => skip_sleb_i33(input)?,
             0xd1 => {}
             0xd2 | 0x23 => {
@@ -549,7 +603,15 @@ fn read_wasm_arch(
     // stopping as soon as any wide declaration settles wasm64 without reading ahead.
     let mut section = [0u8; 1];
     let mut last_standard = 0u8;
-    while input.read(&mut section)? != 0 {
+    loop {
+        let n = match input.read(&mut section) {
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if n == 0 {
+            break;
+        }
         let id = section[0];
         if id > 13 || (id != 0 && id <= last_standard) {
             return Ok(Hints::Unknown);
@@ -812,6 +874,11 @@ fn read_header(
     }
     if magic.starts_with(b"VZ") {
         input.read_exact(&mut header[4..40])?;
+        let num_sections = header[4];
+        let stripped_size = u16::from_le_bytes([header[6], header[7]]);
+        if num_sections == 0 || stripped_size < 40 {
+            return Ok(Hints::Unknown);
+        }
         let machine = u16::from_le_bytes(header[2..4].try_into().unwrap());
         return Ok(pe_machine_name(machine).map_or(Hints::Unknown, |n| Hints::Single(n.to_owned())));
     }
@@ -831,6 +898,32 @@ fn read_header(
     if pe_machine_name(u16::from_le_bytes([magic[0], magic[1]])).is_some() {
         input.read_exact(&mut header[4..20])?;
         let machine = u16::from_le_bytes([magic[0], magic[1]]);
+        let num_sections = u16::from_le_bytes([header[2], header[3]]);
+        let ptr_to_symtab = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        let num_symbols = u32::from_le_bytes(header[12..16].try_into().unwrap());
+        let opt_hdr_size = u16::from_le_bytes(header[16..18].try_into().unwrap());
+        if num_sections == 0
+            || num_sections > 4096
+            || opt_hdr_size > 4096
+            || (opt_hdr_size != 0 && opt_hdr_size < 28)
+            || (ptr_to_symtab != 0 && ptr_to_symtab < 20)
+        {
+            return Ok(Hints::Unknown);
+        }
+        let min_size = 20u64
+            .saturating_add(u64::from(opt_hdr_size))
+            .saturating_add(u64::from(num_sections) * 40);
+        if let Some(total) = size {
+            if min_size > total {
+                return Ok(Hints::Unknown);
+            }
+            if ptr_to_symtab != 0 {
+                let sym_end = u64::from(ptr_to_symtab).checked_add(u64::from(num_symbols) * 18);
+                if sym_end.is_none_or(|end| end > total) {
+                    return Ok(Hints::Unknown);
+                }
+            }
+        }
         return Ok(pe_machine_name(machine).map_or(Hints::Unknown, |n| Hints::Single(n.to_owned())));
     }
     Ok(Hints::Unknown)
@@ -909,5 +1002,57 @@ mod tests {
         let wasm64 = b"\0asm\x01\0\0\0\x05\x03\x01\x04\x01";
         let hints64 = probe(&mut Cursor::new(wasm64), Some(wasm64.len() as u64), true).unwrap();
         assert_eq!(hints64.names(0..0), vec!["wasm64"]);
+    }
+
+    #[test]
+    fn probes_coff_and_elf_mips_subtypes_without_false_positives() {
+        // ASCII text starting with `2P` (0x5032 = RISCV32) or `dP` (0x5064 = RISCV64) is NOT COFF.
+        for text in [
+            b"2P hello world plain text payload!".as_slice(),
+            b"dP another plain ASCII text payload!".as_slice(),
+        ] {
+            let hints = probe(&mut Cursor::new(text), Some(text.len() as u64), true).unwrap();
+            assert!(
+                hints.names(0..0).is_empty(),
+                "false positive on ASCII text: {:?}",
+                hints.names(0..0)
+            );
+        }
+
+        // Valid minimal COFF object (20-byte header + 1 * 40-byte section header = 60 bytes).
+        let mut coff = vec![0u8; 64];
+        coff[0..2].copy_from_slice(&object::pe::IMAGE_FILE_MACHINE_AMD64.0.to_le_bytes());
+        coff[2..4].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections = 1
+        let hints = probe(&mut Cursor::new(&coff), Some(coff.len() as u64), true).unwrap();
+        assert_eq!(hints.names(0..0), vec!["x86_64"]);
+
+        // ELF32 MIPS e_flags subtypes: R6, microMIPS, MIPS16.
+        for (flags, expected) in [
+            (0x9000_0000u32, "mips32r6el"),
+            (0x0200_0000u32, "micromips32el"),
+            (0x0400_0000u32, "mips16el"),
+        ] {
+            let mut elf = vec![0u8; 52];
+            elf[..4].copy_from_slice(b"\x7fELF");
+            elf[4] = object::elf::ELFCLASS32.0;
+            elf[5] = object::elf::ELFDATA2LSB.0;
+            elf[18..20].copy_from_slice(&object::elf::EM_MIPS.0.to_le_bytes());
+            elf[36..40].copy_from_slice(&flags.to_le_bytes());
+            let hints = probe(&mut Cursor::new(&elf), Some(elf.len() as u64), true).unwrap();
+            assert_eq!(hints.names(0..0), vec![expected]);
+        }
+
+        // Universal Mach-O containing an unknown slice alongside a valid ARM64 slice.
+        let mut fat = vec![0u8; 8 + 40];
+        fat[..4].copy_from_slice(&0xcafe_babe_u32.to_be_bytes());
+        fat[4..8].copy_from_slice(&2u32.to_be_bytes());
+        fat[8..12].copy_from_slice(&0x0000_0099_u32.to_be_bytes()); // unknown cpu
+        fat[16..20].copy_from_slice(&4096u32.to_be_bytes());
+        fat[20..24].copy_from_slice(&4096u32.to_be_bytes());
+        fat[28..32].copy_from_slice(&object::macho::CPU_TYPE_ARM64.0.to_be_bytes());
+        fat[36..40].copy_from_slice(&8192u32.to_be_bytes());
+        fat[40..44].copy_from_slice(&4096u32.to_be_bytes());
+        let hints = probe(&mut Cursor::new(&fat), Some(16384), true).unwrap();
+        assert_eq!(hints.names(8192..8200), vec!["arm64"]);
     }
 }

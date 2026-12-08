@@ -16,7 +16,7 @@ use bsed_lang::{
 
 use crate::{
     args::{Destination, Patch, RewriteOptions, RuleInput, Run},
-    assembly::{InputArchitecture, Programs, Sequence},
+    assembly::{Programs, Sequence},
     color::{ColorConfig, Palette},
     files,
     language::{self, Host},
@@ -137,6 +137,10 @@ struct Preview {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     output_size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     precondition: Option<Precondition>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     reversed: bool,
@@ -151,6 +155,8 @@ impl Preview {
             changes: Vec::new(),
             input_size: Some(input_size),
             output_size: Some(output_size),
+            input_sha256: None,
+            output_sha256: None,
             precondition: None,
             reversed: false,
         }
@@ -462,12 +468,25 @@ pub fn run(mut args: Run, color: ColorConfig, out: &mut dyn Write) -> Result<()>
         args.base.is_none() && args.symbols.is_empty() || compiled.has_relocation(),
         "--base and --symbol apply to relocation rules"
     );
+    if let Some(sec_name) = &args.options.section {
+        let sec = crate::container::resolve_section_for_arch(
+            &input,
+            sec_name,
+            args.language.arch.as_deref(),
+        )?;
+        args.options.range.offset = Some(sec.offset);
+        args.options.range.length = Some(sec.size);
+    }
+    let mut symbols = Symbols::parse(&args.symbols)?;
+    if compiled.has_relocation() {
+        symbols = symbols.with_fallback(crate::container::load_symbols(&input));
+    }
     let rules = Rules {
         host: &host,
         options: &args.options,
         expected: cardinality(&host, &args.options)?,
         base: args.base.unwrap_or(0),
-        symbols: Symbols::parse(&args.symbols)?,
+        symbols,
         language: &args.language,
         symbol_args: &args.symbols,
     };
@@ -475,10 +494,19 @@ pub fn run(mut args: Run, color: ColorConfig, out: &mut dyn Write) -> Result<()>
         .with_context(|| format!("run on {}", input.display()))
 }
 
-pub fn patch(args: Patch, color: ColorConfig, out: &mut dyn Write) -> Result<()> {
+pub fn patch(mut args: Patch, color: ColorConfig, out: &mut dyn Write) -> Result<()> {
     if let Some(offset) = args.at {
         offset::patch(&args, offset, color, out)
     } else {
+        if let Some(sec_name) = &args.options.section {
+            let sec = crate::container::resolve_section_for_arch(
+                &args.input,
+                sec_name,
+                args.language.arch.as_deref(),
+            )?;
+            args.options.range.offset = Some(sec.offset);
+            args.options.range.length = Some(sec.size);
+        }
         let host = Host::new(&args.language)?;
         let boundaries = args.options.code_start.is_some();
         let pattern = args.find.as_deref().context("missing match pattern")?;
@@ -547,27 +575,7 @@ pub fn patch(args: Patch, color: ColorConfig, out: &mut dyn Write) -> Result<()>
             language: &args.language,
             symbol_args: &[],
         };
-        if args.options.destination.in_place || args.options.destination.output.is_some() {
-            return pattern::write(&args.input, &rules, &rule, color, out)
-                .with_context(|| format!("patch {}", args.input.display()));
-        }
-        edit(
-            &host,
-            &args.input,
-            &args.options.destination,
-            color,
-            out,
-            |input, previews| {
-                let (start, end) = files::checked_range(
-                    input.len(),
-                    args.options.range.offset,
-                    args.options.range.length,
-                )?;
-                let rule =
-                    rule.into_selected(&InputArchitecture::new(input.bytes(), start..end))?;
-                rules.apply(rule, None, None, input, previews)
-            },
-        )
+        pattern::write(&args.input, &rules, &rule, color, out)
     }
     .with_context(|| format!("patch {}", args.input.display()))
 }

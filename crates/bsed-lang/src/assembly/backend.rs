@@ -178,6 +178,14 @@ pub fn register_assembly_backend(backend: &'static dyn AssemblyBackend) {
     let _ = BACKEND.set(backend);
 }
 
+/// Register the global assembly backend, returning `Err(existing)` if another
+/// backend was already registered.
+pub fn try_register_assembly_backend(
+    backend: &'static dyn AssemblyBackend,
+) -> Result<(), &'static dyn AssemblyBackend> {
+    BACKEND.set(backend).map_err(|_| *BACKEND.get().unwrap())
+}
+
 #[must_use]
 pub fn active_backend() -> Option<&'static dyn AssemblyBackend> {
     BACKEND.get().copied()

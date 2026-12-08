@@ -1,8 +1,0 @@
-mkasm generated codec
-
-Module: github.com/bryanmatteson/mkasm
-Revision: a2711945d5ea74224fdb791ac876a02229f0a5a8
-Schema: 1
-Target: riscv32
-Surface: template
-Input: pkg/riscv/data/riscv-opcodes.tar.gz

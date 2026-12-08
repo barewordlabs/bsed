@@ -489,7 +489,7 @@ pub(crate) fn parse_library_with_syntax_depth(
 
 /// Performs start-rule-specific parsing rather than merely checking balanced
 /// delimiters.  The `conformance` rule remains the structural whole-source
-/// admission used by the Splice fixture adapter.
+/// admission used by host conformance adapters.
 pub fn parse_fragment(source: &str, start_rule: &str) -> Result<(), SyntaxError> {
     match start_rule {
         "rule_source" | "bsed_rule" => parse_rule(source).map(drop),
@@ -1055,7 +1055,10 @@ pub(super) fn top_level_offsets(source: &str) -> impl Iterator<Item = usize> + '
         let top = stack.is_empty();
         if matches!(ch, '(' | '[' | '{') {
             stack.push(ch);
-        } else if matches!(ch, ')' | ']' | '}') {
+        } else if matches!(
+            (stack.last(), ch),
+            (Some('('), ')') | (Some('['), ']') | (Some('{'), '}')
+        ) {
             stack.pop();
         }
         top.then_some(offset)
@@ -1112,7 +1115,25 @@ pub(super) fn split_declarations(source: &str) -> Result<Vec<String>, SyntaxErro
     let mut quote = false;
     let mut escape = false;
     let mut assembly = false;
-    for ch in source.chars() {
+    let mut line_comment = false;
+    let mut chars = source.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if line_comment {
+            if ch == '\n' {
+                line_comment = false;
+                if stack.is_empty()
+                    && !current.trim().is_empty()
+                    && !current.trim_end().ends_with('=')
+                {
+                    declarations.push(std::mem::take(&mut current));
+                } else {
+                    current.push(ch);
+                }
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
         if assembly {
             current.push(ch);
             if ch == '`' {
@@ -1131,16 +1152,27 @@ pub(super) fn split_declarations(source: &str) -> Result<Vec<String>, SyntaxErro
             }
             continue;
         }
+        if ch == '/' && chars.peek() == Some(&'/') {
+            line_comment = true;
+            current.push(ch);
+            current.push(chars.next().unwrap());
+            continue;
+        }
         if ch == '"' {
             quote = true;
             current.push(ch);
         } else if ch == '`' {
             assembly = true;
             current.push(ch);
-        } else if matches!(ch, '(' | '[' | '{' | '<') {
+        } else if matches!(ch, '(' | '[' | '{')
+            || (ch == '<' && !stack.iter().any(|open| matches!(open, '{' | '(')))
+        {
             stack.push(ch);
             current.push(ch);
-        } else if matches!(ch, ')' | ']' | '}' | '>') {
+        } else if matches!(
+            (stack.last(), ch),
+            (Some('('), ')') | (Some('['), ']') | (Some('{'), '}') | (Some('<'), '>')
+        ) {
             stack.pop();
             current.push(ch);
         } else if (ch == ';' || ch == '\n') && stack.is_empty() {

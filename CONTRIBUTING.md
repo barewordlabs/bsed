@@ -17,10 +17,9 @@ cargo clippy -p bsed-lang -p bsed-isa -p bsed-cli --all-targets -- -D warnings
 ## Generated instruction codecs
 
 The `crates/bsed-isa-*` crates are generated from permissive upstream ISA
-specifications using [mkasm](https://github.com/bryanmatteson/mkasm) with
-`--surface template` and regenerated via `tools/regenerate-codecs.sh`. Please
-do not hand-edit generated codec files; submit generator fixes upstream to
-`mkasm` and regenerate the affected family.
+specifications and carry their own upstream license notices inside each crate
+directory. Please open an issue before hand-editing generated codec tables or
+modules.
 
 ## Licensing
 

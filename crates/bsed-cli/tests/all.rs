@@ -16,6 +16,8 @@ mod header_search;
 mod offset_writes;
 #[path = "pattern_writes.rs"]
 mod pattern_writes;
+#[path = "regressions.rs"]
+mod regressions;
 #[path = "run_bounded.rs"]
 mod run_bounded;
 #[path = "workflows.rs"]

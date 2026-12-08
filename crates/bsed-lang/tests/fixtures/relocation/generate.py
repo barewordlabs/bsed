@@ -7,7 +7,7 @@ linkers, and readers, then recording only what those tools reported.
 Three kinds of evidence are collected:
 
 * ``encodings`` - exact instruction bytes for every C008 instruction form,
-  taken from the assembled or linked image rather than from any Splice code.
+  taken from the assembled or linked image rather than from any Bsed code.
   Each row carries the ``strength`` of its reference so a weak row cannot be
   mistaken for a strong one.
 * ``images`` - real linkage geometry read back out of a linked ELF shared
@@ -1252,7 +1252,7 @@ def outputs() -> dict[pathlib.Path, bytes]:
             + pe["encodings"]
         )
     snapshot = {
-        "schema": "splice.bsed.relocation-reference",
+        "schema": "bsed.relocation-reference",
         "tools": tool_versions(),
         "encodings": sorted(encodings, key=lambda row: row["id"]),
         "elf": {"images": elf["images"]},

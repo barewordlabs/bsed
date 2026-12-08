@@ -1,10 +1,10 @@
 //! Opt-in extended processor catalog (17 additional ISA families beyond the mainstream 7).
 #![allow(dead_code, unused_imports, unused_variables)]
 
-#[cfg(feature = "arc")]
+#[cfg(any(feature = "arc", feature = "mos6502", feature = "w65c816"))]
 use std::borrow::Cow;
 
-use crate::fixed::{Codec, CodecProfile, InstructionOrder, fixed_codec};
+use bsed_isa::fixed::{Codec, CodecProfile, InstructionOrder, fixed_codec};
 
 #[cfg(feature = "loongarch")]
 fixed_codec!(loongarch32, bsed_isa_loongarch::loongarch32, plain, false);
@@ -26,10 +26,57 @@ fixed_codec!(avr, bsed_isa_avr, plain, false);
 fixed_codec!(ebc, bsed_isa_ebc, plain, true);
 
 #[cfg(feature = "mos6502")]
-fixed_codec!(mos6502, bsed_isa_mos6502, plain, false);
+fixed_codec!(mos6502_raw, bsed_isa_mos6502, plain, false);
 
 #[cfg(feature = "w65c816")]
-fixed_codec!(w65c816, bsed_isa_w65c816, plain, false);
+fixed_codec!(w65c816_raw, bsed_isa_w65c816, plain, false);
+
+#[cfg(feature = "mos6502")]
+static MOS6502_CODEC: Codec = Codec {
+    compile: |text, address, active, order| {
+        (mos6502_raw::CODEC.compile)(&mos_hex_literals(text), address, active, order)
+    },
+    ..mos6502_raw::CODEC
+};
+
+#[cfg(feature = "w65c816")]
+static W65C816_CODEC: Codec = Codec {
+    compile: |text, address, active, order| {
+        (w65c816_raw::CODEC.compile)(&mos_hex_literals(text), address, active, order)
+    },
+    ..w65c816_raw::CODEC
+};
+
+/// Translate classic 6502/65816 `$HH` / `$HHHH` / `$HHHHHH` hex operands into `0x...`
+/// while keeping Bsed template captures (`$val`, `$addr`, `$a`, `$ff:imm`) intact.
+#[cfg(any(feature = "mos6502", feature = "w65c816"))]
+fn mos_hex_literals(text: &str) -> Cow<'_, str> {
+    let mut output = String::new();
+    let mut start = 0;
+    for (dollar, _) in text.match_indices('$') {
+        let token = &text[dollar + 1..];
+        let end = token
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        if end < 2 || token.as_bytes().get(end) == Some(&b':') {
+            continue;
+        }
+        let body = &token[..end];
+        if body.len() <= 6 && body.bytes().all(|b| b.is_ascii_hexdigit()) {
+            output.push_str(&text[start..dollar]);
+            output.push_str("0x");
+            output.push_str(body);
+            start = dollar + 1 + end;
+        }
+    }
+    if start == 0 {
+        Cow::Borrowed(text)
+    } else {
+        output.push_str(&text[start..]);
+        Cow::Owned(output)
+    }
+}
 
 #[cfg(feature = "msp430")]
 fixed_codec!(msp430, bsed_isa_msp430::msp430, plain, false);
@@ -69,16 +116,16 @@ fixed_codec!(arc32be_raw, bsed_isa_arc::arc32be, plain, false);
 
 #[cfg(feature = "arc")]
 static ARC32_CODEC: Codec = Codec {
-    compile: |text, address, active| {
-        (arc32_raw::CODEC.compile)(&arc_branch_mnemonic(text), address, active)
+    compile: |text, address, active, order| {
+        (arc32_raw::CODEC.compile)(&arc_branch_mnemonic(text), address, active, order)
     },
     ..arc32_raw::CODEC
 };
 
 #[cfg(feature = "arc")]
 static ARC32BE_CODEC: Codec = Codec {
-    compile: |text, address, active| {
-        (arc32be_raw::CODEC.compile)(&arc_branch_mnemonic(text), address, active)
+    compile: |text, address, active, order| {
+        (arc32be_raw::CODEC.compile)(&arc_branch_mnemonic(text), address, active, order)
     },
     ..arc32be_raw::CODEC
 };
@@ -135,6 +182,11 @@ pub(crate) fn resolve(lower: &str) -> Option<(&'static str, CodecProfile)> {
         #[cfg(feature = "loongarch")]
         "loongarch32" | "la32" => Some((
             "loongarch32",
+            loongarch32::CODEC.select().with_address_space(32, 4),
+        )),
+        #[cfg(feature = "loongarch")]
+        "loongarch32-base" | "la32-base" => Some((
+            "loongarch32-base",
             loongarch32::CODEC
                 .select()
                 .with_address_space(32, 4)
@@ -143,14 +195,35 @@ pub(crate) fn resolve(lower: &str) -> Option<(&'static str, CodecProfile)> {
         #[cfg(feature = "loongarch")]
         "loongarch64" | "la64" | "loongarch" => Some((
             "loongarch64",
+            loongarch64::CODEC.select().with_address_space(64, 4),
+        )),
+        #[cfg(feature = "loongarch")]
+        "loongarch64-base" | "la64-base" => Some((
+            "loongarch64-base",
             loongarch64::CODEC
                 .select()
                 .with_address_space(64, 4)
                 .with_features(bsed_isa_loongarch::loongarch64::profile("base")?),
         )),
         #[cfg(feature = "sparc")]
-        "sparc32" | "sparc" | "sparcv8" => Some((
+        "sparc32" | "sparc" | "sparc32-all" => Some((
             "sparc32",
+            sparc32::CODEC
+                .select()
+                .with_address_space(32, 4)
+                .with_features(bsed_isa_sparc::sparc32::profile("v9-all")?),
+        )),
+        #[cfg(feature = "sparc")]
+        "sparcv8" | "sparc32-v8" => Some((
+            "sparcv8",
+            sparc32::CODEC
+                .select()
+                .with_address_space(32, 4)
+                .with_features(bsed_isa_sparc::sparc32::profile("v8")?),
+        )),
+        #[cfg(feature = "sparc")]
+        "sparc32-v9" => Some((
+            "sparc32-v9",
             sparc32::CODEC
                 .select()
                 .with_address_space(32, 4)
@@ -162,12 +235,20 @@ pub(crate) fn resolve(lower: &str) -> Option<(&'static str, CodecProfile)> {
             sparc32::CODEC
                 .select()
                 .with_address_space(32, 4)
-                .with_features(bsed_isa_sparc::sparc32::profile("v9")?)
+                .with_features(bsed_isa_sparc::sparc32::profile("v9-all")?)
                 .with_order(SwapWords),
         )),
         #[cfg(feature = "sparc")]
-        "sparc64" | "sparcv9" | "sparc-v9" => Some((
+        "sparc64" | "sparcv9" | "sparc-v9" | "sparc64-all" => Some((
             "sparc64",
+            sparc64::CODEC
+                .select()
+                .with_address_space(64, 4)
+                .with_features(bsed_isa_sparc::sparc64::profile("v9-all")?),
+        )),
+        #[cfg(feature = "sparc")]
+        "sparc64-v9" => Some((
+            "sparc64-v9",
             sparc64::CODEC
                 .select()
                 .with_address_space(64, 4)
@@ -179,7 +260,7 @@ pub(crate) fn resolve(lower: &str) -> Option<(&'static str, CodecProfile)> {
             sparc64::CODEC
                 .select()
                 .with_address_space(64, 4)
-                .with_features(bsed_isa_sparc::sparc64::profile("v9")?)
+                .with_features(bsed_isa_sparc::sparc64::profile("v9-all")?)
                 .with_order(SwapWords),
         )),
         #[cfg(feature = "systemz")]
@@ -205,7 +286,7 @@ pub(crate) fn resolve(lower: &str) -> Option<(&'static str, CodecProfile)> {
         #[cfg(feature = "mos6502")]
         "mos6502" | "6502" => Some((
             "mos6502",
-            mos6502::CODEC
+            MOS6502_CODEC
                 .select()
                 .with_address_space(16, 1)
                 .with_features(bsed_isa_mos6502::profile("6502")?),
@@ -213,7 +294,7 @@ pub(crate) fn resolve(lower: &str) -> Option<(&'static str, CodecProfile)> {
         #[cfg(feature = "mos6502")]
         "6502x" => Some((
             "6502x",
-            mos6502::CODEC
+            MOS6502_CODEC
                 .select()
                 .with_address_space(16, 1)
                 .with_features(bsed_isa_mos6502::profile("6502x")?),
@@ -221,7 +302,7 @@ pub(crate) fn resolve(lower: &str) -> Option<(&'static str, CodecProfile)> {
         #[cfg(feature = "mos6502")]
         "65sc02" => Some((
             "65sc02",
-            mos6502::CODEC
+            MOS6502_CODEC
                 .select()
                 .with_address_space(16, 1)
                 .with_features(bsed_isa_mos6502::profile("65sc02")?),
@@ -229,7 +310,7 @@ pub(crate) fn resolve(lower: &str) -> Option<(&'static str, CodecProfile)> {
         #[cfg(feature = "mos6502")]
         "65c02" => Some((
             "65c02",
-            mos6502::CODEC
+            MOS6502_CODEC
                 .select()
                 .with_address_space(16, 1)
                 .with_features(bsed_isa_mos6502::profile("65c02")?),
@@ -237,7 +318,7 @@ pub(crate) fn resolve(lower: &str) -> Option<(&'static str, CodecProfile)> {
         #[cfg(feature = "mos6502")]
         "w65c02" => Some((
             "w65c02",
-            mos6502::CODEC
+            MOS6502_CODEC
                 .select()
                 .with_address_space(16, 1)
                 .with_features(bsed_isa_mos6502::profile("w65c02")?),
@@ -245,7 +326,7 @@ pub(crate) fn resolve(lower: &str) -> Option<(&'static str, CodecProfile)> {
         #[cfg(feature = "w65c816")]
         "w65c816" | "65816" | "65c816" | "w65816" | "w65c816-m8x8" => Some((
             "w65c816",
-            w65c816::CODEC
+            W65C816_CODEC
                 .select()
                 .with_address_space(24, 1)
                 .with_bank_bytes(0x1_0000)
@@ -254,7 +335,7 @@ pub(crate) fn resolve(lower: &str) -> Option<(&'static str, CodecProfile)> {
         #[cfg(feature = "w65c816")]
         "w65c816-emulation" => Some((
             "w65c816-emulation",
-            w65c816::CODEC
+            W65C816_CODEC
                 .select()
                 .with_address_space(24, 1)
                 .with_bank_bytes(0x1_0000)
@@ -263,7 +344,7 @@ pub(crate) fn resolve(lower: &str) -> Option<(&'static str, CodecProfile)> {
         #[cfg(feature = "w65c816")]
         "w65c816-m16x16" => Some((
             "w65c816-m16x16",
-            w65c816::CODEC
+            W65C816_CODEC
                 .select()
                 .with_address_space(24, 1)
                 .with_bank_bytes(0x1_0000)
@@ -272,7 +353,7 @@ pub(crate) fn resolve(lower: &str) -> Option<(&'static str, CodecProfile)> {
         #[cfg(feature = "w65c816")]
         "w65c816-m16x8" => Some((
             "w65c816-m16x8",
-            w65c816::CODEC
+            W65C816_CODEC
                 .select()
                 .with_address_space(24, 1)
                 .with_bank_bytes(0x1_0000)
@@ -281,7 +362,7 @@ pub(crate) fn resolve(lower: &str) -> Option<(&'static str, CodecProfile)> {
         #[cfg(feature = "w65c816")]
         "w65c816-m8x16" => Some((
             "w65c816-m8x16",
-            w65c816::CODEC
+            W65C816_CODEC
                 .select()
                 .with_address_space(24, 1)
                 .with_bank_bytes(0x1_0000)
@@ -292,7 +373,7 @@ pub(crate) fn resolve(lower: &str) -> Option<(&'static str, CodecProfile)> {
         #[cfg(feature = "msp430")]
         "msp430x" => Some(("msp430x", msp430x::CODEC.select().with_address_space(20, 2))),
         #[cfg(feature = "mcs51")]
-        "mcs51" | "8051" | "mcs-51" => {
+        "mcs51" | "8051" | "i8051" | "mcs-51" => {
             Some(("mcs51", mcs51::CODEC.select().with_address_space(16, 1)))
         }
         #[cfg(feature = "mcs51")]
@@ -317,7 +398,7 @@ pub(crate) fn resolve(lower: &str) -> Option<(&'static str, CodecProfile)> {
                 .with_features(bsed_isa_pic::pic12::profile("pic16c5x")?),
         )),
         #[cfg(feature = "pic")]
-        "pic14" | "pic16" | "pic16f" => Some((
+        "pic14" | "pic16" | "pic16f" | "pic" => Some((
             "pic14",
             pic14::CODEC
                 .select()
@@ -414,11 +495,11 @@ pub(crate) fn resolve(lower: &str) -> Option<(&'static str, CodecProfile)> {
             tricore_pcp::CODEC.select().with_address_space(32, 2),
         )),
         #[cfg(feature = "v850")]
-        "v850" | "v850e" | "v850e1" | "v850e2" | "v850e2v3" | "v850e3v5" => {
+        "v850" | "v850e" | "v850e1" | "v850e2" | "v850e2v3" | "v850e3v5" | "rh850" => {
             Some(("v850", v850::CODEC.select().with_address_space(32, 2)))
         }
         #[cfg(feature = "arc")]
-        "arc32" | "arc" | "arcv2" | "archs" => Some((
+        "arc32" | "arc" | "arcv2" | "archs" | "arcompact" => Some((
             "arc32",
             ARC32_CODEC
                 .select()
@@ -453,23 +534,84 @@ pub(crate) fn resolve(lower: &str) -> Option<(&'static str, CodecProfile)> {
             Some(("gbz80", gbz80::CODEC.select().with_address_space(16, 1)))
         }
         #[cfg(feature = "xtensa")]
-        "xtensa" | "xtensael" | "xtensa32" => Some((
+        "xtensa" | "xtensael" | "xtensa32" | "xtensa-all" => Some((
             "xtensa",
+            xtensa::CODEC
+                .select()
+                .with_address_space(32, 1)
+                .with_features(bsed_isa_xtensa::xtensa::profile("all")?),
+        )),
+        #[cfg(feature = "xtensa")]
+        "xtensa-generic" => Some((
+            "xtensa-generic",
             xtensa::CODEC
                 .select()
                 .with_address_space(32, 1)
                 .with_features(bsed_isa_xtensa::xtensa::profile("generic")?),
         )),
         #[cfg(feature = "xtensa")]
-        "xtensaeb" | "xtensabe" => Some((
+        "esp32" => Some((
+            "esp32",
+            xtensa::CODEC
+                .select()
+                .with_address_space(32, 1)
+                .with_features(bsed_isa_xtensa::xtensa::profile("esp32")?),
+        )),
+        #[cfg(feature = "xtensa")]
+        "esp32s2" | "esp32-s2" => Some((
+            "esp32s2",
+            xtensa::CODEC
+                .select()
+                .with_address_space(32, 1)
+                .with_features(bsed_isa_xtensa::xtensa::profile("esp32s2")?),
+        )),
+        #[cfg(feature = "xtensa")]
+        "esp32s3" | "esp32-s3" => Some((
+            "esp32s3",
+            xtensa::CODEC
+                .select()
+                .with_address_space(32, 1)
+                .with_features(bsed_isa_xtensa::xtensa::profile("esp32s3")?),
+        )),
+        #[cfg(feature = "xtensa")]
+        "esp8266" => Some((
+            "esp8266",
+            xtensa::CODEC
+                .select()
+                .with_address_space(32, 1)
+                .with_features(bsed_isa_xtensa::xtensa::profile("esp8266")?),
+        )),
+        #[cfg(feature = "xtensa")]
+        "dc233l" | "de233_fpu" | "dsp3400" => {
+            let (name, features) = bsed_isa_xtensa::xtensa::FEATURE_SETS
+                .iter()
+                .find(|(name, _)| *name == lower)?;
+            Some((
+                *name,
+                xtensa::CODEC
+                    .select()
+                    .with_address_space(32, 1)
+                    .with_features(features),
+            ))
+        }
+        #[cfg(feature = "xtensa")]
+        "xtensaeb" | "xtensabe" | "xtensaeb-all" => Some((
             "xtensaeb",
+            xtensaeb::CODEC
+                .select()
+                .with_address_space(32, 1)
+                .with_features(bsed_isa_xtensa::xtensaeb::profile("all")?),
+        )),
+        #[cfg(feature = "xtensa")]
+        "xtensaeb-generic" => Some((
+            "xtensaeb-generic",
             xtensaeb::CODEC
                 .select()
                 .with_address_space(32, 1)
                 .with_features(bsed_isa_xtensa::xtensaeb::profile("generic")?),
         )),
         #[cfg(feature = "hexagon")]
-        "hexagon" | "hexagon32" => {
+        "hexagon" | "hexagon32" | "q6" => {
             Some(("hexagon", hexagon::CODEC.select().with_address_space(32, 4)))
         }
         #[cfg(feature = "amdgpu")]

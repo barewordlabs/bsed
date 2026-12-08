@@ -523,12 +523,15 @@ pub(crate) fn diagnose_match_none_with_target(
         .map(|sequence| sequence.len() as u64 + 1)
         .sum::<u64>();
     let mut limits = limits;
+    /// Hard ceiling on diagnostic work so a failed match on a large binary
+    /// never triggers an unbudgeted quadratic byte-comparison cliff.
+    const DIAGNOSTIC_MAX_STEPS: u64 = 32_000_000;
     limits.matcher_steps = limits.matcher_steps.min(
         evidence
             .total_boundaries
             .saturating_mul(terms)
             .saturating_mul(DIAGNOSTIC_STEPS_PER_TERM)
-            .max(DIAGNOSTIC_MINIMUM_STEPS),
+            .clamp(DIAGNOSTIC_MINIMUM_STEPS, DIAGNOSTIC_MAX_STEPS),
     );
     let runs = rule
         .pattern
@@ -551,8 +554,10 @@ pub(crate) fn diagnose_match_none_with_target(
         target,
         schema,
     };
+    let mut skipped_boundaries = 0_u64;
     for boundary in start..=end {
         if !layout.admits(boundary) {
+            skipped_boundaries += 1;
             continue;
         }
         // Captures and items are charged per attempt; matcher steps are the
@@ -577,6 +582,7 @@ pub(crate) fn diagnose_match_none_with_target(
         }
         evidence.scanned_boundaries += 1;
     }
+    evidence.total_boundaries = evidence.total_boundaries.saturating_sub(skipped_boundaries);
     evidence.partials = ranked.into_iter().map(|(_, partial)| partial).collect();
     evidence
 }
@@ -752,17 +758,19 @@ fn fixed_run(sequence: &[Term]) -> FixedRun {
     }
 }
 
-/// Compare the fixed run at one boundary. `None` when it matched completely or
-/// does not fit; otherwise the comparison, near miss or not.
+/// Compare the fixed run at one boundary. `Ok(None)` when it matched completely
+/// or does not fit; otherwise the comparison, near miss or not. Charges fixed-run
+/// byte comparisons to `runtime.matcher_steps` so diagnosis cannot run unbounded.
 fn compare_fixed_run(
     run: &FixedRun,
     boundary: usize,
-    runtime: &Runtime<'_>,
-) -> Option<(u64, PartialMatchRecord)> {
+    runtime: &mut Runtime<'_>,
+) -> Result<Option<(u64, PartialMatchRecord)>, super::BsedError> {
     let width = run.positions.len();
     if run.fixed_bytes == 0 || boundary + width > runtime.region_end {
-        return None;
+        return Ok(None);
     }
+    runtime.add("matcher_steps", (width as u64).div_ceil(8).max(1))?;
     let window = &runtime.input[boundary..boundary + width];
     let mut differing = 0_u64;
     let mut differences = Vec::new();
@@ -781,9 +789,11 @@ fn compare_fixed_run(
             });
         }
     }
-    let first = first?;
+    let Some(first) = first else {
+        return Ok(None);
+    };
     let shown = width.min(PARTIAL_ACTUAL_BYTES);
-    Some((
+    Ok(Some((
         differing,
         PartialMatchRecord {
             file_offset: boundary as u64,
@@ -802,7 +812,7 @@ fn compare_fixed_run(
             }),
             found_instruction: None,
         },
-    ))
+    )))
 }
 
 /// Walk every alternative from one start boundary, keeping the furthest
@@ -827,7 +837,7 @@ fn diagnose_boundary(
     };
     for (arm, sequence) in rule.pattern.alternatives.iter().enumerate() {
         let run = &runs[arm];
-        let inside_run = match compare_fixed_run(run, boundary, runtime) {
+        let inside_run = match compare_fixed_run(run, boundary, runtime)? {
             // Fewer than half of the fixed bytes differ: name those bytes.
             Some((differing, mut partial)) if differing * 2 < run.fixed_bytes => {
                 partial.total_atoms = sequence.len() as u64;

@@ -2,7 +2,7 @@
 
 Programmable byte-pattern compiler, matcher, and checked binary rewriter in pure Rust (Apache-2.0).
 
-`bsed-lang` powers the [`bsed`](https://github.com/barewordlabs/bsed) CLI and the [Splice](https://barewordlabs.com) reverse-engineering platform. It has zero ISA dependencies by default; hosts that want backtick assembly atoms (`--asm` / `` `add $r:gpr32, 1` ``) register an [`AssemblyBackend`] — such as the open-source [`bsed-isa`](https://crates.io/crates/bsed-isa) crate.
+`bsed-lang` powers the [`bsed`](https://github.com/barewordlabs/bsed) CLI and can be embedded directly in Rust tools. It has zero ISA dependencies by default; hosts that want backtick assembly atoms (`--asm` / `` `add $r:gpr32, 1` ``) register an [`AssemblyBackend`] — such as the open-source [`bsed-isa`](https://crates.io/crates/bsed-isa) crate.
 
 ## Capabilities
 

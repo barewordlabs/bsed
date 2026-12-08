@@ -39,6 +39,18 @@ impl Symbols {
         }
         Ok(symbols)
     }
+
+    /// Merge read-only fallback symbols discovered from the input binary; explicit
+    /// `--symbol` definitions take precedence.
+    pub fn with_fallback(
+        mut self,
+        fallback: BTreeMap<(RelocationIntent, String), (u64, String)>,
+    ) -> Self {
+        for (key, value) in fallback {
+            self.0.entry(key).or_insert(value);
+        }
+        self
+    }
 }
 
 impl RelocationResolver for Symbols {

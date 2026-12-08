@@ -405,62 +405,6 @@ pub(super) fn resolve_name(name: &str, context: &EvalContext<'_>) -> Result<Valu
     if let Some(value) = resolve_declared_constant(name, context)? {
         return Ok(value);
     }
-    if ["raw", "macho", "elf", "pe"].contains(&name)
-        || context
-            .schema
-            .is_some_and(|schema| schema.format_extensions().iter().any(|value| value == name))
-        || context.target.is_some_and(|target| {
-            target
-                .schema()
-                .definition()
-                .format_extensions
-                .iter()
-                .any(|value| value == name)
-        })
-    {
-        return Ok(Value::Format(name.into()));
-    }
-    if crate::assembly::CORE_ARCHITECTURES.contains(&name)
-        || context
-            .schema
-            .is_some_and(|schema| schema.arch_extensions().iter().any(|value| value == name))
-        || context.target.is_some_and(|target| {
-            target
-                .schema()
-                .definition()
-                .arch_extensions
-                .iter()
-                .any(|value| value == name)
-        })
-    {
-        return Ok(Value::Arch(name.into()));
-    }
-    if ["little", "big"].contains(&name) {
-        return Ok(Value::Endian(name.into()));
-    }
-    let mut enum_matches = Vec::new();
-    if let Some(schema) = context.schema {
-        for declaration in schema.enums() {
-            if declaration.values.iter().any(|value| value == name) {
-                enum_matches.push((declaration.name.clone(), name.to_owned()));
-            }
-        }
-    }
-    if let Some(target) = context.target {
-        for declaration in &target.schema().definition().enums {
-            if declaration.values.iter().any(|value| value == name) {
-                enum_matches.push((declaration.name.clone(), name.to_owned()));
-            }
-        }
-    }
-    enum_matches.sort();
-    enum_matches.dedup();
-    if let [(enum_type, value)] = enum_matches.as_slice() {
-        return Ok(Value::Enum {
-            enum_type: enum_type.clone(),
-            value: value.clone(),
-        });
-    }
     Err(BsedError::UnknownCapture(name.into()))
 }
 

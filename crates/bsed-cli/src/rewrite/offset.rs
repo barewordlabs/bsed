@@ -121,12 +121,15 @@ pub(super) fn patch(
         } else {
             (Vec::new(), false)
         };
-        Sequence::parse(text)?.bytes_with_hints(
+        Sequence::parse(text)?.bytes_with_hints_at_source(
+            "<command-line>",
+            text,
             args.language.arch.as_deref(),
             args.language.syntax_only,
             anchor.is_some(),
             &hints,
             is_universal,
+            start,
         )?
     } else {
         Programs::One(Assembled {

@@ -12,6 +12,7 @@ use bsed_lang::{
 
 pub(crate) fn mode(arch_key: &str) -> Option<codec::Mode> {
     match arch_key {
+        "x86_16" => Some(codec::Mode::Mode16),
         "x86" => Some(codec::Mode::Mode32),
         "x86_64" => Some(codec::Mode::Mode64),
         _ => None,

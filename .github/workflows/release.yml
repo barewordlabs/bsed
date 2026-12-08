@@ -28,7 +28,7 @@ jobs:
       - name: Test bsed-lang
         run: cargo test --locked -p bsed-lang --lib --test all
       - name: Test bsed-isa
-        run: cargo test --locked -p bsed-isa --lib
+        run: cargo test --locked -p bsed-isa -p bsed-isa-arm -p bsed-isa-arm64 --lib
       - name: Test bsed-cli
         run: cargo test --locked -p bsed-cli --lib --test all
       - name: Clippy
@@ -79,8 +79,11 @@ jobs:
           BIN="target/${{ matrix.target }}/release/${{ matrix.bin }}"
           "$BIN" --version
           "$BIN" cheatsheet > /dev/null
+          "$BIN" asm --list > /dev/null
           OUT=$(printf '21040091' | "$BIN" undump -p | "$BIN" run --asm -e 'add x1, x1, #1 => add x1, x1, #2' -o - | "$BIN" dump -p)
           test "$OUT" = "21080091"
+          ARM32_OUT=$("$BIN" asm --arch arm32 'add r0, r1, #1; bx lr')
+          test "$ARM32_OUT" = "010081e21eff2fe1"
       - name: Package archive (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
@@ -93,6 +96,13 @@ jobs:
           STAGE=$(mktemp -d)
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$STAGE/"
           cp LICENSE NOTICE README.md "$STAGE/"
+          mkdir -p "$STAGE/THIRD-PARTY-LICENSES"
+          for crate in bsed-isa-x86 bsed-isa-arm bsed-isa-arm64 bsed-isa-riscv bsed-isa-wasm bsed-isa-mips bsed-isa-powerpc bsed-isa-ebpf; do
+            mkdir -p "$STAGE/THIRD-PARTY-LICENSES/$crate"
+            for f in "crates/$crate"/LICENSE* "crates/$crate"/UPSTREAM-LICENSE "crates/$crate"/INTEL-XED-LICENSE; do
+              [ -f "$f" ] && cp "$f" "$STAGE/THIRD-PARTY-LICENSES/$crate/"
+            done
+          done
           tar -C "$STAGE" -czf "dist/bsed-${VERSION}-${{ matrix.target }}.tar.gz" .
       - name: Package archive (Windows)
         if: matrix.archive == 'zip'
@@ -108,6 +118,12 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" $stage
           Copy-Item LICENSE, NOTICE, README.md $stage
+          $tp = Join-Path $stage "THIRD-PARTY-LICENSES"
+          foreach ($crate in @("bsed-isa-x86","bsed-isa-arm","bsed-isa-arm64","bsed-isa-riscv","bsed-isa-wasm","bsed-isa-mips","bsed-isa-powerpc","bsed-isa-ebpf")) {
+            $dst = Join-Path $tp $crate
+            New-Item -ItemType Directory -Force -Path $dst | Out-Null
+            Get-ChildItem -Path "crates\$crate" -Include "LICENSE*","UPSTREAM-LICENSE","INTEL-XED-LICENSE" -File | Copy-Item -Destination $dst
+          }
           Compress-Archive -Path "$stage\*" -DestinationPath "dist\bsed-$version-${{ matrix.target }}.zip" -Force
       - uses: actions/upload-artifact@v4
         with:
@@ -155,7 +171,7 @@ jobs:
             section: utils
             priority: optional
             maintainer: Bareword Labs <support@barewordlabs.com>
-            description: Binary search, extraction, diffing, and safe patching across 7 mainstream ISAs
+            description: Binary search, extraction, diffing, and safe patching across 8 mainstream ISAs
             vendor: Bareword Labs
             homepage: https://github.com/barewordlabs/bsed
             license: Apache-2.0
@@ -168,6 +184,8 @@ jobs:
                 dst: /usr/share/doc/bsed/LICENSE
               - src: ${stage}/NOTICE
                 dst: /usr/share/doc/bsed/NOTICE
+              - src: ${stage}/THIRD-PARTY-LICENSES
+                dst: /usr/share/doc/bsed/THIRD-PARTY-LICENSES
               - src: ${WORK}/completions/bsed.bash
                 dst: /usr/share/bash-completion/completions/bsed
               - src: ${WORK}/completions/_bsed
@@ -202,7 +220,7 @@ jobs:
 
           cat > bsed.rb <<EOF
           class Bsed < Formula
-            desc "Binary search, extraction, diffing, and safe patching across 7 mainstream ISAs"
+            desc "Binary search, extraction, diffing, and safe patching across 8 mainstream ISAs"
             homepage "https://github.com/barewordlabs/bsed"
             version "${VERSION}"
             license "Apache-2.0"
@@ -243,7 +261,7 @@ jobs:
           cat > bsed.json <<EOF
           {
             "version": "${VERSION}",
-            "description": "Binary search, extraction, diffing, and safe patching across 7 mainstream ISAs",
+            "description": "Binary search, extraction, diffing, and safe patching across 8 mainstream ISAs",
             "homepage": "https://github.com/barewordlabs/bsed",
             "license": "Apache-2.0",
             "architecture": {

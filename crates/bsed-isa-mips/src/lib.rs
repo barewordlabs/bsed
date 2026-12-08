@@ -1,4 +1,4 @@
-//! Vendored mkasm template-only MIPS instruction codecs.
+//! Vendored template-only MIPS instruction codecs.
 #![forbid(unsafe_code)]
 #![allow(dead_code, unused_imports, clippy::all, clippy::pedantic)]
 

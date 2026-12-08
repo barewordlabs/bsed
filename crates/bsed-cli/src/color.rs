@@ -40,15 +40,40 @@ pub enum ColorChoice {
 pub struct ColorConfig {
     choice: ColorChoice,
     no_colors: bool,
+    stdout_tty: Option<bool>,
+    stderr_tty: Option<bool>,
 }
 
 impl ColorConfig {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const fn new(choice: ColorChoice, no_colors: bool) -> Self {
-        Self { choice, no_colors }
+        Self {
+            choice,
+            no_colors,
+            stdout_tty: None,
+            stderr_tty: None,
+        }
+    }
+
+    pub const fn with_tty(
+        choice: ColorChoice,
+        no_colors: bool,
+        stdout_tty: bool,
+        stderr_tty: bool,
+    ) -> Self {
+        Self {
+            choice,
+            no_colors,
+            stdout_tty: Some(stdout_tty),
+            stderr_tty: Some(stderr_tty),
+        }
     }
 
     pub fn stdout(self) -> Palette {
-        Palette::new(self.resolve(io::stdout().is_terminal()))
+        let is_tty = self
+            .stdout_tty
+            .unwrap_or_else(|| io::stdout().is_terminal());
+        Palette::new(self.resolve(is_tty))
     }
 
     /// Resolve colors for a command that supports `-o FILE`. Named files never
@@ -61,7 +86,10 @@ impl ColorConfig {
     }
 
     pub fn stderr(self) -> Palette {
-        Palette::new(self.resolve(io::stderr().is_terminal()))
+        let is_tty = self
+            .stderr_tty
+            .unwrap_or_else(|| io::stderr().is_terminal());
+        Palette::new(self.resolve(is_tty))
     }
 
     fn resolve(self, is_terminal: bool) -> bool {

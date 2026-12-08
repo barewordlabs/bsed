@@ -217,7 +217,7 @@ pub fn named_output_checked(
     if !write(temp.file(), temp.temporary.path())? {
         return Ok(());
     }
-    if let Some(mode) = permissions {
+    if let Some(mode) = permissions.or_else(crate::platform::publish::default_output_permissions) {
         temp.file().set_permissions(mode)?;
     }
     temp.publish(

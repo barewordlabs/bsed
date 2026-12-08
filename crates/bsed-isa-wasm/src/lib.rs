@@ -1,4 +1,4 @@
-//! Vendored mkasm template-only wasm instruction codec.
+//! Vendored template-only wasm instruction codec.
 #![forbid(unsafe_code)]
 #![allow(dead_code, unused_imports, clippy::all, clippy::pedantic)]
 

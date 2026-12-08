@@ -53,6 +53,34 @@ impl Matcher {
                     hints,
                 )?)));
             }
+            SearchInput::File(path) if args.fixed_strings => {
+                let source = language::source_file(&path)?;
+                let raw = source.text()?;
+                let body = raw
+                    .strip_suffix("\r\n")
+                    .or_else(|| raw.strip_suffix('\n'))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(raw);
+                return Ok(Self::Fixed(Fixed::literal(
+                    body.as_bytes().to_vec(),
+                    args.ignore_case,
+                )?));
+            }
+            SearchInput::File(path) if args.regex => {
+                let source = language::source_file(&path)?;
+                let raw = source.text()?;
+                let body = raw
+                    .strip_suffix("\r\n")
+                    .or_else(|| raw.strip_suffix('\n'))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(raw);
+                return Ok(Self::Regex(
+                    RegexBuilder::new(body)
+                        .unicode(false)
+                        .case_insensitive(args.ignore_case)
+                        .build()?,
+                ));
+            }
             SearchInput::File(path) => {
                 return Ok(Self::Bsed(Box::new(
                     host.pattern(language::source_file(&path)?)?,
@@ -243,7 +271,39 @@ pub(super) fn scan(
         return Ok(());
     }
     let args = report.args;
+    let (effective_offset, effective_length, section_arch) = if let Some(sec_name) = &args.section {
+        let sec = crate::container::resolve_section_for_arch(
+            path,
+            sec_name,
+            args.language.arch.as_deref(),
+        )?;
+        (sec.offset, Some(sec.size), sec.arch)
+    } else {
+        (args.offset, args.length, None)
+    };
+    if args.disasm {
+        report.disasm_arch = args
+            .language
+            .arch
+            .clone()
+            .or_else(|| section_arch.map(str::to_owned))
+            .or_else(|| {
+                matchers.iter().find_map(|m| match m {
+                    Matcher::Assembly(p) => match p.as_ref() {
+                        Programs::One(pat) => pat.schema().assembly_arch().map(str::to_owned),
+                        Programs::Ambiguous(_) => None,
+                    },
+                    _ => None,
+                })
+            });
+    }
     if matchers.iter().all(|m| matches!(m, Matcher::Fixed(_))) {
+        if args.disasm && report.disasm_arch.is_none() {
+            let hints = header::probe_file_hints(path, Some(effective_offset), effective_length);
+            if hints.len() == 1 {
+                report.disasm_arch = Some(hints[0].clone());
+            }
+        }
         let needles = matchers
             .iter()
             .filter_map(|m| match m {
@@ -252,20 +312,20 @@ pub(super) fn scan(
             })
             .collect::<Vec<_>>();
         return stream_fixed(
-            &mut files::reader(path, args.offset, args.length)?,
+            &mut files::reader(path, effective_offset, effective_length)?,
+            effective_offset,
             &needles,
             report,
         );
     }
     let base = args
         .code_start
-        .map_or(args.offset, |at| at.min(args.offset));
-    let requested_end = args
-        .length
-        .map_or(u64::MAX, |len| args.offset.saturating_add(len));
+        .map_or(effective_offset, |at| at.min(effective_offset));
+    let requested_end =
+        effective_length.map_or(u64::MAX, |len| effective_offset.saturating_add(len));
     let mut input = WindowInput::open(path, base..requested_end)?;
     let size = input.length();
-    if size.is_some_and(|n| args.offset > n) {
+    if size.is_some_and(|n| effective_offset > n) {
         return Ok(());
     }
     let ambiguous = || {
@@ -276,7 +336,8 @@ pub(super) fn scan(
             _ => None,
         })
     };
-    let hints = if ambiguous().next().is_some() {
+    let need_probe = ambiguous().next().is_some() || (args.disasm && report.disasm_arch.is_none());
+    let hints = if need_probe {
         let need_width = ambiguous().any(|p| p.needs_wasm_width(args.code_start.is_some()));
         header::probe(&mut input, size, need_width)?
     } else {
@@ -284,8 +345,8 @@ pub(super) fn scan(
     };
     // Reject an incompatible header before waiting for a long or open-ended window.
     // On streams a universal slice depends on the actual (possibly EOF-clamped) range.
-    let resolved_names = if size.is_some() || args.offset == 0 {
-        let names = hints.names(args.offset..requested_end.min(size.unwrap_or(u64::MAX)));
+    let resolved_names = if size.is_some() || effective_offset == 0 {
+        let names = hints.names(effective_offset..requested_end.min(size.unwrap_or(u64::MAX)));
         for p in ambiguous() {
             p.select(&names)?;
         }
@@ -293,14 +354,46 @@ pub(super) fn scan(
     } else {
         None
     };
+    if args.disasm && report.disasm_arch.is_none() {
+        let names_for_disasm = resolved_names.as_deref().unwrap_or(&[]);
+        report.disasm_arch = matchers
+            .iter()
+            .find_map(|m| match m {
+                Matcher::Assembly(p) => p
+                    .select(names_for_disasm)
+                    .ok()
+                    .and_then(|pat| pat.schema().assembly_arch())
+                    .map(str::to_owned),
+                _ => None,
+            })
+            .or_else(|| (names_for_disasm.len() == 1).then(|| names_for_disasm[0].clone()));
+    }
+    const STREAM_THRESHOLD: u64 = 16 * 1024 * 1024;
+    if args.code_start.is_none()
+        && let Some(total_size) = size
+        && let Some(names) = resolved_names.as_deref()
+        && let range_end = requested_end.min(total_size)
+        && range_end.saturating_sub(effective_offset) > STREAM_THRESHOLD
+        && let Some(max_width) = bounded_matchers_max_width(matchers, names)?
+    {
+        return stream_bounded_native(
+            host,
+            matchers,
+            names,
+            path,
+            effective_offset..range_end,
+            max_width,
+            report,
+        );
+    }
     let Some(mut bytes) = input.read_window(requested_end)? else {
         return Ok(());
     };
-    let start = args.offset - base;
+    let start = effective_offset - base;
     if start > bytes.len() as u64 {
         return Ok(());
     }
-    let (_, end) = files::checked_range(bytes.len() as u64, Some(start), args.length)?;
+    let (_, end) = files::checked_range(bytes.len() as u64, Some(start), effective_length)?;
     let native = matchers.iter().any(Matcher::is_native);
     let region = if native {
         let input = host.engine.snapshot(std::mem::take(&mut bytes))?;
@@ -317,7 +410,20 @@ pub(super) fn scan(
         .any(|m| matches!(m, Matcher::Fixed(f) if f.fold))
         .then(|| data.to_ascii_lowercase());
     let mut sources: Vec<Hits<'_>> = Vec::with_capacity(matchers.len());
-    let names = resolved_names.unwrap_or_else(|| hints.names(args.offset..base + end));
+    let names = resolved_names.unwrap_or_else(|| hints.names(effective_offset..base + end));
+    if args.disasm && report.disasm_arch.is_none() {
+        report.disasm_arch = matchers
+            .iter()
+            .find_map(|m| match m {
+                Matcher::Assembly(p) => p
+                    .select(&names)
+                    .ok()
+                    .and_then(|pat| pat.schema().assembly_arch())
+                    .map(str::to_owned),
+                _ => None,
+            })
+            .or_else(|| (names.len() == 1).then(|| names[0].clone()));
+    }
     for matcher in matchers {
         sources.push(match matcher {
             Matcher::Fixed(f) => fixed_hits(
@@ -366,20 +472,27 @@ pub(super) fn scan(
         });
     }
     merge(sources, |id, hit| {
-        report.hit(id, args.offset, data, hit).context(OutputError)
+        report
+            .hit(id, effective_offset, data, hit)
+            .context(OutputError)
     })
 }
 
 /// Only finish start positions for which the longest needle and its trailing
 /// context are available. At EOF shorter needles can consume the remaining tail.
-fn stream_fixed(input: &mut dyn Read, needles: &[&Fixed], report: &mut Report<'_>) -> Result<()> {
+fn stream_fixed(
+    input: &mut dyn Read,
+    start_offset: u64,
+    needles: &[&Fixed],
+    report: &mut Report<'_>,
+) -> Result<()> {
     let (before, after) = report.context();
     let max_width = needles.iter().map(|n| n.width).max().unwrap();
     let min_width = needles.iter().map(|n| n.width).min().unwrap();
     let folded = needles.iter().any(|n| n.fold);
     let mut block = [0u8; 64 * 1024];
     let mut window = Vec::new();
-    let mut origin = report.args.offset;
+    let mut origin = start_offset;
     let mut next = 0usize;
     loop {
         let n = input.read(&mut block)?;
@@ -425,6 +538,155 @@ fn stream_fixed(input: &mut dyn Read, needles: &[&Fixed], report: &mut Report<'_
         if n == 0 {
             break;
         }
+    }
+    Ok(())
+}
+
+/// Statically compute a safe upper bound on byte width for patterns that do not
+/// depend on file-start/end anchors or unaligned region offsets, enabling
+/// bounded-memory chunked streaming over multi-gigabyte regular files.
+fn bounded_pattern_max_width(pattern: &bsed_lang::syntax::Pattern) -> Option<usize> {
+    use bsed_lang::syntax::{Atom, Repetition, StringEncoding};
+
+    let mut max_alt = 0usize;
+    for seq in &pattern.alternatives {
+        let mut seq_max = 0usize;
+        for term in seq {
+            let atom_max = match &term.atom {
+                Atom::Bytes(b) => b.len(),
+                Atom::Fragment(f) => f.len(),
+                Atom::Wildcard | Atom::Class(_) => 1,
+                Atom::Scalar(s) | Atom::Computed { kind: s, .. } => s.width(),
+                Atom::EncodedString { value, encoding } => match encoding {
+                    StringEncoding::Ascii | StringEncoding::Utf8 => value.len(),
+                    StringEncoding::AsciiZ | StringEncoding::Utf8Z => value.len() + 1,
+                    StringEncoding::Utf16Le | StringEncoding::Utf16Be => {
+                        value.encode_utf16().count() * 2
+                    }
+                },
+                Atom::Assembly { .. } => 64,
+                Atom::Group(inner) => bounded_pattern_max_width(inner)?,
+                Atom::AnchorStart
+                | Atom::AnchorEnd
+                | Atom::Align(_)
+                | Atom::Assertion { .. }
+                | Atom::Named(_) => return None,
+            };
+            let rep_max = match &term.repetition {
+                Repetition::Once => atom_max,
+                Repetition::Fixed(n) => atom_max.checked_mul(*n as usize)?,
+                Repetition::Range { maximum, .. } => atom_max.checked_mul(*maximum as usize)?,
+                Repetition::Expression(_) | Repetition::CaptureValue(_) => return None,
+            };
+            seq_max = seq_max.checked_add(rep_max)?;
+        }
+        max_alt = max_alt.max(seq_max);
+    }
+    (max_alt > 0 && max_alt <= 4096).then_some(max_alt)
+}
+
+fn bounded_matchers_max_width(matchers: &[Matcher], names: &[String]) -> Result<Option<usize>> {
+    let mut max_w = 0usize;
+    for matcher in matchers {
+        let w = match matcher {
+            Matcher::Fixed(f) => f.width,
+            Matcher::Regex(_) => return Ok(None),
+            Matcher::Bsed(p) => {
+                let Some(w) = bounded_pattern_max_width(p.ast()) else {
+                    return Ok(None);
+                };
+                w
+            }
+            Matcher::Assembly(progs) => {
+                let p = progs.select(names)?;
+                let Some(w) = bounded_pattern_max_width(p.ast()) else {
+                    return Ok(None);
+                };
+                w
+            }
+        };
+        max_w = max_w.max(w);
+    }
+    Ok((max_w > 0 && max_w <= 4096).then_some(max_w))
+}
+
+fn stream_bounded_native(
+    host: &Host,
+    matchers: &[Matcher],
+    names: &[String],
+    path: &Path,
+    range: Range<u64>,
+    max_width: usize,
+    report: &mut Report<'_>,
+) -> Result<()> {
+    const CHUNK_LEN: u64 = 8 * 1024 * 1024;
+    let (before_ctx, after_ctx) = report.context();
+    let (file, origin, _) = files::open_input(path)?;
+    let mut pos = range.start;
+    while pos < range.end {
+        let chunk_end = pos.saturating_add(CHUNK_LEN).min(range.end);
+        let read_start = pos.saturating_sub(before_ctx as u64).max(range.start);
+        let read_end = chunk_end
+            .saturating_add(max_width.saturating_add(after_ctx) as u64)
+            .min(range.end);
+        let read_len = usize::try_from(read_end - read_start)?;
+        let mut buf = vec![0u8; read_len];
+        crate::platform::io::read_exact_at(&file, origin + read_start, &mut buf)?;
+
+        let active_start = (pos - read_start) as usize;
+        let active_end = (chunk_end - read_start) as usize;
+        let snap = host.engine.snapshot(buf)?;
+        let region = host
+            .engine
+            .file_region(&snap, 0, read_len as u64, read_start)?;
+        let data = region.snapshot().bytes();
+        let lower = matchers
+            .iter()
+            .any(|m| matches!(m, Matcher::Fixed(f) if f.fold))
+            .then(|| data.to_ascii_lowercase());
+        let mut sources: Vec<Hits<'_>> = Vec::with_capacity(matchers.len());
+        for matcher in matchers {
+            sources.push(match matcher {
+                Matcher::Fixed(f) => fixed_hits(
+                    f,
+                    if f.fold {
+                        lower.as_deref().unwrap()
+                    } else {
+                        data
+                    },
+                    active_start,
+                    active_end,
+                ),
+                Matcher::Assembly(_) | Matcher::Bsed(_) => {
+                    let pattern = match matcher {
+                        Matcher::Assembly(programs) => programs.select(names)?,
+                        Matcher::Bsed(pattern) => pattern.as_ref(),
+                        _ => unreachable!(),
+                    };
+                    let req = MatchRequest::new(
+                        pattern.clone(),
+                        region.clone(),
+                        host.engine.cardinality(0, None)?,
+                        host.bindings.pattern_values()?,
+                    )?;
+                    native_hits(host, req, report.limit().min(256) as u32, read_start)
+                }
+                Matcher::Regex(_) => unreachable!(),
+            });
+        }
+        merge(sources, |id, hit| {
+            if hit.span.start < active_start {
+                return Ok(true);
+            }
+            if hit.span.start >= active_end {
+                return Ok(false);
+            }
+            report.hit(id, read_start, data, hit).context(OutputError)
+        })?;
+        if report.count == report.limit() {
+            break;
+        }
+        pos = chunk_end;
     }
     Ok(())
 }

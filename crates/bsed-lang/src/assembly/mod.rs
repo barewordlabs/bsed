@@ -22,7 +22,7 @@ pub use backend::{
     ArchitectureInfo, AssemblyBackend, BackendTemplateError, ClassInfo, ClassKind,
     CompiledTemplate, DescribedInstruction, EncodeOperand, InstructionDecodeOutcome,
     InstructionStreamReader, MatchedOperand, TemplateClassDomain, TemplateDomain, TemplateHoleSpec,
-    TemplatePosition, active_backend, register_assembly_backend,
+    TemplatePosition, active_backend, register_assembly_backend, try_register_assembly_backend,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
@@ -352,6 +352,24 @@ fn scan(source: &str) -> Result<ScannedAtom, AssemblyError> {
             b'$' => {
                 let start = at;
                 at += 1;
+                if bytes.get(at).copied().is_some_and(|b| b.is_ascii_digit()) {
+                    // Numeric `$` token (e.g. MIPS `$0`..`$31`, 6502 `$1234`):
+                    // never a Bsed capture name, so pass through as ISA text.
+                    at = take_ident(bytes, at);
+                    continue;
+                }
+                if start > 0 && bytes[start - 1] == b'#' && bytes.get(at) != Some(&b'{') {
+                    let end = take_ident(bytes, at);
+                    if end > at
+                        && bytes[at..end].iter().all(u8::is_ascii_hexdigit)
+                        && !(bytes.get(end) == Some(&b':')
+                            && bytes.get(end + 1).copied().is_some_and(is_ident_start))
+                    {
+                        // Immediate hex literal (e.g. 6502/65C816 `#$ff`, `#$a0`).
+                        at = end;
+                        continue;
+                    }
+                }
                 let (name, restriction) = if bytes.get(at) == Some(&b'{') {
                     at += 1;
                     let name_start = at;
@@ -498,18 +516,23 @@ pub fn assembly_architectures() -> &'static [&'static str] {
     })
 }
 
-/// Encode a sequence of concrete instructions, choosing each instruction's
-/// shortest encoding in the same canonical order as a Bsed emission.
-pub fn assemble_instructions<'a>(
+/// Encode a sequence of concrete instructions starting at `base_address`,
+/// choosing each instruction's shortest encoding in the same canonical order
+/// as a Bsed emission.
+pub fn assemble_instructions_at<'a>(
     architecture: &str,
+    base_address: u64,
     instructions: impl IntoIterator<Item = &'a str>,
 ) -> Result<Vec<u8>, String> {
     let arch = Architecture::parse(architecture).map_err(|e| e.to_string())?;
     let backend = active_backend().ok_or_else(|| AssemblyError::BackendUnavailable.to_string())?;
     let mut bytes = Vec::new();
     for instruction in instructions {
+        let pc = base_address
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| "instruction address overflow".to_owned())?;
         let encoding = backend
-            .parse_template_at(arch.key(), instruction, bytes.len() as u64)
+            .parse_template_at(arch.key(), instruction, pc)
             .and_then(|template| template.encode(&[]))
             .map_err(|error| error.message)?
             .into_iter()
@@ -518,6 +541,15 @@ pub fn assemble_instructions<'a>(
         bytes.extend(encoding);
     }
     Ok(bytes)
+}
+
+/// Encode a sequence of concrete instructions, choosing each instruction's
+/// shortest encoding in the same canonical order as a Bsed emission.
+pub fn assemble_instructions<'a>(
+    architecture: &str,
+    instructions: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<u8>, String> {
+    assemble_instructions_at(architecture, 0, instructions)
 }
 
 /// Whether `atom` compiles as a match-side atom on `architecture`; the
@@ -939,18 +971,16 @@ pub struct AssemblyProgram {
     architecture: Architecture,
     text: String,
     declared: BTreeMap<String, String>,
-    compiled: OnceLock<Result<Arc<CompiledAtom>, AssemblyError>>,
+    compiled: OnceLock<Arc<CompiledAtom>>,
 }
 
 impl AssemblyProgram {
     fn compiled(&self) -> Result<&CompiledAtom, AssemblyError> {
-        self.compiled
-            .get_or_init(|| {
-                compile_atom(self.architecture, &self.text, &self.declared).map(Arc::new)
-            })
-            .as_ref()
-            .map(|atom| &**atom)
-            .map_err(Clone::clone)
+        if let Some(atom) = self.compiled.get() {
+            return Ok(&**atom);
+        }
+        let atom = Arc::new(compile_atom(self.architecture, &self.text, &self.declared)?);
+        Ok(&**self.compiled.get_or_init(|| atom))
     }
 
     pub(crate) fn wasm_address_width_independent(&self) -> bool {
@@ -1210,34 +1240,77 @@ pub(crate) struct ValueRange {
     pub(crate) step: i128,
 }
 
-fn gcd(a: i128, b: i128) -> i128 {
-    if b == 0 { a.abs() } else { gcd(b, a % b) }
+fn egcd(a: i128, b: i128) -> (i128, i128, i128) {
+    let (mut old_r, mut r) = (a, b);
+    let (mut old_s, mut s) = (1_i128, 0_i128);
+    let (mut old_t, mut t) = (0_i128, 1_i128);
+    while r != 0 {
+        let q = old_r / r;
+        (old_r, r) = (r, old_r - q * r);
+        (old_s, s) = (s, old_s - q * s);
+        (old_t, t) = (t, old_t - q * t);
+    }
+    if old_r < 0 {
+        (-old_r, -old_s, -old_t)
+    } else {
+        (old_r, old_s, old_t)
+    }
 }
 
-/// The values two progressions share.
+fn mul_mod_u128(mut a: u128, mut b: u128, m: u128) -> u128 {
+    if m <= 1 {
+        return 0;
+    }
+    a %= m;
+    b %= m;
+    let mut acc = 0_u128;
+    while b > 0 {
+        if b & 1 == 1 {
+            acc = if acc >= m - a { acc - (m - a) } else { acc + a };
+        }
+        a = if a >= m - a { a - (m - a) } else { a + a };
+        b >>= 1;
+    }
+    acc
+}
+
+/// The values two progressions share, computed in O(log step) via extended GCD.
 fn intersect_one(a: ValueRange, b: ValueRange) -> Option<ValueRange> {
+    if a.step <= 0 || b.step <= 0 {
+        return None;
+    }
     let low = a.min.max(b.min);
     let high = a.max.min(b.max);
     if low > high {
         return None;
     }
-    let step = a.step / gcd(a.step, b.step) * b.step;
-    // The first value at or above `low` on both progressions.
-    let mut value = low + (a.min - low).rem_euclid(a.step);
-    for _ in 0..b.step.max(1) {
-        if value > high {
-            return None;
-        }
-        if (value - b.min).rem_euclid(b.step) == 0 {
-            return Some(ValueRange {
-                min: value,
-                max: value + (high - value) / step * step,
-                step,
-            });
-        }
-        value += a.step;
+    // First value at or above `low` on progression `a`.
+    let rem_a = (a.min.checked_sub(low)?).rem_euclid(a.step);
+    let x0 = low.checked_add(rem_a)?;
+    if x0 > high {
+        return None;
     }
-    None
+    let (g, u, _) = egcd(a.step, b.step);
+    let diff = b.min.checked_sub(x0)?;
+    if diff % g != 0 {
+        return None;
+    }
+    let m = b.step / g;
+    let rhs = (diff / g).rem_euclid(m) as u128;
+    let inv = u.rem_euclid(m) as u128;
+    let k = i128::try_from(mul_mod_u128(rhs, inv, m as u128)).ok()?;
+    let value = x0.checked_add(k.checked_mul(a.step)?)?;
+    if value > high {
+        return None;
+    }
+    let step = (a.step / g).checked_mul(b.step)?;
+    let span = high.checked_sub(value)?;
+    let max = value.checked_add((span / step).checked_mul(step)?)?;
+    Some(ValueRange {
+        min: value,
+        max,
+        step,
+    })
 }
 
 fn intersect(a: &[ValueRange], b: &[ValueRange]) -> Vec<ValueRange> {
@@ -1347,7 +1420,7 @@ fn compatible(architecture: Architecture, a: &'static str, b: &'static str) -> b
         return known;
     }
     let spelled = |from: &str, to: &str| {
-        (0..=64_i128).any(|value| {
+        (0..=512_i128).any(|value| {
             backend
                 .format_template_value(arch, from, value)
                 .is_some_and(|spelling| backend.parse_template_value(arch, to, &spelling).is_some())
@@ -1422,13 +1495,6 @@ pub(crate) fn compile(
     emission: bool,
 ) -> Result<CompiledAssembly, AssemblyError> {
     let holes = parse_template(source, emission)?;
-    if emission
-        && let Some(hole) = holes
-            .iter()
-            .find(|hole| !available.contains_key(&hole.name))
-    {
-        return Err(AssemblyError::Substitution(hole.name.clone()));
-    }
     let declared = holes
         .iter()
         .filter_map(|hole| {
@@ -1440,6 +1506,14 @@ pub(crate) fn compile(
         })
         .collect::<BTreeMap<_, _>>();
     let atom = compile_atom(architecture, source, &declared)?;
+    if emission
+        && let Some(hole) = atom
+            .holes
+            .iter()
+            .find(|hole| !available.contains_key(&hole.name))
+    {
+        return Err(AssemblyError::Substitution(hole.name.clone()));
+    }
     let mut binders = Vec::new();
     let mut constrained = Vec::new();
     for hole in &atom.holes {
@@ -1577,7 +1651,7 @@ pub(crate) fn compile(
             architecture,
             text: source.to_owned(),
             declared,
-            compiled: OnceLock::from(Ok(Arc::new(atom))),
+            compiled: OnceLock::from(Arc::new(atom)),
         },
         binders,
         constrained,
@@ -1948,15 +2022,15 @@ const X86_NOPS: [&[u8]; 9] = [
 ];
 
 fn a64_nop() -> Result<&'static [u8], AssemblyError> {
-    static NOP: OnceLock<Result<Vec<u8>, AssemblyError>> = OnceLock::new();
-    NOP.get_or_init(|| {
-        assemble(Architecture::ARM64, "nop")?
-            .into_iter()
-            .next()
-            .ok_or_else(|| AssemblyError::Encode("the A64 assembler has no `nop`".into()))
-    })
-    .as_deref()
-    .map_err(Clone::clone)
+    static NOP: OnceLock<Vec<u8>> = OnceLock::new();
+    if let Some(nop) = NOP.get() {
+        return Ok(nop.as_slice());
+    }
+    let bytes = assemble(Architecture::ARM64, "nop")?
+        .into_iter()
+        .next()
+        .ok_or_else(|| AssemblyError::Encode("the A64 assembler has no `nop`".into()))?;
+    Ok(NOP.get_or_init(|| bytes).as_slice())
 }
 
 /// Canonical no-operation fill of exactly `count` bytes.

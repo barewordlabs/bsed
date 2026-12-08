@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use bsed_lang::ByteSnapshot;
+use sha2::{Digest, Sha256};
 use std::{
     io::{BufRead, BufReader, Write},
     path::Path,
@@ -76,6 +77,8 @@ pub fn diff(args: Diff, color: ColorConfig, out: &mut dyn Write) -> Result<u8> {
                 old.len() as u64,
                 new.len() as u64,
             );
+            plan.input_sha256 = Some(hex::encode(Sha256::digest(&old)));
+            plan.output_sha256 = Some(hex::encode(Sha256::digest(&new)));
             for h in &edits {
                 plan.change(
                     h.old.start as u64,
@@ -185,6 +188,8 @@ fn steps(args: &Apply) -> Result<Vec<Preview>> {
             changes,
             input_size: None,
             output_size: None,
+            input_sha256: None,
+            output_sha256: None,
             precondition: None,
             reversed: false,
         }]);
@@ -216,16 +221,33 @@ fn replay(
     edits_only: bool,
     previews: Option<&mut Vec<Preview>>,
 ) -> Result<ByteSnapshot> {
-    let (before_size, after_size) = if reverse {
-        (step.output_size, step.input_size)
+    let (before_size, after_size, before_sha, after_sha) = if reverse {
+        (
+            step.output_size,
+            step.input_size,
+            step.output_sha256.as_deref(),
+            step.input_sha256.as_deref(),
+        )
     } else {
-        (step.input_size, step.output_size)
+        (
+            step.input_size,
+            step.output_size,
+            step.input_sha256.as_deref(),
+            step.output_sha256.as_deref(),
+        )
     };
     if let Some(size) = before_size {
         ensure!(
             size == input.len(),
             "expected input size {size}, found {}",
             input.len()
+        );
+    }
+    if let Some(expected_sha) = before_sha {
+        let actual = hex::encode(Sha256::digest(input.bytes()));
+        ensure!(
+            actual.eq_ignore_ascii_case(expected_sha),
+            "expected input SHA-256 {expected_sha}, found {actual}"
         );
     }
     let data = input.bytes();
@@ -283,6 +305,13 @@ fn replay(
             result.len()
         );
     }
+    if let Some(expected_sha) = after_sha {
+        let actual = hex::encode(Sha256::digest(&result));
+        ensure!(
+            actual.eq_ignore_ascii_case(expected_sha),
+            "expected output SHA-256 {expected_sha}, produced {actual}"
+        );
+    }
     let reversed = reverse ^ step.reversed;
     if !edits_only && let Some(check) = &step.precondition {
         let (before, after) = if reversed {
@@ -297,6 +326,8 @@ fn replay(
             p.precondition = step.precondition.clone();
             p.reversed = p.precondition.is_some() && reversed;
         }
+        p.input_sha256 = before_sha.map(str::to_owned);
+        p.output_sha256 = after_sha.map(str::to_owned);
         p.output_size = Some(result.len() as u64);
         previews.push(p);
     }
@@ -309,8 +340,12 @@ fn replay(
 pub fn apply(args: Apply, color: ColorConfig, out: &mut dyn Write) -> Result<()> {
     let mut steps = steps(&args)?;
     ensure!(
-        !args.checked || steps.iter().all(|step| step.precondition.is_some()),
-        "--checked requires a rule or offset precondition in every step"
+        !args.checked
+            || steps.iter().all(|step| {
+                step.precondition.is_some()
+                    || (step.input_sha256.is_some() && step.output_sha256.is_some())
+            }),
+        "--checked requires a rule, offset, or SHA-256 precondition in every step"
     );
     if args.reverse {
         steps.reverse();

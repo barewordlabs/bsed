@@ -38,21 +38,42 @@ impl Bindings {
                     if let Some(class) = kind.strip_prefix("asm.") {
                         result.assembly_types.insert(name.into(), class.into());
                     }
-                    let digits = raw.strip_prefix('-').unwrap_or(raw);
-                    let digits = digits.replace('_', "");
+                    let (negative, rest) = if let Some(s) = raw.strip_prefix('-') {
+                        (true, s)
+                    } else if let Some(s) = raw.strip_prefix('+') {
+                        (false, s)
+                    } else {
+                        (false, raw)
+                    };
+                    let digits = rest.replace('_', "");
                     ensure!(
-                        !digits.starts_with(['-', '+']),
+                        !digits.is_empty() && !digits.starts_with(['-', '+']),
                         "invalid Int binding '{raw}'"
                     );
-                    let value: i128 = if let Some(hex) = digits.strip_prefix("0x") {
-                        i128::from_str_radix(hex, 16)?
+                    let magnitude: u128 = if let Some(hex) = digits
+                        .strip_prefix("0x")
+                        .or_else(|| digits.strip_prefix("0X"))
+                    {
+                        u128::from_str_radix(hex, 16)
+                            .with_context(|| format!("invalid Int binding '{raw}'"))?
                     } else {
-                        digits.parse()?
+                        digits
+                            .parse()
+                            .with_context(|| format!("invalid Int binding '{raw}'"))?
                     };
-                    (
-                        T::Int,
-                        V::Int(if raw.starts_with('-') { -value } else { value }),
-                    )
+                    let signed = if negative && magnitude == 1u128 << 127 {
+                        i128::MIN
+                    } else {
+                        let v = i128::try_from(magnitude)
+                            .with_context(|| format!("Int binding '{raw}' out of range"))?;
+                        if negative {
+                            v.checked_neg()
+                                .with_context(|| format!("Int binding '{raw}' out of range"))?
+                        } else {
+                            v
+                        }
+                    };
+                    (T::Int, V::Int(signed))
                 }
                 "Bool" => (T::Bool, V::Bool(raw.parse()?)),
                 "Bytes" => (T::Bytes, V::Bytes(bytes_arg(raw, false)?)),

@@ -6,12 +6,16 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use bsed_lang::Capture;
-use ignore::{WalkBuilder, overrides::OverrideBuilder};
+use ignore::{WalkBuilder, WalkState, overrides::OverrideBuilder};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 mod fixed;
@@ -41,7 +45,8 @@ pub fn run(
             || args.quiet
             || args.files_with_matches
             || args.files_without_match
-            || args.captures)
+            || args.captures
+            || args.disasm)
     {
         args.raw = true;
     }
@@ -110,13 +115,30 @@ pub fn run(
         "-i requires a literal text or byte regex expression"
     );
     ensure!(
-        args.language.is_empty() || matchers.iter().any(Matcher::is_native),
+        args.language.is_empty()
+            || matchers.iter().any(Matcher::is_native)
+            || (args.disasm
+                && args.language.arch.is_some()
+                && args.language.library.is_none()
+                && args.language.stdlib.is_none()
+                && args.language.definitions.is_empty()
+                && args.language.bindings.is_empty()
+                && args.language.enums.is_empty()
+                && args.language.target.is_none()),
         "Bsed language options require a structural pattern (use --bsed to select it)"
     );
-    let mut globs = OverrideBuilder::new(".");
+    let glob_root = if paths.len() == 1 && paths[0].is_dir() {
+        paths[0].as_path()
+    } else {
+        Path::new(".")
+    };
+    let mut globs = OverrideBuilder::new(glob_root);
     for glob in &args.glob {
         globs.add(glob)?;
     }
+    let has_dir = paths.iter().any(|p| !files::stdin_path(p) && p.is_dir());
+    let has_stdin = paths.iter().any(|p| files::stdin_path(p));
+    let use_parallel = has_dir && !has_stdin && args.threads != 1;
     let mut walk = WalkBuilder::new(&paths[0]);
     for path in &paths[1..] {
         walk.add(path);
@@ -125,8 +147,12 @@ pub fn run(
         .hidden(!args.hidden)
         .follow_links(args.follow)
         .overrides(globs.build()?)
-        .sort_by_file_path(Path::cmp)
         .skip_stdout(args.output.as_deref().is_none_or(files::stdin_path));
+    if use_parallel {
+        walk.threads(args.threads);
+    } else {
+        walk.sort_by_file_path(Path::cmp);
+    }
     let palette = color.for_output(args.output.as_deref());
     let err_palette = color.stderr();
     let mut status = 1;
@@ -141,10 +167,160 @@ pub fn run(
         }
         let mut found = false;
         let mut failed = false;
-        for entry in walk.build() {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
+        if use_parallel {
+            struct FileOutcome {
+                path: PathBuf,
+                output: Vec<u8>,
+                errors: Vec<String>,
+                found: bool,
+                failed: bool,
+            }
+
+            let outcomes: Mutex<Vec<FileOutcome>> = Mutex::new(Vec::new());
+            let quiet_hit = AtomicBool::new(false);
+            let args_ref = &args;
+            let host_ref = &host;
+            let matchers_ref = &matchers;
+
+            walk.build_parallel().run(|| {
+                let outcomes = &outcomes;
+                let quiet_hit = &quiet_hit;
+                Box::new(move |entry| {
+                    if args_ref.quiet && quiet_hit.load(Ordering::Relaxed) {
+                        return WalkState::Quit;
+                    }
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(error) => {
+                            if let Ok(mut guard) = outcomes.lock() {
+                                guard.push(FileOutcome {
+                                    path: PathBuf::new(),
+                                    output: Vec::new(),
+                                    errors: vec![format!(
+                                        "{}bsed:{} {error}",
+                                        err_palette.bold_red(),
+                                        err_palette.reset()
+                                    )],
+                                    found: false,
+                                    failed: true,
+                                });
+                            }
+                            return WalkState::Continue;
+                        }
+                    };
+                    let mut entry_errors = Vec::new();
+                    let mut entry_failed = false;
+                    if let Some(error) = entry.error() {
+                        entry_errors.push(format!(
+                            "{}bsed:{} {error}",
+                            err_palette.bold_red(),
+                            err_palette.reset()
+                        ));
+                        entry_failed = true;
+                    }
+                    if !(entry.is_stdin()
+                        || entry.file_type().is_some_and(|t| t.is_file())
+                        || (entry.depth() == 0
+                            && std::fs::metadata(entry.path()).is_ok_and(|m| !m.is_dir())))
+                    {
+                        if entry_failed && let Ok(mut guard) = outcomes.lock() {
+                            guard.push(FileOutcome {
+                                path: entry.path().to_path_buf(),
+                                output: Vec::new(),
+                                errors: entry_errors,
+                                found: false,
+                                failed: true,
+                            });
+                        }
+                        return WalkState::Continue;
+                    }
+                    let path = entry.path().to_path_buf();
+                    let mut buf = Vec::new();
+                    let mut report = Report {
+                        args: args_ref,
+                        path: &path,
+                        count: 0,
+                        accepted_end: 0,
+                        multi: matchers_ref.len() > 1,
+                        disasm_arch: None,
+                        palette,
+                        out: &mut buf,
+                    };
+                    let entry_found = match scan::scan(host_ref, matchers_ref, &path, &mut report) {
+                        Ok(()) => match report.finish() {
+                            Ok(hit) => hit,
+                            Err(error) => {
+                                entry_errors.push(format!(
+                                    "{}bsed:{} {}: {error:#}",
+                                    err_palette.bold_red(),
+                                    err_palette.reset(),
+                                    path.display()
+                                ));
+                                entry_failed = true;
+                                false
+                            }
+                        },
+                        Err(error) => {
+                            entry_errors.push(format!(
+                                "{}bsed:{} {}: {error:#}",
+                                err_palette.bold_red(),
+                                err_palette.reset(),
+                                path.display()
+                            ));
+                            entry_failed = true;
+                            false
+                        }
+                    };
+                    if let Ok(mut guard) = outcomes.lock() {
+                        guard.push(FileOutcome {
+                            path,
+                            output: buf,
+                            errors: entry_errors,
+                            found: entry_found,
+                            failed: entry_failed,
+                        });
+                    }
+                    if args_ref.quiet && entry_found {
+                        quiet_hit.store(true, Ordering::Relaxed);
+                        return WalkState::Quit;
+                    }
+                    WalkState::Continue
+                })
+            });
+
+            let mut results = outcomes
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            results.sort_by(|a, b| a.path.cmp(&b.path));
+            for item in results {
+                for line in item.errors {
+                    let _ = writeln!(err, "{line}");
+                }
+                if !item.output.is_empty() {
+                    out.write_all(&item.output).context(OutputError)?;
+                }
+                found |= item.found;
+                failed |= item.failed;
+                if args.quiet && found {
+                    break;
+                }
+            }
+        } else {
+            for entry in walk.build() {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        let _ = writeln!(
+                            err,
+                            "{}bsed:{} {error}",
+                            err_palette.bold_red(),
+                            err_palette.reset()
+                        );
+                        failed = true;
+                        continue;
+                    }
+                };
+                if let Some(error) = entry.error() {
                     let _ = writeln!(
                         err,
                         "{}bsed:{} {error}",
@@ -152,57 +328,48 @@ pub fn run(
                         err_palette.reset()
                     );
                     failed = true;
+                }
+                if !(entry.is_stdin()
+                    || entry.file_type().is_some_and(|t| t.is_file())
+                    || (entry.depth() == 0
+                        && std::fs::metadata(entry.path()).is_ok_and(|m| !m.is_dir())))
+                {
                     continue;
                 }
-            };
-            if let Some(error) = entry.error() {
-                let _ = writeln!(
-                    err,
-                    "{}bsed:{} {error}",
-                    err_palette.bold_red(),
-                    err_palette.reset()
-                );
-                failed = true;
-            }
-            if !(entry.is_stdin()
-                || entry.file_type().is_some_and(|t| t.is_file())
-                || (entry.depth() == 0
-                    && std::fs::metadata(entry.path()).is_ok_and(|m| !m.is_dir())))
-            {
-                continue;
-            }
-            let path = if entry.is_stdin() {
-                Path::new("-")
-            } else {
-                entry.path()
-            };
-            let mut report = Report {
-                args: &args,
-                path,
-                count: 0,
-                accepted_end: 0,
-                multi: matchers.len() > 1,
-                palette,
-                out,
-            };
-            match scan::scan(&host, &matchers, path, &mut report) {
-                Ok(()) => {
-                    found |= report.finish()?;
+                let path = if entry.is_stdin() {
+                    Path::new("-")
+                } else {
+                    entry.path()
+                };
+                let mut report = Report {
+                    args: &args,
+                    path,
+                    count: 0,
+                    accepted_end: 0,
+                    multi: matchers.len() > 1,
+                    disasm_arch: None,
+                    palette,
+                    out,
+                };
+                match scan::scan(&host, &matchers, path, &mut report) {
+                    Ok(()) => {
+                        found |= report.finish()?;
+                    }
+                    Err(error) if error.is::<OutputError>() => return Err(error),
+                    Err(error) => {
+                        let _ = writeln!(
+                            err,
+                            "{}bsed:{} {}: {error:#}",
+                            err_palette.bold_red(),
+                            err_palette.reset(),
+                            path.display()
+                        );
+                        failed = true;
+                    }
                 }
-                Err(error) if error.is::<OutputError>() => return Err(error),
-                Err(error) => {
-                    let _ = writeln!(
-                        err,
-                        "{}bsed:{} {}: {error:#}",
-                        err_palette.bold_red(),
-                        err_palette.reset(),
-                        path.display()
-                    );
-                    failed = true;
+                if args.quiet && found {
+                    break;
                 }
-            }
-            if args.quiet && found {
-                break;
             }
         }
         status = if failed {
@@ -231,6 +398,7 @@ struct Report<'a> {
     count: u64,
     accepted_end: u64,
     multi: bool,
+    disasm_arch: Option<String>,
     palette: Palette,
     out: &'a mut dyn Write,
 }
@@ -305,6 +473,17 @@ impl Report<'_> {
                     if a > 0 {
                         item["after"] = hex::encode(after).into();
                     }
+                    if self.args.disasm
+                        && let Some(arch) = self.disasm_arch.as_deref()
+                        && let Some(insns) = crate::asm::disassemble_slice(arch, selected)
+                    {
+                        item["arch"] = arch.into();
+                        item["disasm"] = insns
+                            .into_iter()
+                            .map(|(_, _, text)| Value::String(text))
+                            .collect::<Vec<_>>()
+                            .into();
+                    }
                     writeln!(self.out, "{item}")?;
                 } else {
                     let p = self.palette;
@@ -344,6 +523,17 @@ impl Report<'_> {
                         )?;
                     } else {
                         write!(self.out, "{}{hex}{}", p.bold_red(), p.reset())?;
+                    }
+                    if self.args.disasm
+                        && let Some(arch) = self.disasm_arch.as_deref()
+                        && let Some(insns) = crate::asm::disassemble_slice(arch, selected)
+                    {
+                        let joined = insns
+                            .into_iter()
+                            .map(|(_, _, text)| text)
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        write!(self.out, "  {}{joined}{}", p.green(), p.reset())?;
                     }
                     if self.args.captures {
                         write!(

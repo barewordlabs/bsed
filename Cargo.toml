@@ -8,6 +8,7 @@ members = [
     "crates/bsed-isa-arc32-tables",
     "crates/bsed-isa-arc32be",
     "crates/bsed-isa-arc32be-tables",
+    "crates/bsed-isa-arm",
     "crates/bsed-isa-arm64",
     "crates/bsed-isa-avr",
     "crates/bsed-isa-ebc",
@@ -36,46 +37,47 @@ members = [
 ]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 rust-version = "1.94"
 license = "Apache-2.0"
 repository = "https://github.com/barewordlabs/bsed"
-homepage = "https://barewordlabs.com/product/patching/"
+homepage = "https://github.com/barewordlabs/bsed"
 
 [workspace.dependencies]
 anyhow = "1"
 bytes = "1"
-bsed-isa = { path = "crates/bsed-isa", version = "1.1.0" }
-bsed-isa-amdgpu = { path = "crates/bsed-isa-amdgpu", version = "1.1.0" }
-bsed-isa-arc = { path = "crates/bsed-isa-arc", version = "1.1.0" }
-bsed-isa-arc32 = { path = "crates/bsed-isa-arc32", version = "1.1.0" }
-bsed-isa-arc32-tables = { path = "crates/bsed-isa-arc32-tables", version = "1.1.0" }
-bsed-isa-arc32be = { path = "crates/bsed-isa-arc32be", version = "1.1.0" }
-bsed-isa-arc32be-tables = { path = "crates/bsed-isa-arc32be-tables", version = "1.1.0" }
-bsed-isa-arm64 = { path = "crates/bsed-isa-arm64", version = "1.1.0" }
-bsed-isa-avr = { path = "crates/bsed-isa-avr", version = "1.1.0" }
-bsed-isa-ebc = { path = "crates/bsed-isa-ebc", version = "1.1.0" }
-bsed-isa-ebpf = { path = "crates/bsed-isa-ebpf", version = "1.1.0" }
-bsed-isa-hexagon = { path = "crates/bsed-isa-hexagon", version = "1.1.0" }
-bsed-isa-loongarch = { path = "crates/bsed-isa-loongarch", version = "1.1.0" }
-bsed-isa-mcs51 = { path = "crates/bsed-isa-mcs51", version = "1.1.0" }
-bsed-isa-mips = { path = "crates/bsed-isa-mips", version = "1.1.0" }
-bsed-isa-mos6502 = { path = "crates/bsed-isa-mos6502", version = "1.1.0" }
-bsed-isa-msp430 = { path = "crates/bsed-isa-msp430", version = "1.1.0" }
-bsed-isa-pic = { path = "crates/bsed-isa-pic", version = "1.1.0" }
-bsed-isa-powerpc = { path = "crates/bsed-isa-powerpc", version = "1.1.0" }
-bsed-isa-riscv = { path = "crates/bsed-isa-riscv", version = "1.1.0" }
-bsed-isa-sparc = { path = "crates/bsed-isa-sparc", version = "1.1.0" }
-bsed-isa-systemz = { path = "crates/bsed-isa-systemz", version = "1.1.0" }
-bsed-isa-tricore = { path = "crates/bsed-isa-tricore", version = "1.1.0" }
-bsed-isa-v850 = { path = "crates/bsed-isa-v850", version = "1.1.0" }
-bsed-isa-w65c816 = { path = "crates/bsed-isa-w65c816", version = "1.1.0" }
-bsed-isa-wasm = { path = "crates/bsed-isa-wasm", version = "1.1.0" }
-bsed-isa-x86 = { path = "crates/bsed-isa-x86", version = "1.1.0" }
-bsed-isa-xtensa = { path = "crates/bsed-isa-xtensa", version = "1.1.0" }
-bsed-isa-z80 = { path = "crates/bsed-isa-z80", version = "1.1.0" }
-bsed-lang = { path = "crates/bsed-lang", version = "1.1.0" }
+bsed-isa = { path = "crates/bsed-isa", version = "1.2.0" }
+bsed-isa-amdgpu = { path = "crates/bsed-isa-amdgpu", version = "1.2.0" }
+bsed-isa-arc = { path = "crates/bsed-isa-arc", version = "1.2.0" }
+bsed-isa-arc32 = { path = "crates/bsed-isa-arc32", version = "1.2.0" }
+bsed-isa-arc32-tables = { path = "crates/bsed-isa-arc32-tables", version = "1.2.0" }
+bsed-isa-arc32be = { path = "crates/bsed-isa-arc32be", version = "1.2.0" }
+bsed-isa-arc32be-tables = { path = "crates/bsed-isa-arc32be-tables", version = "1.2.0" }
+bsed-isa-arm = { path = "crates/bsed-isa-arm", version = "1.2.0" }
+bsed-isa-arm64 = { path = "crates/bsed-isa-arm64", version = "1.2.0" }
+bsed-isa-avr = { path = "crates/bsed-isa-avr", version = "1.2.0" }
+bsed-isa-ebc = { path = "crates/bsed-isa-ebc", version = "1.2.0" }
+bsed-isa-ebpf = { path = "crates/bsed-isa-ebpf", version = "1.2.0" }
+bsed-isa-hexagon = { path = "crates/bsed-isa-hexagon", version = "1.2.0" }
+bsed-isa-loongarch = { path = "crates/bsed-isa-loongarch", version = "1.2.0" }
+bsed-isa-mcs51 = { path = "crates/bsed-isa-mcs51", version = "1.2.0" }
+bsed-isa-mips = { path = "crates/bsed-isa-mips", version = "1.2.0" }
+bsed-isa-mos6502 = { path = "crates/bsed-isa-mos6502", version = "1.2.0" }
+bsed-isa-msp430 = { path = "crates/bsed-isa-msp430", version = "1.2.0" }
+bsed-isa-pic = { path = "crates/bsed-isa-pic", version = "1.2.0" }
+bsed-isa-powerpc = { path = "crates/bsed-isa-powerpc", version = "1.2.0" }
+bsed-isa-riscv = { path = "crates/bsed-isa-riscv", version = "1.2.0" }
+bsed-isa-sparc = { path = "crates/bsed-isa-sparc", version = "1.2.0" }
+bsed-isa-systemz = { path = "crates/bsed-isa-systemz", version = "1.2.0" }
+bsed-isa-tricore = { path = "crates/bsed-isa-tricore", version = "1.2.0" }
+bsed-isa-v850 = { path = "crates/bsed-isa-v850", version = "1.2.0" }
+bsed-isa-w65c816 = { path = "crates/bsed-isa-w65c816", version = "1.2.0" }
+bsed-isa-wasm = { path = "crates/bsed-isa-wasm", version = "1.2.0" }
+bsed-isa-x86 = { path = "crates/bsed-isa-x86", version = "1.2.0" }
+bsed-isa-xtensa = { path = "crates/bsed-isa-xtensa", version = "1.2.0" }
+bsed-isa-z80 = { path = "crates/bsed-isa-z80", version = "1.2.0" }
+bsed-lang = { path = "crates/bsed-lang", version = "1.2.0", default-features = false }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 criterion = "0.8.2"
@@ -85,7 +87,7 @@ im = { version = "15.1.0", default-features = false }
 leb128fmt = { version = "=0.1.0", default-features = false }
 lzma-rust2 = { version = "=0.15.7", default-features = false, features = ["std"] }
 memchr = "2"
-object = { version = "0.40.0", default-features = false, features = ["read", "write", "elf", "std", "compression"] }
+object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "macho", "pe", "std"] }
 proptest = "1.8.0"
 regex = "1"
 rustix = { version = "1.1.4", features = ["fs", "pipe", "process", "time"] }
@@ -125,6 +127,9 @@ debug = 0
 debug = 0
 
 [profile.dev.package.bsed-isa-arc32be-tables]
+debug = 0
+
+[profile.dev.package.bsed-isa-arm]
 debug = 0
 
 [profile.dev.package.bsed-isa-arm64]

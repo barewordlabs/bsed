@@ -67,11 +67,55 @@ pub mod io {
         }
     }
 
-    pub fn next_data_range(_file: &File, range: Range<u64>) -> io::Result<Option<Range<u64>>> {
-        if range.start < range.end {
+    pub fn next_data_range(file: &File, range: Range<u64>) -> io::Result<Option<Range<u64>>> {
+        if range.start >= range.end {
+            return Ok(None);
+        }
+        #[cfg(any(
+            target_vendor = "apple",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "illumos",
+            target_os = "solaris",
+        ))]
+        {
+            use rustix::fs::{SeekFrom, seek};
+            use rustix::io::Errno;
+
+            let saved = seek(file, SeekFrom::Current(0)).ok();
+            let result = match seek(file, SeekFrom::Data(range.start)) {
+                Ok(data_start) => {
+                    if data_start >= range.end {
+                        Ok(None)
+                    } else {
+                        let data_end = match seek(file, SeekFrom::Hole(data_start)) {
+                            Ok(hole_start) if hole_start > data_start => hole_start.min(range.end),
+                            _ => range.end,
+                        };
+                        Ok(Some(data_start..data_end))
+                    }
+                }
+                Err(Errno::NXIO) => Ok(None),
+                Err(Errno::INVAL | Errno::NOTSUP | Errno::NOSYS | Errno::SPIPE) => Ok(Some(range)),
+                Err(err) => Err(io::Error::from(err)),
+            };
+            if let Some(pos) = saved {
+                let _ = seek(file, SeekFrom::Start(pos));
+            }
+            result
+        }
+        #[cfg(not(any(
+            target_vendor = "apple",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "illumos",
+            target_os = "solaris",
+        )))]
+        {
+            let _ = file;
             Ok(Some(range))
-        } else {
-            Ok(None)
         }
     }
 }
@@ -221,6 +265,54 @@ pub mod publish {
         pub accessed: Option<SystemTime>,
         pub modified: Option<SystemTime>,
         pub permissions: fs::Permissions,
+        #[cfg(unix)]
+        uid: u32,
+        #[cfg(unix)]
+        gid: u32,
+    }
+
+    #[cfg(unix)]
+    static PROCESS_UMASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+    /// Capture the process umask once before worker threads spawn so `-o FILE`
+    /// outputs receive standard `0o666 & !umask` permissions without mutating
+    /// process-global umask concurrently.
+    pub fn init_umask() {
+        #[cfg(unix)]
+        {
+            let _ = current_umask();
+        }
+    }
+
+    #[cfg(unix)]
+    fn current_umask() -> u32 {
+        *PROCESS_UMASK.get_or_init(|| {
+            #[cfg(target_os = "linux")]
+            if let Ok(status) = fs::read_to_string("/proc/self/status") {
+                for line in status.lines() {
+                    if let Some(rest) = line.strip_prefix("Umask:")
+                        && let Ok(mask) = u32::from_str_radix(rest.trim(), 8)
+                    {
+                        return mask & 0o777;
+                    }
+                }
+            }
+            let previous = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o022));
+            let _ = rustix::process::umask(previous);
+            (previous.as_raw_mode() as u32) & 0o777
+        })
+    }
+
+    pub fn default_output_permissions() -> Option<fs::Permissions> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            Some(fs::Permissions::from_mode(0o666 & !current_umask()))
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
     }
 
     fn valid_leaf(leaf: &OsStr) -> bool {
@@ -329,22 +421,54 @@ pub mod publish {
             check_leaf(to)?;
             #[cfg(unix)]
             {
-                use rustix::fs::{AtFlags, linkat, unlinkat};
-                linkat(&self.file, from, &self.file, to, AtFlags::empty())
-                    .map_err(std_io::Error::from)?;
-                let _ = unlinkat(&self.file, from, AtFlags::empty());
-                Ok(())
+                use rustix::fs::{AtFlags, linkat, renameat, statat, unlinkat};
+                use rustix::io::Errno;
+                match linkat(&self.file, from, &self.file, to, AtFlags::empty()) {
+                    Ok(()) => {
+                        let _ = unlinkat(&self.file, from, AtFlags::empty());
+                        Ok(())
+                    }
+                    Err(Errno::PERM | Errno::OPNOTSUPP | Errno::XDEV) => {
+                        // Fallback for filesystems without hard links (e.g. FAT32/exFAT/FUSE).
+                        match statat(&self.file, to, AtFlags::SYMLINK_NOFOLLOW) {
+                            Ok(_) => Err(std_io::Error::new(
+                                std_io::ErrorKind::AlreadyExists,
+                                "destination already exists",
+                            )),
+                            Err(Errno::NOENT) => renameat(&self.file, from, &self.file, to)
+                                .map_err(std_io::Error::from),
+                            Err(err) => Err(err.into()),
+                        }
+                    }
+                    Err(err) => Err(err.into()),
+                }
             }
             #[cfg(not(unix))]
             {
+                let src = self.path.join(from);
                 let dst = self.path.join(to);
-                if dst.exists() {
-                    return Err(std_io::Error::new(
-                        std_io::ErrorKind::AlreadyExists,
-                        "destination already exists",
-                    ));
+                match fs::hard_link(&src, &dst) {
+                    Ok(()) => {
+                        let _ = fs::remove_file(&src);
+                        Ok(())
+                    }
+                    Err(err) if err.kind() == std_io::ErrorKind::AlreadyExists => Err(err),
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std_io::ErrorKind::Unsupported | std_io::ErrorKind::PermissionDenied
+                        ) =>
+                    {
+                        if dst.exists() {
+                            return Err(std_io::Error::new(
+                                std_io::ErrorKind::AlreadyExists,
+                                "destination already exists",
+                            ));
+                        }
+                        fs::rename(src, dst)
+                    }
+                    Err(err) => Err(err),
                 }
-                fs::rename(self.path.join(from), dst)
             }
         }
 
@@ -400,9 +524,9 @@ pub mod publish {
     pub fn snapshot(file: &File, _classes: Classes) -> std_io::Result<MetadataSnapshot> {
         let meta = file.metadata()?;
         #[cfg(unix)]
-        let mode = {
-            use std::os::unix::fs::PermissionsExt;
-            Some(meta.permissions().mode())
+        let (mode, uid, gid) = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            (Some(meta.permissions().mode()), meta.uid(), meta.gid())
         };
         #[cfg(not(unix))]
         let mode = None;
@@ -411,11 +535,43 @@ pub mod publish {
             accessed: meta.accessed().ok(),
             modified: meta.modified().ok(),
             permissions: meta.permissions(),
+            #[cfg(unix)]
+            uid,
+            #[cfg(unix)]
+            gid,
         })
     }
 
-    pub fn unrestorable(_snapshot: &MetadataSnapshot) -> Option<&'static str> {
+    pub fn unrestorable(snapshot: &MetadataSnapshot) -> Option<&'static str> {
+        #[cfg(unix)]
+        {
+            let euid = rustix::process::geteuid().as_raw();
+            if euid != 0 {
+                if snapshot.uid != euid {
+                    return Some("file owner differs from current user");
+                }
+                let egid = rustix::process::getegid().as_raw();
+                if snapshot.mode.is_some_and(|m| m & 0o4000 != 0) {
+                    return Some("setuid permission bit cannot be preserved");
+                }
+                if snapshot.mode.is_some_and(|m| m & 0o2000 != 0) && snapshot.gid != egid {
+                    return Some("setgid permission bit with different group cannot be preserved");
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = snapshot;
         None
+    }
+
+    #[cfg(unix)]
+    fn is_kernel_protected_xattr(name: &[u8]) -> bool {
+        name.starts_with(b"security.")
+            || name.starts_with(b"system.")
+            || name == b"com.apple.provenance"
+            || name == b"com.apple.macl"
+            || name == b"com.apple.quarantine"
+            || name == b"com.apple.decmpfs"
     }
 
     #[cfg(unix)]
@@ -516,9 +672,18 @@ pub mod publish {
                     continue;
                 }
                 let value = read_xattr(from, &name)?;
-                if !present || read_xattr(to, &name)? != value {
-                    rustix::fs::fsetxattr(to, &name, &value, rustix::fs::XattrFlags::empty())
-                        .map_err(std_io::Error::from)?;
+                if !present || read_xattr(to, &name).ok().as_deref() != Some(value.as_slice()) {
+                    match rustix::fs::fsetxattr(to, &name, &value, rustix::fs::XattrFlags::empty())
+                    {
+                        Ok(()) => {}
+                        Err(
+                            rustix::io::Errno::PERM
+                            | rustix::io::Errno::ACCESS
+                            | rustix::io::Errno::NOTSUP
+                            | rustix::io::Errno::INVAL,
+                        ) if is_kernel_protected_xattr(name.as_bytes()) => {}
+                        Err(err) => return Err(err.into()),
+                    }
                 }
             }
             for extra in inherited {

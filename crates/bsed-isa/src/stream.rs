@@ -4,7 +4,7 @@ use bsed_lang::{AssemblyBackend, InstructionDecodeOutcome, InstructionStreamRead
 
 const LOOKAHEAD: usize = 64;
 
-pub(crate) struct BufferedInstructionReader<'a> {
+pub struct BufferedInstructionReader<'a> {
     backend: &'static dyn AssemblyBackend,
     arch_key: &'static str,
     is_wasm: bool,
@@ -16,7 +16,7 @@ pub(crate) struct BufferedInstructionReader<'a> {
 }
 
 impl<'a> BufferedInstructionReader<'a> {
-    pub(crate) fn new(
+    pub fn new(
         backend: &'static dyn AssemblyBackend,
         arch_key: &'static str,
         is_wasm: bool,
@@ -94,6 +94,9 @@ impl InstructionStreamReader for BufferedInstructionReader<'_> {
         let arch_key = self.arch_key;
         let is_wasm = self.is_wasm;
         let bytes = self.window()?;
+        if bytes.is_empty() {
+            return Ok(InstructionDecodeOutcome::Truncated);
+        }
         let outcome = backend.template_instruction_len(arch_key, bytes);
         if let InstructionDecodeOutcome::Decoded(width) = outcome {
             self.start += width as usize;
@@ -159,6 +162,23 @@ impl InstructionStreamReader for BufferedInstructionReader<'_> {
             });
         }
         let _ = check;
+        Ok(None)
+    }
+}
+
+/// Stream reader returned for unknown/unsupported architecture keys instead of
+/// silently decoding as another ISA.
+pub struct UnsupportedInstructionReader;
+
+impl InstructionStreamReader for UnsupportedInstructionReader {
+    fn next_len(&mut self) -> io::Result<InstructionDecodeOutcome> {
+        Ok(InstructionDecodeOutcome::Unsupported)
+    }
+
+    fn wildcard_table_len(
+        &mut self,
+        _check: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> io::Result<Option<u64>> {
         Ok(None)
     }
 }

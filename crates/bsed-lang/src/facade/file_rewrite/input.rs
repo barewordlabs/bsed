@@ -127,13 +127,25 @@ impl FileInput {
             .checked_add(n)
             .filter(|&e| e <= self.len)
             .ok_or(BsedError::Range)?;
-        let mut page = self.page.borrow_mut();
-        if at < page.start || end > page.start + page.bytes.len() {
+        let need_reload = {
+            let page = self.page.borrow();
+            at < page.start || end > page.start + page.bytes.len()
+        };
+        if need_reload {
+            let mut page = self.page.borrow_mut();
+            let target_len = (self.len - at).min(BLOCK.max(n));
+            if page.bytes.capacity() > BLOCK * 4 && target_len <= BLOCK {
+                page.bytes = vec![0; target_len];
+            } else {
+                page.bytes.resize(target_len, 0);
+            }
             page.start = at;
-            page.bytes.resize((self.len - at).min(BLOCK.max(n)), 0);
             read_exact_at(&self.file, self.origin + at as u64, &mut page.bytes)
                 .map_err(read_error)?;
         }
+        // Hold only a shared `Ref` while invoking `f` so nested read-only calls
+        // on the cached window cannot panic with `BorrowMutError`.
+        let page = self.page.borrow();
         Ok(f(&page.bytes[at - page.start..end - page.start]))
     }
     pub(super) fn extent(&self, range: Range<usize>) -> Result<Option<Range<usize>>, BsedError> {

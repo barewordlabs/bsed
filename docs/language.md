@@ -9,15 +9,17 @@ The Bsed language lets you describe binary structures, constraints, and safe byt
 ## 1. Byte patterns & masks
 
 ```bsed
-// Exact hex bytes (angle brackets in full grammar; bare hex also works on the CLI)
+// Exact hex bytes (space-separated inside angle brackets; bare hex also works on the CLI)
 <50 4b 03 04>
 
-// Wildcard byte (??) and nibble masks (A?, ?F)
-<ab ?? c? ?4>
+// Wildcard byte (??) and binary bitmasks inside <...>
+// (bare CLI shorthand `'ab ?? c? ?4'` also accepts nibble wildcards directly)
+<ab ?? 0b1100_???? 0b????_0100>
 
-// Fixed-count repetition
+// Fixed-count and bounded repetition
 <00>#16               // 16 zero bytes
 ??#4                  // any 4 bytes
+<90>#2..4             // 2 to 4 NOP bytes
 
 // Alternation and grouping
 (<89 50 4e 47> | <ff d8 ff>)
@@ -116,14 +118,12 @@ bsed run -e 'tag=<52 45 43> n=u16le => tag {n.value + 1}:u16le' record.bin -o up
 
 ### Multi-stage `.bsed` scripts
 
-Put reusable rules in a `.bsed` file and execute them in order with `bsed run`:
+Put reusable rules in a `.bsed` file and execute them in order with `bsed run` (pass reusable `pattern` declarations via `-D` or `--library`):
 
 ```bsed
 #!/usr/bin/env -S bsed run
 // bump-header.bsed — validate header version and increment payload counter
-pattern magic = <52 45 43>
-
-magic ver=u8 n=u16le where { ver.value == 1 } => magic ver {n.value + 1}:u16le
+<52 45 43> ver=u8 n=u16le where { ver.value == 1 } => <52 45 43> ver {n.value + 1}:u16le
 ```
 
 Validate or format any pattern, rule, or library without touching input files:
@@ -150,7 +150,8 @@ Bsed is split into clean, `#![forbid(unsafe_code)]` crates you can embed directl
 | Crate | Role | Dependencies |
 | --- | --- | --- |
 | `bsed-lang` | Pattern compiler, streaming matcher, rewrite planner, formatter | Zero ISA deps |
-| `bsed-isa` | Open-source `AssemblyBackend` covering 24 processor families (feature-gated per family) | `bsed-lang` + selected `bsed-isa-*` |
+| `bsed-isa` | Open-source `AssemblyBackend` covering the 8 mainstream processor families (feature-gated per family) | `bsed-lang` + selected `bsed-isa-*` |
+| `bsed-all-isas` | Extended `AssemblyBackend` & `bsed-all` binary covering all 25 processor families (source-only) | `bsed-isa` + 17 opt-in `bsed-isa-*` |
 | `bsed-cli` | CLI front-end (`--no-default-features` omits `bsed-isa` so custom hosts can register their own backend) | `bsed-lang` (+ optional `bsed-isa`) |
 
 ### Minimal Rust example
@@ -160,7 +161,7 @@ use bsed_isa::register;
 use bsed_lang::{assemble_instructions, check_assembly_atom};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Register the built-in open-source 24-family backend once at startup.
+    // Register the built-in open-source 8-family backend once at startup.
     register();
 
     check_assembly_atom("x86_64", "add $r:gpr32, 1")?;

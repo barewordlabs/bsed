@@ -1,0 +1,18 @@
+[package]
+name = "bsed-isa-arm"
+version.workspace = true
+edition = "2021"
+rust-version.workspace = true
+license = "MIT"
+repository.workspace = true
+homepage.workspace = true
+publish = ["crates-io"]
+description = "Template-only ARM32 (A32) and Thumb/Thumb-2 (T16/T32) instruction codec for Bsed"
+keywords = ["arm", "arm32", "thumb", "assembler", "disassembler"]
+categories = ["encoding", "parser-implementations"]
+
+[lib]
+name = "bsed_isa_arm"
+path = "src/lib.rs"
+
+[lints]

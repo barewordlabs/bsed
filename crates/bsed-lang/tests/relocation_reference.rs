@@ -2,7 +2,7 @@
 //!
 //! Every value this test compares against was produced by LLVM's own
 //! assembler and linkers and stored beside this test. Nothing
-//! here restates a Splice constant back to itself: the instruction bytes come
+//! here restates a Bsed constant back to itself: the instruction bytes come
 //! out of objects `llvm-mc` assembled and images `ld.lld`, `ld64.lld`, and
 //! `lld-link` linked, and the ABI geometry constants are read straight out of
 //! the format-authority sources and compared against what those linkers laid

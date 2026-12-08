@@ -41,11 +41,37 @@ impl SourceDiagnostic {
         p: Palette,
         out: &mut dyn Write,
     ) -> io::Result<()> {
+        let asm_analysis = if let BsedError::Syntax(SyntaxError::Assembly(detail)) = &self.error {
+            let class_names: Vec<&str> =
+                detail.classes.iter().map(|(c, _, _)| c.as_str()).collect();
+            Some(crate::asm_diag::analyze_assembly_error_with_classes(
+                &detail.atom,
+                &detail.message,
+                detail.architecture.as_deref(),
+                &class_names,
+            ))
+        } else {
+            None
+        };
+        let error_summary =
+            if let (Some(analysis), BsedError::Syntax(SyntaxError::Assembly(detail))) =
+                (&asm_analysis, &self.error)
+            {
+                if detail.architecture.is_some() {
+                    format!(
+                        "invalid assembly `{}`: {}",
+                        detail.atom, analysis.clean_summary
+                    )
+                } else {
+                    self.error.to_string()
+                }
+            } else {
+                self.error.to_string()
+            };
         let base = format!(
-            "compile {} {}: {}",
+            "compile {} {}: {error_summary}",
             self.kind,
             self.source.path().display(),
-            self.error
         );
         let headline = if outer_context.is_empty() {
             base
@@ -66,7 +92,7 @@ impl SourceDiagnostic {
         let path = self.source.path().display();
 
         if !text.is_empty() {
-            let span = locate_span(text, &self.error);
+            let span = locate_span(text, &self.error, asm_analysis.as_ref());
             let (line_no, col_start, col_end, line_text) = line_window(text, span.start, span.end);
             let gutter_width = line_no.to_string().len().max(2);
 
@@ -132,12 +158,21 @@ impl SourceDiagnostic {
             )?;
         }
 
-        // Extra structured detail for assembly errors (expected/actual & operand classes).
-        if let BsedError::Syntax(SyntaxError::Assembly(detail)) = &self.error {
+        // Extra structured detail for assembly errors (smart analysis + operand classes).
+        if let (Some(analysis), BsedError::Syntax(SyntaxError::Assembly(detail))) =
+            (&asm_analysis, &self.error)
+        {
             if let Some(arch) = &detail.architecture {
                 write_note(out, p, &format!("architecture: {arch}"))?;
             }
-            if let (Some(expected), Some(actual)) = (&detail.expected, &detail.actual) {
+            for note in &analysis.notes {
+                write_note(out, p, note)?;
+            }
+            if detail.classes.is_empty()
+                && let (Some(expected), Some(actual)) = (&detail.expected, &detail.actual)
+                && !expected.contains("the classes are ")
+                && !analysis.notes.iter().any(|n| n.contains(actual.as_str()))
+            {
                 write_note(out, p, &format!("expected {expected}, found `{actual}`"))?;
             }
             if !detail.classes.is_empty() {
@@ -158,10 +193,20 @@ impl SourceDiagnostic {
                     &format!("valid operand classes: {}{suffix}", shown.join(", ")),
                 )?;
             }
-        }
-
-        for hint in contextual_hints(self.kind, text, &self.error) {
-            write_help(out, p, &hint)?;
+            for help in &analysis.helps {
+                write_help(out, p, help)?;
+            }
+            if detail.architecture.is_none() {
+                write_help(
+                    out,
+                    p,
+                    "specify a target architecture with `--arch ARCH` (run `bsed asm --list` to see all targets)",
+                )?;
+            }
+        } else {
+            for hint in contextual_hints(self.kind, text, &self.error) {
+                write_help(out, p, &hint)?;
+            }
         }
 
         Ok(())
@@ -194,6 +239,9 @@ pub fn render_error(error: &anyhow::Error, p: Palette, out: &mut dyn Write) -> i
         if let Some(diag) = cause.downcast_ref::<SourceDiagnostic>() {
             return diag.render_with_context(&outer_context, p, out);
         }
+        if let Some(diag) = cause.downcast_ref::<crate::asm_diag::AssemblyDiagnostic>() {
+            return diag.render_with_context(&outer_context, p, out);
+        }
         outer_context.push(cause.to_string());
     }
 
@@ -215,7 +263,7 @@ pub fn render_error(error: &anyhow::Error, p: Palette, out: &mut dyn Write) -> i
     Ok(())
 }
 
-fn write_help(out: &mut dyn Write, p: Palette, text: &str) -> io::Result<()> {
+pub(crate) fn write_help(out: &mut dyn Write, p: Palette, text: &str) -> io::Result<()> {
     writeln!(
         out,
         "  {}= {}help{}: {text}",
@@ -225,7 +273,7 @@ fn write_help(out: &mut dyn Write, p: Palette, text: &str) -> io::Result<()> {
     )
 }
 
-fn write_note(out: &mut dyn Write, p: Palette, text: &str) -> io::Result<()> {
+pub(crate) fn write_note(out: &mut dyn Write, p: Palette, text: &str) -> io::Result<()> {
     writeln!(out, "  {}= {}note{}: {text}", p.cyan(), p.bold(), p.reset())
 }
 
@@ -235,9 +283,39 @@ struct LocatedSpan {
     label: Option<String>,
 }
 
-fn locate_span(text: &str, error: &BsedError) -> LocatedSpan {
+fn locate_span(
+    text: &str,
+    error: &BsedError,
+    asm_analysis: Option<&crate::asm_diag::AsmErrorAnalysis>,
+) -> LocatedSpan {
     match error {
         BsedError::Syntax(SyntaxError::Assembly(detail)) => {
+            if let Some(analysis) = asm_analysis {
+                let atom_start = detail
+                    .location
+                    .as_ref()
+                    .and_then(|loc| {
+                        let s = loc.start.byte.min(text.len());
+                        let rest = text.get(s..)?;
+                        if rest.starts_with('`') && rest[1..].starts_with(&detail.atom) {
+                            Some(s + 1)
+                        } else if rest.starts_with(&detail.atom) {
+                            Some(s)
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| text.find(&detail.atom));
+                if let Some(base) = atom_start {
+                    let start = (base + analysis.token_start).min(text.len());
+                    let end = (base + analysis.token_end).clamp(start, text.len());
+                    return LocatedSpan {
+                        start,
+                        end,
+                        label: Some(analysis.caret_label.clone()),
+                    };
+                }
+            }
             if let Some(loc) = &detail.location {
                 return span_from_location(
                     text,
@@ -382,24 +460,62 @@ fn find_token_span(text: &str, token: &str) -> Option<(usize, usize)> {
     }
     let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let token_is_word = token.bytes().all(is_word);
-    if token_is_word {
-        let bytes = text.as_bytes();
-        let mut search_from = 0;
-        while let Some(rel) = text[search_from..].find(token) {
-            let start = search_from + rel;
-            let end = start + token.len();
-            let left_ok = start == 0 || !is_word(bytes[start - 1]);
-            let right_ok = end == bytes.len() || !is_word(bytes[end]);
-            if left_ok && right_ok {
-                return Some((start, end));
+    let bytes = text.as_bytes();
+    let mut in_string = false;
+    let mut escape = false;
+    let mut in_comment = false;
+    let mut i = 0;
+    let mut fallback = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_comment {
+            if b == b'\n' {
+                in_comment = false;
             }
-            search_from = start + 1;
+            i += 1;
+            continue;
         }
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            in_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'"' && !token.starts_with('"') {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if text[i..].starts_with(token) {
+            let end = i + token.len();
+            if token_is_word {
+                let left_ok = i == 0 || !is_word(bytes[i - 1]);
+                let right_ok = end == bytes.len() || !is_word(bytes[end]);
+                if left_ok && right_ok {
+                    return Some((i, end));
+                }
+                fallback.get_or_insert((i, end));
+            } else {
+                return Some((i, end));
+            }
+        }
+        i += 1;
     }
-    text.find(token).map(|start| (start, start + token.len()))
+    fallback.or_else(|| text.find(token).map(|start| (start, start + token.len())))
 }
 
 fn find_unbalanced_delimiter(text: &str, target: char) -> Option<usize> {
+    let bytes = text.as_bytes();
     let (open, close) = match target {
         '<' | '>' => ('<', '>'),
         '(' | ')' => ('(', ')'),
@@ -408,8 +524,21 @@ fn find_unbalanced_delimiter(text: &str, target: char) -> Option<usize> {
         '"' => {
             let mut in_str = false;
             let mut escape = false;
+            let mut in_comment = false;
             let mut last_open = None;
-            for (idx, ch) in text.char_indices() {
+            let mut chars = text.char_indices().peekable();
+            while let Some((idx, ch)) = chars.next() {
+                if in_comment {
+                    if ch == '\n' {
+                        in_comment = false;
+                    }
+                    continue;
+                }
+                if !in_str && ch == '/' && bytes.get(idx + 1) == Some(&b'/') {
+                    in_comment = true;
+                    chars.next();
+                    continue;
+                }
                 if escape {
                     escape = false;
                     continue;
@@ -432,7 +561,36 @@ fn find_unbalanced_delimiter(text: &str, target: char) -> Option<usize> {
         }
         '`' => {
             let mut open_idx = None;
-            for (idx, ch) in text.char_indices() {
+            let mut in_str = false;
+            let mut escape = false;
+            let mut in_comment = false;
+            let mut chars = text.char_indices().peekable();
+            while let Some((idx, ch)) = chars.next() {
+                if in_comment {
+                    if ch == '\n' {
+                        in_comment = false;
+                    }
+                    continue;
+                }
+                if in_str {
+                    if escape {
+                        escape = false;
+                    } else if ch == '\\' {
+                        escape = true;
+                    } else if ch == '"' {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                if open_idx.is_none() && ch == '/' && bytes.get(idx + 1) == Some(&b'/') {
+                    in_comment = true;
+                    chars.next();
+                    continue;
+                }
+                if open_idx.is_none() && ch == '"' {
+                    in_str = true;
+                    continue;
+                }
                 if ch == '`' {
                     open_idx = if open_idx.is_some() { None } else { Some(idx) };
                 }
@@ -446,7 +604,15 @@ fn find_unbalanced_delimiter(text: &str, target: char) -> Option<usize> {
     let mut in_string = false;
     let mut escape = false;
     let mut in_backtick = false;
-    for (idx, ch) in text.char_indices() {
+    let mut in_comment = false;
+    let mut chars = text.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+            }
+            continue;
+        }
         if in_string {
             if escape {
                 escape = false;
@@ -461,6 +627,11 @@ fn find_unbalanced_delimiter(text: &str, target: char) -> Option<usize> {
             if ch == '`' {
                 in_backtick = false;
             }
+            continue;
+        }
+        if ch == '/' && bytes.get(idx + 1) == Some(&b'/') {
+            in_comment = true;
+            chars.next();
             continue;
         }
         if ch == '"' {
@@ -480,7 +651,7 @@ fn find_unbalanced_delimiter(text: &str, target: char) -> Option<usize> {
     stack.last().copied().or_else(|| text.rfind(target))
 }
 
-fn line_window(text: &str, start: usize, end: usize) -> (usize, usize, usize, String) {
+pub(crate) fn line_window(text: &str, start: usize, end: usize) -> (usize, usize, usize, String) {
     let clamped_start = clamp_char_boundary(text, start);
     let clamped_end = clamp_char_boundary(text, end.max(clamped_start));
     let prefix = &text[..clamped_start];
@@ -527,6 +698,19 @@ fn contextual_hints(kind: &str, text: &str, error: &BsedError) -> Vec<String> {
         BsedError::UnknownPattern(name) => {
             if let Some(scalar_hint) = endianless_scalar_hint(name) {
                 hints.push(scalar_hint);
+            } else if looks_like_bare_hex_rule(text, name) {
+                if let Some((lhs, rhs)) = text.split_once("=>") {
+                    hints.push(format!(
+                        "hex byte sequences in rules must be wrapped in `<...>`: try `<{}> => <{}>`",
+                        lhs.trim(),
+                        rhs.trim()
+                    ));
+                } else {
+                    hints.push(
+                        "hex byte sequences in structural rules must be wrapped in `<...>`, e.g. `<de ad be ef> => <ca fe ba be>`"
+                            .to_owned(),
+                    );
+                }
             } else if kind == "pattern" {
                 hints.push(format!(
                     "to search literal text, pass `-F` (`bsed -F '{text}'`) or quote with an encoding (`\"{name}\":ascii` / `\"{name}\":utf8`)"
@@ -596,6 +780,13 @@ fn add_token_hints(token: &str, message: &str, text: &str, hints: &mut Vec<Strin
         hints.push(scalar_hint);
         return;
     }
+    if token == "target" || text.trim_start().starts_with("target ") {
+        hints.push(
+            "select the assembly architecture via `--arch ARCH` on the CLI (e.g. `bsed run --asm --arch arm64 -e 'add x0, x1, #1 => nop'`)"
+                .to_owned(),
+        );
+        return;
+    }
     if lower_msg.contains("encoding") || text.contains('"') && token.contains(':') {
         hints.push(
             "supported string encodings: `:ascii`, `:asciiz`, `:utf8`, `:utf8z`, `:utf16le`, `:utf16be` (e.g. `\"RC\":ascii`)"
@@ -612,7 +803,7 @@ fn add_token_hints(token: &str, message: &str, text: &str, hints: &mut Vec<Strin
     }
     if lower_msg.contains("hex") || lower_msg.contains("nibble") || lower_msg.contains("byte") {
         hints.push(
-            "hex atoms use 2-digit bytes and optional `?` nibble wildcards inside `<...>`, e.g. `<50 4b ?? a?>`"
+            "hex byte patterns use space-separated 2-digit bytes inside `<...>` (e.g. `<50 4b ?? 0b1010_????>`), or bare CLI shorthand for nibble wildcards (`'50 4b ?? a?'`)"
                 .to_owned(),
         );
         return;
@@ -629,6 +820,26 @@ fn add_token_hints(token: &str, message: &str, text: &str, hints: &mut Vec<Strin
     );
 }
 
+fn looks_like_bare_hex_rule(text: &str, name: &str) -> bool {
+    if name.len() != 2 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Some((lhs, rhs)) = text.split_once("=>") else {
+        return false;
+    };
+    let is_hex_seq = |side: &str| {
+        let mut count = 0usize;
+        for tok in side.split_ascii_whitespace() {
+            if tok.len() != 2 || !tok.bytes().all(|b| b.is_ascii_hexdigit() || b == b'?') {
+                return false;
+            }
+            count += 1;
+        }
+        count > 0
+    };
+    is_hex_seq(lhs) && is_hex_seq(rhs)
+}
+
 fn endianless_scalar_hint(name: &str) -> Option<String> {
     match name {
         "u16" | "i16" | "u32" | "i32" | "u64" | "i64" => Some(format!(
@@ -643,12 +854,14 @@ fn endianless_scalar_hint(name: &str) -> Option<String> {
 }
 
 /// Suggest the closest matching architecture name, or note if the requested target
-/// is one of Bsed's opt-in extended ISAs (`--features all-isas`).
+/// is one of Bsed's opt-in extended ISAs (`bsed-all-isas` / `bsed-all`).
 pub fn unknown_arch_hint(requested: &str, available: &[&str]) -> Option<String> {
     let lower = requested.trim().to_ascii_lowercase();
-    if let Some(_feature) = opt_in_isa_feature(&lower) {
+    if let Some(_feature) = opt_in_isa_feature(&lower)
+        && bsed_lang::active_backend().is_none_or(|b| b.parse_architecture("z80").is_none())
+    {
         return Some(format!(
-            "note: `{requested}` is an opt-in ISA not bundled in the default release binary\nhint: install all 24 ISAs from source with `cargo install --git https://github.com/barewordlabs/bsed bsed-all-isas`"
+            "note: `{requested}` is an opt-in ISA not bundled in the default `bsed` release binary\nhint: install all 25 ISAs from source with `cargo install --git https://github.com/barewordlabs/bsed bsed-all-isas` (provides `bsed-all`)"
         ));
     }
 
@@ -685,7 +898,7 @@ fn opt_in_isa_feature(name: &str) -> Option<&'static str> {
     }
 }
 
-fn levenshtein(a: &str, b: &str) -> usize {
+pub(crate) fn levenshtein(a: &str, b: &str) -> usize {
     let b_chars: Vec<char> = b.chars().collect();
     let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
     let mut curr = vec![0; b_chars.len() + 1];

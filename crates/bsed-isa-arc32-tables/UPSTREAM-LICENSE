@@ -7,13 +7,13 @@ The ARC specifications are Ghidra extensions, Apache License 2.0 (text below):
   https://github.com/aleph-void/ghidra-arcompact, commit cdcd976020025c16d6562e9b40b1d90070b4daa0.
   Written by Nicolas Iooss (Ghidra pull request #3006); big-endian token layout after Jackson
   Donaldson's arcompact_be_ghidra; reworked by Ghidra-Rare (Nicholas Starke).
-- ARCv2 (ARC EM/HS, `ARCv2:LE:32:default`, `ARCv2:BE:32:default`): go-mkasm
-  `pkg/arc/sleigh/ARCv2`, based on https://github.com/sony/ARCv2_Ghidra commit
-  a45097c3e7515e988d141e930800226dbf54b3f8 (Sony), with a big-endian language and the
-  additions listed in that directory's README.
+- ARCv2 (ARC EM/HS, `ARCv2:LE:32:default`, `ARCv2:BE:32:default`): based on
+  https://github.com/sony/ARCv2_Ghidra commit
+  a45097c3e7515e988d141e930800226dbf54b3f8 (Sony), extended with big-endian
+  and additional instruction definitions.
 - ARCv3 (ARC HS5x/HS6x, 32- and 64-bit, both byte orders): independent
   definitions of instruction encodings and effects, based on public
-  Synopsys manuals pinned in go-mkasm pkg/arc/sleigh/README.md.
+  Synopsys ARC processor reference manuals.
 
 The generated runtime implementation uses the MIT license. See LICENSE.
 

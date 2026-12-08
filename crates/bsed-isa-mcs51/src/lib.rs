@@ -1,4 +1,4 @@
-//! Vendored mkasm template-only mcs51 instruction codec.
+//! Vendored template-only mcs51 instruction codec.
 #![forbid(unsafe_code)]
 #![allow(dead_code, unused_imports, clippy::all, clippy::pedantic)]
 

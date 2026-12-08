@@ -43,7 +43,7 @@ pub(super) struct RuleCheck {
     enums: Vec<String>,
     target: Option<String>,
     // Root first, followed by all resolved imports. Replay reads only these sources.
-    library: Vec<(PathBuf, String)>,
+    library: Vec<(SavedPath, String)>,
     stdlib: Option<SavedPath>,
     base: u64,
     symbols: Vec<String>,
@@ -101,7 +101,7 @@ impl Precondition {
             .library
             .iter()
             .flat_map(|lib| lib.sources())
-            .map(|s| Ok((s.path().to_owned(), s.text()?.to_owned())))
+            .map(|s| Ok((SavedPath::new(s.path()), s.text()?.to_owned())))
             .collect::<Result<Vec<_>>>()?;
         let expect = format!(
             "{}..{}",
@@ -169,10 +169,14 @@ impl RuleCheck {
             arch: self.arch.clone(),
             target: self.target.clone(),
             stdlib: self.stdlib.as_ref().map(SavedPath::to_path),
-            library: self.library.first().map(|(path, _)| path.clone()),
+            library: self.library.first().map(|(path, _)| path.to_path()),
             ..Default::default()
         };
-        let sources = self.library.iter().cloned().collect::<BTreeMap<_, _>>();
+        let sources = self
+            .library
+            .iter()
+            .map(|(path, text)| (path.to_path(), text.clone()))
+            .collect::<BTreeMap<_, _>>();
         ensure!(
             sources.len() == self.library.len(),
             "duplicate embedded library source"

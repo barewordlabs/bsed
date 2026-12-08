@@ -25,8 +25,13 @@ pub enum BsedStartRule {
 pub enum BsedOuterFollow {
     EndOfInput,
     LineTerminator,
-    SplicePatternDeclaration,
     ClosingBrace,
+}
+
+#[derive(Clone, Copy)]
+enum FollowRule<'a> {
+    Fixed(BsedOuterFollow),
+    DeclarationPrefixes(&'a [&'a str]),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -246,6 +251,38 @@ impl BsedSource {
         outer_follow: BsedOuterFollow,
         budget: BsedParseBudget,
     ) -> Result<ParsedBsed, Box<BsedSyntaxDiagnostic>> {
+        self.parse_with_follow(
+            absolute_start,
+            start_rule,
+            FollowRule::Fixed(outer_follow),
+            budget,
+        )
+    }
+
+    /// Parse an embedded Bsed fragment starting at `absolute_start`, stopping at `;`
+    /// or before the next non-comment line beginning with any prefix in `declaration_prefixes`.
+    pub fn parse_at_offset_before_declarations(
+        &self,
+        absolute_start: usize,
+        start_rule: BsedStartRule,
+        declaration_prefixes: &[&str],
+        budget: BsedParseBudget,
+    ) -> Result<ParsedBsed, Box<BsedSyntaxDiagnostic>> {
+        self.parse_with_follow(
+            absolute_start,
+            start_rule,
+            FollowRule::DeclarationPrefixes(declaration_prefixes),
+            budget,
+        )
+    }
+
+    fn parse_with_follow(
+        &self,
+        absolute_start: usize,
+        start_rule: BsedStartRule,
+        follow: FollowRule<'_>,
+        budget: BsedParseBudget,
+    ) -> Result<ParsedBsed, Box<BsedSyntaxDiagnostic>> {
         let source = &self.source;
         let logical_path = &self.logical_path;
         validate_offset(
@@ -261,7 +298,7 @@ impl BsedSource {
             logical_path,
             absolute_start,
             start_rule,
-            outer_follow,
+            follow,
             budget,
         )
     }
@@ -280,6 +317,53 @@ impl BsedSyntaxSession {
         absolute_start: usize,
         start_rule: BsedStartRule,
         outer_follow: BsedOuterFollow,
+        budget: BsedParseBudget,
+    ) -> Result<ParsedBsed, Box<BsedSyntaxDiagnostic>> {
+        self.parse_bytes_with_follow(
+            normalized_bytes,
+            logical_path,
+            claimed_normalized_digest,
+            absolute_start,
+            start_rule,
+            FollowRule::Fixed(outer_follow),
+            budget,
+        )
+    }
+
+    /// Parse an embedded Bsed fragment from normalized bytes starting at `absolute_start`,
+    /// stopping at `;` or before the next non-comment line beginning with any prefix in
+    /// `declaration_prefixes`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn parse_at_offset_before_declarations(
+        &self,
+        normalized_bytes: &[u8],
+        logical_path: &str,
+        claimed_normalized_digest: Sha256Digest,
+        absolute_start: usize,
+        start_rule: BsedStartRule,
+        declaration_prefixes: &[&str],
+        budget: BsedParseBudget,
+    ) -> Result<ParsedBsed, Box<BsedSyntaxDiagnostic>> {
+        self.parse_bytes_with_follow(
+            normalized_bytes,
+            logical_path,
+            claimed_normalized_digest,
+            absolute_start,
+            start_rule,
+            FollowRule::DeclarationPrefixes(declaration_prefixes),
+            budget,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn parse_bytes_with_follow(
+        &self,
+        normalized_bytes: &[u8],
+        logical_path: &str,
+        claimed_normalized_digest: Sha256Digest,
+        absolute_start: usize,
+        start_rule: BsedStartRule,
+        follow: FollowRule<'_>,
         budget: BsedParseBudget,
     ) -> Result<ParsedBsed, Box<BsedSyntaxDiagnostic>> {
         validate_request(
@@ -304,7 +388,7 @@ impl BsedSyntaxSession {
             logical_path,
             absolute_start,
             start_rule,
-            outer_follow,
+            follow,
             budget,
         )
     }
@@ -315,10 +399,10 @@ impl BsedSyntaxSession {
         logical_path: &str,
         absolute_start: usize,
         start_rule: BsedStartRule,
-        outer_follow: BsedOuterFollow,
+        follow: FollowRule<'_>,
         budget: BsedParseBudget,
     ) -> Result<ParsedBsed, Box<BsedSyntaxDiagnostic>> {
-        let end = followed_end(source, absolute_start, outer_follow).map_err(|message| {
+        let end = followed_end(source, absolute_start, follow).map_err(|message| {
             Box::new(diagnostic(
                 logical_path,
                 BsedSyntaxErrorKind::TrailingTokens,
@@ -633,12 +717,8 @@ fn validate_diagnostic_budget(
     Ok(())
 }
 
-fn followed_end(
-    source: &str,
-    start: usize,
-    follow: BsedOuterFollow,
-) -> Result<usize, &'static str> {
-    if follow == BsedOuterFollow::EndOfInput {
+fn followed_end(source: &str, start: usize, follow: FollowRule<'_>) -> Result<usize, &'static str> {
+    if matches!(follow, FollowRule::Fixed(BsedOuterFollow::EndOfInput)) {
         return Ok(source.len());
     }
     let mut stack = Vec::new();
@@ -688,7 +768,9 @@ fn followed_end(
             '}' => {
                 if stack.last() == Some(&'{') {
                     stack.pop();
-                } else if stack.is_empty() && follow == BsedOuterFollow::ClosingBrace {
+                } else if stack.is_empty()
+                    && matches!(follow, FollowRule::Fixed(BsedOuterFollow::ClosingBrace))
+                {
                     return Ok(cursor);
                 } else {
                     return Err("Bsed source has an unmatched closing brace");
@@ -697,61 +779,45 @@ fn followed_end(
             ';' if stack.is_empty()
                 && matches!(
                     follow,
-                    BsedOuterFollow::LineTerminator | BsedOuterFollow::SplicePatternDeclaration
+                    FollowRule::Fixed(BsedOuterFollow::LineTerminator)
+                        | FollowRule::DeclarationPrefixes(_)
                 ) =>
             {
                 return Ok(cursor);
             }
-            '\n' if stack.is_empty() && follow == BsedOuterFollow::LineTerminator => {
-                return Ok(cursor);
-            }
             '\n' if stack.is_empty()
-                && follow == BsedOuterFollow::SplicePatternDeclaration
-                && next_splice_declaration(source, cursor + 1) =>
+                && matches!(follow, FollowRule::Fixed(BsedOuterFollow::LineTerminator)) =>
             {
                 return Ok(cursor);
+            }
+            '\n' if stack.is_empty() => {
+                if let FollowRule::DeclarationPrefixes(prefixes) = follow
+                    && next_line_has_prefix(source, cursor + 1, prefixes)
+                {
+                    return Ok(cursor);
+                }
             }
             _ => {}
         }
         cursor += character.len_utf8();
     }
     match follow {
-        BsedOuterFollow::ClosingBrace => Err("Bsed source did not reach the required outer brace"),
-        BsedOuterFollow::LineTerminator
-        | BsedOuterFollow::SplicePatternDeclaration
-        | BsedOuterFollow::EndOfInput => Ok(source.len()),
+        FollowRule::Fixed(BsedOuterFollow::ClosingBrace) => {
+            Err("Bsed source did not reach the required outer brace")
+        }
+        FollowRule::Fixed(BsedOuterFollow::LineTerminator | BsedOuterFollow::EndOfInput)
+        | FollowRule::DeclarationPrefixes(_) => Ok(source.len()),
     }
 }
 
-fn next_splice_declaration(source: &str, mut cursor: usize) -> bool {
+fn next_line_has_prefix(source: &str, mut cursor: usize, prefixes: &[&str]) -> bool {
     while cursor < source.len() {
         let end = source[cursor..]
             .find('\n')
             .map_or(source.len(), |relative| cursor + relative);
         let line = source[cursor..end].trim();
         if !line.is_empty() && !line.starts_with("//") {
-            return [
-                "@",
-                "target:",
-                "import ",
-                "pattern ",
-                "transform ",
-                "patch ",
-                "live ",
-                "record ",
-                "enum ",
-                "fn ",
-                "signature ",
-                "handler ",
-                "probe ",
-                "instrument ",
-                "session ",
-                "analysis ",
-                "entry ",
-                "test ",
-            ]
-            .iter()
-            .any(|prefix| line.starts_with(prefix));
+            return prefixes.iter().any(|prefix| line.starts_with(prefix));
         }
         cursor = end.saturating_add(1);
     }
@@ -1008,7 +1074,7 @@ mod tests {
     #[test]
     fn embedded_artifacts_share_validated_source_without_changing_coordinates() {
         let source = "é <AA>;\n  <BB>;\n";
-        let document = BsedSource::new(source, "module.splice").unwrap();
+        let document = BsedSource::new(source, "module.host").unwrap();
         let parse = |start| {
             let parsed = document
                 .parse_at_offset(
@@ -1021,7 +1087,7 @@ mod tests {
             let standalone = BsedSyntaxSession
                 .parse_at_offset(
                     source.as_bytes(),
-                    "module.splice",
+                    "module.host",
                     Sha256Digest::of(source.as_bytes()),
                     start,
                     BsedStartRule::Pattern,
@@ -1063,7 +1129,7 @@ mod tests {
                 .kind,
             BsedSyntaxErrorKind::ParsedSourceMismatch,
         );
-        assert!(BsedSource::new("a\r\n", "module.splice").is_err());
+        assert!(BsedSource::new("a\r\n", "module.host").is_err());
     }
 
     #[test]
@@ -1072,7 +1138,7 @@ mod tests {
         let parsed = BsedSyntaxSession
             .parse_at_offset(
                 source,
-                "module.splice",
+                "module.host",
                 Sha256Digest::of(source),
                 7,
                 BsedStartRule::Pattern,
@@ -1191,7 +1257,7 @@ mod tests {
         let error = BsedSyntaxSession
             .parse_at_offset(
                 source,
-                "embedded.splice",
+                "embedded.host",
                 Sha256Digest::of(source),
                 0,
                 BsedStartRule::Pattern,
@@ -1206,16 +1272,17 @@ mod tests {
 
     #[test]
     fn outer_follow_ignores_terminators_inside_bsed_comments() {
+        let host_prefixes = ["@", "pattern ", "fn ", "record ", "import "];
         let source = b"pattern p = <AA> name//comment; { ignored }\n";
         let start = "pattern p = ".len();
         let ParsedBsed::Pattern(parsed) = BsedSyntaxSession
-            .parse_at_offset(
+            .parse_at_offset_before_declarations(
                 source,
-                "embedded.splice",
+                "embedded.host",
                 Sha256Digest::of(source),
                 start,
                 BsedStartRule::Pattern,
-                BsedOuterFollow::SplicePatternDeclaration,
+                &host_prefixes,
                 budget(),
             )
             .expect("comment belongs to the Bsed fragment")
@@ -1230,24 +1297,33 @@ mod tests {
     }
 
     #[test]
-    fn embedded_patterns_stop_before_host_and_resident_declarations() {
+    fn embedded_patterns_stop_before_host_declarations() {
+        let host_prefixes = [
+            "@",
+            "session ",
+            "probe ",
+            "signature ",
+            "handler ",
+            "analysis ",
+            "fn ",
+        ];
         for declaration in [
             "session s(app: Process) {}",
             "probe p around Check { enter(e) { proceed } }",
             "signature Check = extern(c) fn() -> I32",
             "handler h(e: Event) -> Unit {}",
             "analysis a(image: Image) {}",
-            "@recipe(title: \"Observe\")\nsession s(app: Process) {}",
+            "@attr(title: \"Observe\")\nsession s(app: Process) {}",
         ] {
             let source = format!("<AA>\n{declaration}\n");
             let ParsedBsed::Pattern(parsed) = BsedSyntaxSession
-                .parse_at_offset(
+                .parse_at_offset_before_declarations(
                     source.as_bytes(),
-                    "embedded.splice",
+                    "embedded.host",
                     Sha256Digest::of(source.as_bytes()),
                     0,
                     BsedStartRule::Pattern,
-                    BsedOuterFollow::SplicePatternDeclaration,
+                    &host_prefixes,
                     budget(),
                 )
                 .unwrap()
@@ -1255,6 +1331,17 @@ mod tests {
                 panic!("wrong parsed artifact");
             };
             assert_eq!(parsed.consumed_end(), 4, "{declaration}");
+
+            let doc = BsedSource::new(&source, "embedded.host").unwrap();
+            let via_doc = doc
+                .parse_at_offset_before_declarations(
+                    0,
+                    BsedStartRule::Pattern,
+                    &host_prefixes,
+                    budget(),
+                )
+                .unwrap();
+            assert_eq!(via_doc, ParsedBsed::Pattern(parsed));
         }
     }
 

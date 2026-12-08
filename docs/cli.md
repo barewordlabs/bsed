@@ -9,19 +9,18 @@ templates. Install it via `brew install barewordlabs/tap/bsed`, Scoop
 Winget (`winget install BarewordLabs.bsed`), Linux `.deb`/`.rpm`/static `musl`
 archives from [GitHub Releases](https://github.com/barewordlabs/bsed/releases),
 or via Cargo (`cargo binstall bsed-cli` or `cargo install --locked bsed-cli`).
-Run `bsed cheatsheet` for a quick-reference guide, `bsed --help` for commands,
+Run `bsed cheatsheet` (or topic-specific `bsed cheatsheet asm` / `bsed cheatsheet tips`)
+for a quick-reference guide, `bsed --help` for commands,
 and `bsed search --help` for search options.
 
 The standalone `bsed` release binary includes built-in open-source assembly
-support for **7 mainstream processor families** (x86/x86-64, ARM64/ARM64e,
-RISC-V, WebAssembly, MIPS, PowerPC, and eBPF) via focused
-`mkasm --surface template` codecs. **17 additional families** (SPARC,
+support for **8 mainstream processor families** (x86/x86-16/x86-64, ARM32/Thumb,
+ARM64/ARM64e, RISC-V, WebAssembly, MIPS, PowerPC, and eBPF) via focused
+template-only instruction codecs. **17 additional families** (SPARC,
 LoongArch, SystemZ, Hexagon, Xtensa, TriCore, V850, ARC, EBC, AVR, MSP430,
 MCS-51, PIC/dsPIC, MOS 6502, WDC 65C816, Z80/GBZ80, and AMDGPU) are available
-when building from source via `cargo install --git https://github.com/barewordlabs/bsed bsed-all-isas`. For durable Program Databases, format-aware
-Mach-O/ELF/PE structural patching and signing, decompilation, emulation, and
-live instrumentation, see [Splice](https://barewordlabs.com/get/) (free
-Community edition).
+when building from source via `cargo install --git https://github.com/barewordlabs/bsed bsed-all-isas`
+(which installs the `bsed-all` binary).
 
 ## Terminal colors
 
@@ -56,15 +55,16 @@ command-line order. Multiple patterns matching at the same offset each count.
 JSON identifies them with a one-based `pattern` number. Compact and spaced hex accept
 `??` for one byte and `A?` or `?F` for one nibble. Other expressions use the
 Bsed grammar. Use `--bsed` to disambiguate a name such as `face`. Pattern
-files use the Bsed grammar by default and plain assembly under `--asm`. `-F` searches literal UTF-8. `-E` searches
+files (`-f FILE`) use the selected syntax: Bsed grammar by default, literal UTF-8 under `-F`, byte regex under `-E`, and plain assembly under `--asm`. `-F` searches literal UTF-8. `-E` searches
 byte regexes, including NUL and non-UTF-8 bytes. `-i` folds ASCII case.
 Use `--literal TEXT`, `--byte-regex REGEX`, and `--structural PATTERN` to mix
 syntaxes in one invocation. Each accepts a complete inline expression and
 can be repeated or interleaved with `-e` and `-f`. Case folding applies to
 the literal text and regex expressions in the set.
 
-Files and directories can be mixed. Directory searches recurse in sorted
-order and honor ignore files. `--hidden`, `--no-ignore`, `-L` (follow
+Files and directories can be mixed. Directory searches traverse in parallel by
+default (`-j N` / `--threads N`; `-j 1` runs sequentially), emit results in
+deterministic sorted path order, and honor ignore files. `--hidden`, `--no-ignore`, `-L` (follow
 symlinks), and repeatable `-g GLOB` control traversal. As in ripgrep, an
 explicit matching glob takes precedence over ignore and hidden-file filters.
 With no path, Bsed
@@ -73,7 +73,8 @@ select stdin explicitly. Explicitly named FIFOs and shell process substitutions 
 is the current directory.
 
 Offsets are absolute file bytes. `-s OFFSET` and `--length N` restrict the
-search range. Numbers accept decimal and `0x` hex. `-C N` shows context on
+search range, or pass `--section NAME` to target a named ELF, Mach-O, or PE
+section (such as `.text`, `.rodata`, or `__TEXT,__text`) read-only. Numbers accept decimal and `0x` hex. `-C N` shows context on
 either side inside that range. `-c` counts per file, `-l` lists matching paths,
 `-l0` produces NUL-delimited paths, `-q` stops at the first match, and `-m N`
 limits the combined results per file. `-B N` and `-A N` override the before
@@ -82,7 +83,9 @@ N in the file. `--no-overlap` keeps the first eligible whole match at
 overlapping positions. Literal and structural searches include overlaps by default.
 Byte regexes use successive nonoverlapping matches.
 
-`--json` emits one object per line with the path, offset, length, matched hex,
+`--disasm` disassembles matched bytes inline (and adds `"arch"` and `"disasm"`
+fields in `--json`), using `--arch`, the matched assembly pattern, or the
+binary's ELF/Mach-O/PE header. `--json` emits one object per line with the path, offset, length, matched hex,
 and named captures. Match offsets, capture offsets, and reported assembly branch
 targets are absolute file offsets, including when searching a byte range.
 Typed capture integers use decimal strings so large values
@@ -120,7 +123,26 @@ bsed patch data.bin --asm --at 0x20 --expect-bytes 21040091 \
 # Run a rule entirely in a pipe. This prints 21080091.
 printf '21040091' | bsed undump -p | \
     bsed run --asm -e 'add x1, x1, #1 => add x1, x1, #2' -o - | bsed dump -p
+
+# Assemble instructions directly to hex or raw bytes (with optional --base / --at PC).
+bsed asm 'add x1, x1, #1; ret'
+bsed asm --arch x86_64 --at 0x1000 'jmp 0x1010'
+bsed asm --list                                  # List all active targets by family (or --json)
+
+# Disassemble an ELF/Mach-O/PE section (including universal Mach-O slices) or raw byte range.
+bsed disasm --section .text -n 16 app
+bsed disasm --section .text --arch x86_64 -n 16 /bin/ls
+bsed asm --raw 'nop; ret' | bsed disasm --arch x86_64
 ~~~
+
+`bsed asm` assembles concrete instructions to compact hex (default), `--spaced`
+hex, `--json`, or `--raw` bytes, using `--base` / `--at` for PC-relative
+encodings, or lists every registered target profile grouped by family with
+`bsed asm --list` (and `--list --json`). `bsed disasm` decodes instructions from
+a file, `--section NAME`, or `-s`/`-l` byte range (inferring the architecture
+and section VMA automatically for ELF, Mach-O — including universal Mach-O
+slices selected via `--arch` — and PE binaries, and emitting `.byte 0x..` to
+resynchronize across embedded data).
 
 Architecture belongs to the instruction sequence. An explicit `--arch ARCH`
 selects its instruction set for every input. Otherwise Bsed compiles the whole
@@ -249,21 +271,22 @@ N equal bytes. Comparison and patch generation return **0** on success.
 and stops at the first difference with the same exit convention.
 
 `--patch` (also `--json`) writes a complete JSON edit step with input/output
-sizes, original offsets, and before/after bytes. `apply` reads these steps
+sizes, `input_sha256` and `output_sha256` whole-file digests, original offsets,
+and before/after bytes. `apply` reads these steps
 from stdin, `-f FILE`, or `--patch-json JSON`. It also accepts the JSON lines
 from `patch --json` and `run --json`, including older previews that omit
-file sizes. Every supplied size and expected byte is checked. Bytes outside
+file sizes or digests. Every supplied size, SHA-256 digest, and expected byte is checked. Bytes outside
 the edits are carried forward from the actual input. `--reverse` verifies
-the new bytes, adjusts offsets for all preceding size changes, and undoes the
+the new bytes and `output_sha256`, adjusts offsets for all preceding size changes, and undoes the
 steps in reverse order. Rule previews from `run --json` and `patch --json`
 include their rule, bindings, selected architecture, range, match count and
 imported library sources. Applying one re-evaluates the rule and checks the
 result against the recorded edits. This includes stages that matched and made
 no change. When reversing, Bsed checks the rule against the reconstructed
 original. Offset previews retain the expected original bytes as well.
-`apply --checked` requires these preconditions in every step. For transferring
-the byte edits alone, use `apply --edits-only`. Diff plans and older previews
-retain their byte-delta behavior. All steps must succeed before publication.
+`apply --checked` requires a rule, offset, or SHA-256 precondition in every step. For transferring
+the byte edits alone, use `apply --edits-only`. Older previews without digests
+or preconditions retain their byte-delta behavior. All steps must succeed before publication.
 `apply` previews by default and accepts the usual `-i`, `-o FILE`, or `-o -`.
 
 ## Patch by pattern or offset
@@ -297,10 +320,15 @@ replacement length by default. `--remove N` specifies the original length
 explicitly. For example, `--at 0 --remove 0 --replace cafe --resize` inserts
 two bytes at the beginning. Direct offset writes copy the unchanged prefix
 and suffix in bounded blocks, including when a resize moves the suffix.
-On macOS and Linux, Bsed skips holes reported by the filesystem. An identical
-in-place edit leaves the original file and its hard links intact. In-place
-publication streams macOS resource forks and Windows named data streams.
-Ordinary extended attributes are copied one value at a time.
+On macOS and Linux, Bsed skips holes reported by the filesystem via `SEEK_DATA`/`SEEK_HOLE`. An identical
+in-place edit leaves the original file and its hard links intact. On Unix,
+in-place publication refuses to silently drop differing file ownership or
+setuid/setgid bits, copies ordinary extended attributes (tolerating kernel-protected
+attributes like `security.*` and `com.apple.provenance`), and streams macOS
+resource forks. On Windows, in-place publication preserves basic file attributes
+and timestamps (alternate data streams and custom ACLs are not copied). New
+`-o FILE` outputs on Unix receive standard `0o666 & !umask` permissions unless
+copied from an input file.
 
 ## Inline rules and scripts
 
@@ -371,10 +399,11 @@ assembly atoms. Supply `--arch ARCH` when mixing backtick assembly atoms with
 other Bsed syntax. Use `--asm` for a plain instruction sequence with inference.
 
 For relocation emissions, `run --base ADDRESS` sets the address of file offset
-zero (default zero). Local labels resolve within the emission. Supply external
-coordinates explicitly with repeatable `--symbol NAMESPACE:NAME=ADDRESS`.
-Cartridge-owned object relocation records and automatic executable-format
-repair belong to the Splice host.
+zero (default zero). Local labels resolve within the emission. Existing defined
+symbols in ELF, Mach-O, and PE inputs are resolved read-only as a fallback; supply
+or override external coordinates explicitly with repeatable `--symbol NAMESPACE:NAME=ADDRESS`.
+Container-level object relocation emission and executable-format repair are left
+to higher-level host tools.
 
 ```sh
 bsed run --arch x86_64 --symbol absolute:table=0x2000 \
@@ -394,8 +423,10 @@ bsed run -e '@0 u8 => {.version}:u8' record.bin \
 
 Hex shorthand (including wildcard nibbles), literal text, and dumps stream in
 bounded blocks. On piped stdin a finite byte range leaves subsequent bytes for
-the next reader. Regex, structural, and assembly searches keep the selected byte
-range in memory. An earlier `--code-start` extends that window back to the
+the next reader. Bounded-width structural and assembly searches on large regular
+files (> 16 MiB without `--code-start`) also stream in bounded overlapping
+windows. Regex searches, unbounded structural patterns, and `--code-start`
+searches keep the selected byte range in memory. An earlier `--code-start` extends that window back to the
 instruction boundary used for decoding. Omitting `--length` extends it to EOF.
 
 For an ambiguous `--asm` query, regular files seek directly to the required
@@ -426,7 +457,9 @@ validated rule source and compile one overflow stage at a time. The compiler
 still needs memory for an individual rule and its bindings. Preview size on
 disk and stdout grows with the edits and the bytes they display.
 
-`patch --find` previews, detailed diffs and patch replay use in-memory snapshots. Diff
-alignment uses unchanged spans and bounded byte-level comparisons. A large
-ambiguous region may produce one replacement hunk. The [language guide](language.md) describes capture
+`patch --find` writes and previews, `run` writes and previews, and `patch --at`
+writes all operate in bounded working memory via file-backed stages. Detailed
+`diff` and `apply` replay use in-memory snapshots. Diff alignment uses Patience/LIS
+monotonic unique-anchor selection with multi-scale resynchronization and bounded
+Myers comparisons so moved or shifted blocks stay aligned. The [language guide](language.md) describes capture
 properties, selection order, expression types, and emission semantics.

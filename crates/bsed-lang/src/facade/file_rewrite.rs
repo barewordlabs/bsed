@@ -273,7 +273,19 @@ impl FileRewrite<'_> {
                     .map_err(read_error)?;
                     Ok(())
                 })();
-                emission_error = result.err();
+                if let Err(err) = result {
+                    // Abort immediately on fatal file/output I/O errors (e.g. ENOSPC)
+                    // rather than scanning the rest of the file and masking them behind
+                    // CardinalityMismatch.
+                    if matches!(
+                        &err,
+                        GuardedRewriteError::Core(BsedError::Evaluation(msg))
+                            if msg.starts_with("file rewrite I/O:")
+                    ) {
+                        return Err(err);
+                    }
+                    emission_error = Some(err);
+                }
             }
             previous = candidate;
         }
@@ -415,7 +427,10 @@ impl FileRewrite<'_> {
                         &state.captures,
                         bindings,
                         region,
-                        at.checked_add(n).ok_or(BsedError::Range)?,
+                        relocation_base
+                            .checked_add(at)
+                            .and_then(|v| v.checked_add(n))
+                            .ok_or(BsedError::Range)?,
                         self.target,
                         Some(&rule.schema),
                         plan,

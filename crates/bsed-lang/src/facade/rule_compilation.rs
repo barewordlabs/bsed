@@ -18,13 +18,28 @@ pub(super) fn compile_declarations(
     library: &mut PatternLibrary,
 ) -> Result<(), BsedError> {
     for declaration in &syntax.patterns {
-        let mut body = format_pattern(&declaration.pattern);
-        if let Some(predicate) = &declaration.predicate {
-            body.push_str(" where { ");
-            body.push_str(predicate.trim());
-            body.push_str(" }");
-        }
-        library.define_with_typed_parameters(&declaration.name, &declaration.parameters, &body)?;
+        let names = declaration
+            .parameters
+            .iter()
+            .map(|parameter| parameter.name.clone())
+            .collect::<Vec<_>>();
+        let assembly_types = declaration
+            .parameters
+            .iter()
+            .filter_map(|parameter| match &parameter.kind {
+                PatternParameterType::Assembly(kind) => {
+                    Some((parameter.name.clone(), kind.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        library.insert_parsed(
+            declaration.name.clone(),
+            names,
+            assembly_types,
+            declaration.pattern.clone(),
+            declaration.predicate.clone(),
+        )?;
     }
     Ok(())
 }
@@ -210,6 +225,13 @@ impl BsedEngine {
                     .retained
                     .insert(source.path.clone(), source.clone());
             }
+        }
+        if collection.graph.len() as u64 >= self.inner.limits.items.max(1024) {
+            return Err(BsedError::ResourceLimit {
+                name: "items",
+                configured: self.inner.limits.items,
+                required: collection.graph.len() as u64 + 1,
+            });
         }
         let mut syntax =
             parse_library_with_syntax_depth(source.text()?, self.inner.limits.syntax_depth)

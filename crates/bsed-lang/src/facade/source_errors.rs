@@ -46,12 +46,12 @@ pub(super) fn located_syntax_error_in_range(
     }
     let text = source.text().unwrap_or_default();
     let needle = format!("`{atom}`");
-    let bounded_start = range_start.min(text.len());
-    let bounded_end = range_end.clamp(bounded_start, text.len());
+    let bounded_start = text.floor_char_boundary(range_start.min(text.len()));
+    let bounded_end = text.ceil_char_boundary(range_end.clamp(bounded_start, text.len()));
     let start = text[bounded_start..bounded_end]
         .find(&needle)
         .map_or(bounded_start, |relative| bounded_start + relative);
-    let end = start.saturating_add(needle.len()).min(text.len());
+    let end = text.ceil_char_boundary(start.saturating_add(needle.len()).min(text.len()));
     BsedError::Syntax(SyntaxError::Assembly(Box::new(AssemblySyntaxError {
         atom,
         architecture,
@@ -129,14 +129,15 @@ pub(super) fn source_error_location(
     end: usize,
 ) -> ErrorLocation {
     let position = |offset: usize| {
-        let prefix = &text[..offset.min(text.len())];
+        let clamped = text.floor_char_boundary(offset.min(text.len()));
+        let prefix = &text[..clamped];
         let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
         let line_start = prefix.rfind('\n').map_or(0, |index| index + 1);
         let column = prefix[line_start..].chars().count() + 1;
         ErrorPosition {
             line,
             column,
-            byte: offset,
+            byte: clamped,
         }
     };
     ErrorLocation {
@@ -153,8 +154,8 @@ pub(super) fn located_relocation_error(
     error: crate::relocation::RelocationError,
 ) -> BsedError {
     let text = source.text().unwrap_or_default();
-    let bounded_start = range_start.min(text.len());
-    let bounded_end = range_end.clamp(bounded_start, text.len());
+    let bounded_start = text.floor_char_boundary(range_start.min(text.len()));
+    let bounded_end = text.ceil_char_boundary(range_end.clamp(bounded_start, text.len()));
     let bounded = &text[bounded_start..bounded_end];
     let needle = match &error {
         crate::relocation::RelocationError::DuplicateLabel(label) => {

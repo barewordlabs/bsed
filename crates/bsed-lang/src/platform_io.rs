@@ -38,10 +38,55 @@ pub(crate) fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Res
     }
 }
 
-pub(crate) fn next_data_range(_file: &File, range: Range<u64>) -> io::Result<Option<Range<u64>>> {
-    if range.start < range.end {
+pub(crate) fn next_data_range(file: &File, range: Range<u64>) -> io::Result<Option<Range<u64>>> {
+    if range.start >= range.end {
+        return Ok(None);
+    }
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "illumos",
+        target_os = "solaris",
+    ))]
+    {
+        use rustix::{
+            fs::{SeekFrom, seek},
+            io::Errno,
+        };
+        let saved = seek(file, SeekFrom::Current(0)).ok();
+        let result = match seek(file, SeekFrom::Data(range.start)) {
+            Ok(data_start) => {
+                if data_start >= range.end {
+                    Ok(None)
+                } else {
+                    let data_end = match seek(file, SeekFrom::Hole(data_start)) {
+                        Ok(hole_start) if hole_start > data_start => hole_start.min(range.end),
+                        _ => range.end,
+                    };
+                    Ok(Some(data_start..data_end))
+                }
+            }
+            Err(Errno::NXIO) => Ok(None),
+            Err(Errno::INVAL | Errno::NOTSUP | Errno::SPIPE | Errno::NOSYS) => Ok(Some(range)),
+            Err(err) => Err(io::Error::from(err)),
+        };
+        if let Some(pos) = saved {
+            let _ = seek(file, SeekFrom::Start(pos));
+        }
+        result
+    }
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "illumos",
+        target_os = "solaris",
+    )))]
+    {
+        let _ = file;
         Ok(Some(range))
-    } else {
-        Ok(None)
     }
 }

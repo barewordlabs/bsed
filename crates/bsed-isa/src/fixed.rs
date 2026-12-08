@@ -1,4 +1,4 @@
-//! Generic adapter for `mkasm` fixed-field template-only codecs.
+//! Generic adapter for fixed-field template-only instruction codecs.
 #![allow(dead_code, unused_imports, unused_macros)]
 
 use std::{
@@ -14,32 +14,34 @@ use bsed_lang::{
 };
 
 /// An exact form matcher implemented by the owning generated codec.
-pub(crate) trait RawTemplate: fmt::Debug + Send + Sync {
+pub trait RawTemplate: fmt::Debug + Send + Sync {
     fn matches(&self, bytes: &[u8]) -> Option<(usize, Vec<(String, i128)>)>;
     fn could_match(&self, bytes: &[u8]) -> bool;
     fn encode(&self, values: &[(&str, i128)]) -> Result<Vec<Vec<u8>>, BackendTemplateError>;
 }
 
-pub(crate) type Compiled = (Arc<dyn RawTemplate>, Vec<HoleMeta>, [u64; 4]);
-pub(crate) type Features = Option<&'static [&'static str]>;
-pub(crate) type CompileFn = fn(&str, u64, Features) -> Result<Compiled, BackendTemplateError>;
-pub(crate) type DescribeFn = fn(&[u8], u64, Features) -> Option<Description>;
-pub(crate) type LengthFn = fn(&[u8], Features) -> InstructionDecodeOutcome;
+pub type Compiled = (Arc<dyn RawTemplate>, Vec<HoleMeta>, [u64; 4]);
+pub type Features = Option<&'static [&'static str]>;
+pub type CompileFn =
+    fn(&str, u64, Features, InstructionOrder) -> Result<Compiled, BackendTemplateError>;
+pub type DescribeFn = fn(&[u8], u64, Features) -> Option<Description>;
+pub type LengthFn = fn(&[u8], Features) -> InstructionDecodeOutcome;
+pub type ValueNormalizer = fn(&str) -> std::borrow::Cow<'_, str>;
 
 /// Static operations for a generated fixed-field instruction codec.
 #[derive(Debug)]
-pub(crate) struct Codec {
-    pub(crate) alignment: u8,
-    pub(crate) address_bits: u8,
-    pub(crate) packet: bool,
-    pub(crate) registry: fn() -> Option<&'static Registry>,
-    pub(crate) compile: CompileFn,
-    pub(crate) describe: DescribeFn,
-    pub(crate) length: LengthFn,
+pub struct Codec {
+    pub alignment: u8,
+    pub address_bits: u8,
+    pub packet: bool,
+    pub registry: fn() -> Option<&'static Registry>,
+    pub compile: CompileFn,
+    pub describe: DescribeFn,
+    pub length: LengthFn,
 }
 
 impl Codec {
-    pub(crate) const fn select(&'static self) -> CodecProfile {
+    pub const fn select(&'static self) -> CodecProfile {
         CodecProfile {
             codec: self,
             alignment: self.alignment,
@@ -48,13 +50,14 @@ impl Codec {
             active: None,
             order: InstructionOrder::Native,
             nop_syntax: if self.packet { "{ nop }" } else { "nop" },
+            value_normalizer: None,
         }
     }
 }
 
 /// Symmetric byte-order conversion between a target profile and its generated codec.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum InstructionOrder {
+pub enum InstructionOrder {
     Native,
     SwapHalfwords,
     SwapWords,
@@ -104,7 +107,7 @@ impl InstructionOrder {
 
 /// Selected codec profile, including feature filter, byte order, and address space.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct CodecProfile {
+pub struct CodecProfile {
     codec: &'static Codec,
     alignment: u8,
     address_bits: u8,
@@ -112,36 +115,42 @@ pub(crate) struct CodecProfile {
     active: Features,
     order: InstructionOrder,
     nop_syntax: &'static str,
+    value_normalizer: Option<ValueNormalizer>,
 }
 
 impl CodecProfile {
-    pub(crate) const fn with_features(mut self, active: &'static [&'static str]) -> Self {
+    pub const fn with_features(mut self, active: &'static [&'static str]) -> Self {
         self.active = Some(active);
         self
     }
 
-    pub(crate) const fn with_address_space(mut self, bits: u8, alignment: u8) -> Self {
+    pub const fn with_address_space(mut self, bits: u8, alignment: u8) -> Self {
         self.address_bits = bits;
         self.alignment = alignment;
         self
     }
 
-    pub(crate) const fn with_bank_bytes(mut self, bytes: u64) -> Self {
+    pub const fn with_bank_bytes(mut self, bytes: u64) -> Self {
         self.bank_bytes = Some(bytes);
         self
     }
 
-    pub(crate) const fn with_order(mut self, order: InstructionOrder) -> Self {
+    pub const fn with_order(mut self, order: InstructionOrder) -> Self {
         self.order = order;
         self
     }
 
-    pub(crate) const fn with_nop(mut self, syntax: &'static str) -> Self {
+    pub const fn with_nop(mut self, syntax: &'static str) -> Self {
         self.nop_syntax = syntax;
         self
     }
 
-    pub(crate) const fn alignment(self) -> usize {
+    pub const fn with_value_normalizer(mut self, normalizer: ValueNormalizer) -> Self {
+        self.value_normalizer = Some(normalizer);
+        self
+    }
+
+    pub const fn alignment(self) -> usize {
         self.alignment as usize
     }
 
@@ -153,11 +162,11 @@ impl CodecProfile {
                 .is_none_or(|bank| u128::from(address % bank) + length as u128 <= u128::from(bank))
     }
 
-    pub(crate) fn classes(self) -> &'static [&'static str] {
+    pub fn classes(self) -> &'static [&'static str] {
         (self.codec.registry)().map_or(&[], |r| r.names.as_slice())
     }
 
-    pub(crate) fn class_info(self, name: &str) -> Option<ClassInfo> {
+    pub fn class_info(self, name: &str) -> Option<ClassInfo> {
         let class = (self.codec.registry)()?.class(name)?;
         let register = class.specs.iter().all(|s| s.register);
         Some(ClassInfo {
@@ -177,10 +186,14 @@ impl CodecProfile {
         })
     }
 
-    pub(crate) fn parse_value(self, class: &str, text: &str) -> Option<i128> {
+    pub fn parse_value(self, class: &str, text: &str) -> Option<i128> {
+        let text = match self.value_normalizer {
+            Some(normalize) => normalize(text),
+            None => std::borrow::Cow::Borrowed(text),
+        };
         let class = (self.codec.registry)()?.class(class)?;
         let mut result = None;
-        for value in class.specs.iter().filter_map(|s| s.parse(text)) {
+        for value in class.specs.iter().filter_map(|s| s.parse(&text)) {
             if result.is_some_and(|old| old != value) {
                 return None;
             }
@@ -189,7 +202,7 @@ impl CodecProfile {
         result
     }
 
-    pub(crate) fn format_value(self, class: &str, value: i128) -> Option<String> {
+    pub fn format_value(self, class: &str, value: i128) -> Option<String> {
         (self.codec.registry)()?
             .class(class)?
             .specs
@@ -197,17 +210,12 @@ impl CodecProfile {
             .find_map(|s| s.format(value))
     }
 
-    pub(crate) fn parse_template_at(
+    pub fn parse_template_at(
         self,
         text: &str,
         address: u64,
     ) -> Result<Arc<dyn CompiledTemplate>, BackendTemplateError> {
-        let (compiled, meta, raw_first) = (self.codec.compile)(text, address, self.active)?;
-        let first = if self.order == InstructionOrder::Native {
-            raw_first
-        } else {
-            [u64::MAX; 4]
-        };
+        let (compiled, meta, first) = (self.codec.compile)(text, address, self.active, self.order)?;
         let holes = meta
             .iter()
             .map(|h| {
@@ -248,7 +256,7 @@ impl CodecProfile {
         }))
     }
 
-    pub(crate) fn instruction_len(self, bytes: &[u8]) -> InstructionDecodeOutcome {
+    pub fn instruction_len(self, bytes: &[u8]) -> InstructionDecodeOutcome {
         if bytes.len() < self.order.unit() {
             return InstructionDecodeOutcome::Truncated;
         }
@@ -257,7 +265,7 @@ impl CodecProfile {
         })
     }
 
-    pub(crate) fn describe(self, bytes: &[u8], address: u64) -> Option<DescribedInstruction> {
+    pub fn describe(self, bytes: &[u8], address: u64) -> Option<DescribedInstruction> {
         let desc = self
             .order
             .with_instruction(bytes, |canonical| self.description(canonical, address))?;
@@ -272,7 +280,7 @@ impl CodecProfile {
         self.admits(address, desc.length).then_some(desc)
     }
 
-    pub(crate) fn encode_nop(self, count: usize) -> Result<Vec<u8>, String> {
+    pub fn encode_nop(self, count: usize) -> Result<Vec<u8>, String> {
         let template = self
             .parse_template_at(self.nop_syntax, 0)
             .map_err(|_| "processor has no canonical NOP encoding for this profile".to_owned())?;
@@ -308,30 +316,30 @@ impl CodecProfile {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct HoleField {
-    pub(crate) encoding: &'static str,
-    pub(crate) operand: &'static str,
-    pub(crate) class: &'static str,
-    pub(crate) domain: TemplateDomain,
-    pub(crate) position: TemplatePosition,
+pub struct HoleField {
+    pub encoding: &'static str,
+    pub operand: &'static str,
+    pub class: &'static str,
+    pub domain: TemplateDomain,
+    pub position: TemplatePosition,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct HoleMeta {
-    pub(crate) name: String,
-    pub(crate) fields: Vec<HoleField>,
+pub struct HoleMeta {
+    pub name: String,
+    pub fields: Vec<HoleField>,
 }
 
-pub(crate) struct Span {
-    pub(crate) encoding: &'static str,
-    pub(crate) operand: &'static str,
-    pub(crate) value: i128,
+pub struct Span {
+    pub encoding: &'static str,
+    pub operand: &'static str,
+    pub value: i128,
 }
 
-pub(crate) struct Description {
-    pub(crate) length: usize,
-    pub(crate) text: String,
-    pub(crate) spans: Vec<Span>,
+pub struct Description {
+    pub length: usize,
+    pub text: String,
+    pub spans: Vec<Span>,
 }
 
 #[derive(Debug)]
@@ -446,15 +454,15 @@ impl CompiledTemplate for FixedTemplate {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Spelling {
-    pub(crate) register: bool,
-    pub(crate) prefix: &'static str,
-    pub(crate) names: &'static [&'static str],
-    pub(crate) aliases: &'static [(&'static str, i128)],
-    pub(crate) lookup: &'static [i128],
-    pub(crate) scale: i128,
-    pub(crate) bias: i128,
-    pub(crate) domain: TemplateDomain,
+pub struct Spelling {
+    pub register: bool,
+    pub prefix: &'static str,
+    pub names: &'static [&'static str],
+    pub aliases: &'static [(&'static str, i128)],
+    pub lookup: &'static [i128],
+    pub scale: i128,
+    pub bias: i128,
+    pub domain: TemplateDomain,
 }
 
 fn domain_contains(d: TemplateDomain, value: i128) -> bool {
@@ -546,15 +554,15 @@ impl Spelling {
     }
 }
 
-pub(crate) struct Class {
-    pub(crate) name: &'static str,
-    pub(crate) specs: Vec<Spelling>,
+pub struct Class {
+    pub name: &'static str,
+    pub specs: Vec<Spelling>,
 }
 
 #[derive(Default)]
-pub(crate) struct Registry {
-    pub(crate) names: Vec<&'static str>,
-    pub(crate) classes: Vec<Class>,
+pub struct Registry {
+    pub names: Vec<&'static str>,
+    pub classes: Vec<Class>,
 }
 
 impl Registry {
@@ -564,7 +572,7 @@ impl Registry {
             .find(|c| c.name.eq_ignore_ascii_case(name))
     }
 
-    pub(crate) fn add(&mut self, name: &'static str, spelling: Spelling) {
+    pub fn add(&mut self, name: &'static str, spelling: Spelling) {
         if let Some(class) = self.classes.iter_mut().find(|c| c.name == name) {
             if !class.specs.contains(&spelling) {
                 class.specs.push(spelling);
@@ -579,33 +587,47 @@ impl Registry {
     }
 }
 
-pub(crate) fn class_name(class: &'static str, kind: &'static str) -> &'static str {
+pub fn class_name(class: &'static str, kind: &'static str) -> &'static str {
     if class.is_empty() { kind } else { class }
 }
 
-pub(crate) fn guarded<T>(call: impl FnOnce() -> T) -> Option<T> {
+pub fn guarded<T>(call: impl FnOnce() -> T) -> Option<T> {
     catch_unwind(AssertUnwindSafe(call)).ok()
 }
 
-pub(crate) fn template_panic() -> BackendTemplateError {
+pub fn template_panic() -> BackendTemplateError {
     BackendTemplateError {
         message: "codec failed while processing the template".into(),
         nearest_mnemonics: Vec::new(),
     }
 }
 
-pub(crate) fn first_bytes<'a>(filters: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> [u64; 4] {
-    let mut set = [0; 4];
+pub fn first_bytes_for_order<'a>(
+    filters: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+    order: InstructionOrder,
+) -> [u64; 4] {
+    let index = match order {
+        InstructionOrder::Native | InstructionOrder::BpfBigEndian => 0,
+        InstructionOrder::SwapHalfwords => 1,
+        InstructionOrder::SwapWords => 3,
+    };
+    let mut set = [0u64; 4];
     for (mask, value) in filters {
-        if let (Some(&mask), Some(&value)) = (mask.first(), value.first()) {
+        if let (Some(&mask), Some(&value)) = (mask.get(index), value.get(index)) {
             for byte in 0..=255u16 {
                 if byte as u8 & mask == value {
                     set[byte as usize / 64] |= 1 << (byte % 64);
                 }
             }
+        } else {
+            return [u64::MAX; 4];
         }
     }
     set
+}
+
+pub fn first_bytes<'a>(filters: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> [u64; 4] {
+    first_bytes_for_order(filters, InstructionOrder::Native)
 }
 
 fn bit_mask(bits: u32) -> u64 {
@@ -705,6 +727,8 @@ pub(crate) fn value_for_target(
     })
 }
 
+#[macro_export]
+#[doc(hidden)]
 macro_rules! fixed_codec {
     ($module:ident, $codec:path, $layout:ident, $wide:expr) => {
         mod $module {
@@ -718,9 +742,9 @@ macro_rules! fixed_codec {
                 BackendTemplateError, InstructionDecodeOutcome, TemplateDomain, TemplatePosition,
             };
 
-            use crate::fixed::*;
+            use $crate::fixed::*;
 
-            const PACKET: bool = fixed_codec!(@packet $layout);
+            const PACKET: bool = $crate::fixed_codec!(@packet $layout);
             pub(crate) static CODEC: Codec = Codec {
                 alignment: if PACKET { 4 } else { 2 },
                 address_bits: if $wide { 64 } else { 32 },
@@ -800,6 +824,7 @@ macro_rules! fixed_codec {
                 text: &str,
                 address: u64,
                 active: Features,
+                order: InstructionOrder,
             ) -> Result<Compiled, BackendTemplateError> {
                 guarded(|| {
                     let template = codec::Template::parse_with_features(text, address, active)
@@ -825,7 +850,7 @@ macro_rules! fixed_codec {
                                 .collect(),
                         })
                         .collect();
-                    let first = fixed_codec!(@first $layout template);
+                    let first = $crate::fixed_codec!(@first $layout template order);
                     let compiled: Arc<dyn RawTemplate> = Arc::new(Pattern(template));
                     Ok((compiled, holes, first))
                 })
@@ -859,11 +884,16 @@ macro_rules! fixed_codec {
             }
 
             fn length(bytes: &[u8], active: Features) -> InstructionDecodeOutcome {
-                match codec::decode_with_features(bytes, active) {
+                guarded(|| match codec::decode_with_features(bytes, active) {
                     Ok(decoded) => InstructionDecodeOutcome::Decoded(decoded.length as u64),
                     Err(codec::Error::Truncated) => InstructionDecodeOutcome::Truncated,
                     Err(error) => InstructionDecodeOutcome::Unknown(error.to_string()),
-                }
+                })
+                .unwrap_or_else(|| {
+                    InstructionDecodeOutcome::Unknown(
+                        "codec failed while decoding instruction length".into(),
+                    )
+                })
             }
 
             fn describe(bytes: &[u8], address: u64, active: Features) -> Option<Description> {
@@ -890,12 +920,12 @@ macro_rules! fixed_codec {
     };
     (@packet packet) => { true };
     (@packet $layout:ident) => { false };
-    (@first packet $template:ident) => { [u64::MAX; 4] };
-    (@first bundle $template:ident) => { [u64::MAX; 4] };
-    (@first prefixed $template:ident) => { [u64::MAX; 4] };
-    (@first plain $template:ident) => {
-        first_bytes($template.byte_filters().map(|f| (f.mask, f.value)))
+    (@first packet $template:ident $order:ident) => { { let _ = $order; [u64::MAX; 4] } };
+    (@first bundle $template:ident $order:ident) => { { let _ = $order; [u64::MAX; 4] } };
+    (@first prefixed $template:ident $order:ident) => { { let _ = $order; [u64::MAX; 4] } };
+    (@first plain $template:ident $order:ident) => {
+        first_bytes_for_order($template.byte_filters().map(|f| (f.mask, f.value)), $order)
     };
 }
 
-pub(crate) use fixed_codec;
+pub use crate::fixed_codec;

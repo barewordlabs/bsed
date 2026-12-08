@@ -1,13 +1,17 @@
 mod args;
+mod asm;
+mod asm_diag;
 mod assembly;
 mod bindings;
 mod cheatsheet;
 mod color;
+mod container;
 mod diagnostic;
 mod dump;
 mod files;
 mod input;
 mod language;
+#[doc(hidden)]
 pub mod platform;
 mod rewrite;
 mod script;
@@ -16,7 +20,7 @@ mod symbols;
 
 use std::{
     ffi::OsString,
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, IsTerminal, Write},
     process::ExitCode,
 };
 
@@ -26,20 +30,28 @@ use clap::{CommandFactory, FromArgMatches};
 use color::{ColorChoice, ColorConfig};
 
 pub fn main() -> ExitCode {
+    let stdout_tty = io::stdout().is_terminal();
+    let stderr_tty = io::stderr().is_terminal();
     let mut stdout = BufWriter::new(io::stdout().lock());
     let mut stderr = io::stderr().lock();
-    ExitCode::from(run_argv(
+    ExitCode::from(run_argv_with_tty(
         std::env::args_os().collect(),
         &mut stdout,
         &mut stderr,
+        stdout_tty,
+        stderr_tty,
     ))
 }
 
-fn early_color_config(argv: &[OsString]) -> ColorConfig {
+fn early_color_config(argv: &[OsString], stdout_tty: bool, stderr_tty: bool) -> ColorConfig {
     let mut choice = ColorChoice::Auto;
     let mut no_colors = false;
     let mut idx = 1;
-    while let Some(arg) = argv.get(idx).and_then(|s| s.to_str()) {
+    while idx < argv.len() {
+        let Some(arg) = argv[idx].to_str() else {
+            idx += 1;
+            continue;
+        };
         if arg == "--" {
             break;
         }
@@ -63,10 +75,21 @@ fn early_color_config(argv: &[OsString]) -> ColorConfig {
         }
         idx += 1;
     }
-    ColorConfig::new(choice, no_colors)
+    ColorConfig::with_tty(choice, no_colors, stdout_tty, stderr_tty)
 }
 
-pub fn run_argv(mut argv: Vec<OsString>, stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
+pub fn run_argv(argv: Vec<OsString>, stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
+    run_argv_with_tty(argv, stdout, stderr, false, false)
+}
+
+fn run_argv_with_tty(
+    mut argv: Vec<OsString>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    stdout_tty: bool,
+    stderr_tty: bool,
+) -> u8 {
+    platform::publish::init_umask();
     // The default invocation has the same parser and help as 'bsed search'.
     // Skip leading global color flags so `bsed --no-colors dump file` still
     // dispatches to `dump` rather than injecting `search`.
@@ -80,7 +103,7 @@ pub fn run_argv(mut argv: Vec<OsString>, stdout: &mut dyn Write, stderr: &mut dy
             break;
         }
     }
-    let early_color = early_color_config(&argv);
+    let early_color = early_color_config(&argv, stdout_tty, stderr_tty);
     let clap_color = if early_color.stdout().enabled {
         clap::ColorChoice::Always
     } else {
@@ -119,7 +142,13 @@ pub fn run_argv(mut argv: Vec<OsString>, stdout: &mut dyn Write, stderr: &mut dy
         Ok(cli) => cli,
         Err(error) => {
             let code = error.exit_code() as u8;
-            let text = error.render();
+            let text = if error.use_stderr() && early_color.stderr().enabled
+                || !error.use_stderr() && early_color.stdout().enabled
+            {
+                error.render().ansi().to_string()
+            } else {
+                error.render().to_string()
+            };
             if error.use_stderr() {
                 let _ = write!(stderr, "{text}");
             } else {
@@ -136,7 +165,7 @@ pub fn run_argv(mut argv: Vec<OsString>, stdout: &mut dyn Write, stderr: &mut dy
             _ => {}
         }
     }
-    let color = ColorConfig::new(cli.color, cli.no_colors);
+    let color = ColorConfig::with_tty(cli.color, cli.no_colors, stdout_tty, stderr_tty);
     let result = execute(cli.command, color, stdout, stderr).and_then(|code| {
         stdout.flush()?;
         Ok(code)
@@ -166,6 +195,8 @@ fn execute(
     match command {
         Command::Search(args) => return search::run(args, false, color, out, err),
         Command::Extract(args) => return search::run(args, true, color, out, err),
+        Command::Asm(args) => asm::run_asm(args, color, out)?,
+        Command::Disasm(args) => asm::run_disasm(args, color, out)?,
         Command::Dump(args) => dump::run(args, color, out)?,
         Command::Undump(args) => dump::reverse(args, out)?,
         Command::Diff(args) => return rewrite::delta::diff(args, color, out),

@@ -161,8 +161,9 @@ impl Host {
         boundaries: bool,
         preferred_hints: &[String],
     ) -> Result<Programs<CompiledPattern>> {
-        let source = assembly::pattern_source(script_source(source)?)?;
-        Programs::compile_with_hints(
+        let raw_source = script_source(source)?;
+        let wrapped = assembly::pattern_source(raw_source.clone())?;
+        let res = Programs::compile_with_hints(
             self.arch.as_deref(),
             self.syntax_only,
             preferred_hints,
@@ -172,8 +173,24 @@ impl Host {
                     && a.wasm_address_width_independent()
                     && b.wasm_address_width_independent()
             },
-            |arch| self.pattern_on(source.clone(), Some(arch)),
-        )
+            |arch| self.pattern_on(wrapped.clone(), Some(arch)),
+        );
+        match res {
+            Ok(ok) => Ok(ok),
+            Err(err) if self.arch.is_none() => {
+                if let Some(no_arch) = err.downcast_ref::<assembly::NoArchMatchError>() {
+                    return Err(self.diagnose_no_arch_source(
+                        &raw_source,
+                        &wrapped,
+                        false,
+                        preferred_hints,
+                        &no_arch.diagnostics,
+                    ));
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub fn assembly_rule_with_hints(
@@ -182,7 +199,7 @@ impl Host {
         boundaries: bool,
         preferred_hints: &[String],
     ) -> Result<Programs<CompiledRule>> {
-        Programs::compile_with_hints(
+        let res = Programs::compile_with_hints(
             self.arch.as_deref(),
             self.syntax_only,
             preferred_hints,
@@ -193,8 +210,126 @@ impl Host {
                     && b.wasm_address_width_independent()
             },
             |arch| self.rule_on(source.clone(), Some(arch)),
-        )
+        );
+        match res {
+            Ok(ok) => Ok(ok),
+            Err(err) if self.arch.is_none() => {
+                if let Some(no_arch) = err.downcast_ref::<assembly::NoArchMatchError>() {
+                    return Err(self.diagnose_no_arch_source(
+                        &source,
+                        &source,
+                        true,
+                        preferred_hints,
+                        &no_arch.diagnostics,
+                    ));
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
+
+    fn diagnose_no_arch_source(
+        &self,
+        raw_source: &SourceText,
+        wrapped: &SourceText,
+        is_rule: bool,
+        preferred_hints: &[String],
+        diagnostics: &[String],
+    ) -> anyhow::Error {
+        let raw_text = raw_source.text().unwrap_or_default();
+        let source_name = raw_source.path().display().to_string();
+        let (insns, spans): (Vec<String>, Vec<(usize, usize)>) = if is_rule {
+            extract_backtick_atoms(raw_text)
+        } else if let Ok(seq) = assembly::Sequence::parse(raw_text) {
+            (seq.instructions().to_vec(), seq.spans().to_vec())
+        } else {
+            (
+                vec![raw_text.trim().to_owned()],
+                vec![(0, raw_text.trim().len())],
+            )
+        };
+        let headline = assembly::no_arch_headline(diagnostics.len());
+        let supported = bsed_lang::assembly_architectures();
+
+        if let Some((inferred, reason)) =
+            assembly::infer_arch_for_instructions(&insns, preferred_hints, supported)
+        {
+            let probe_err = if is_rule {
+                self.rule_on(wrapped.clone(), Some(inferred)).err()
+            } else {
+                self.pattern_on(wrapped.clone(), Some(inferred)).err()
+            };
+            if let Some(err) = probe_err
+                && let Some(src_diag) = err.downcast_ref::<SourceDiagnostic>()
+                && let bsed_lang::BsedError::Syntax(bsed_lang::syntax::SyntaxError::Assembly(
+                    detail,
+                )) = &src_diag.error
+            {
+                let insn_offset = insns
+                    .iter()
+                    .zip(&spans)
+                    .find(|(text, _)| text.as_str() == detail.atom)
+                    .map(|(_, (s, _))| *s)
+                    .or_else(|| raw_text.find(&detail.atom))
+                    .unwrap_or(0);
+                let mut diag = crate::asm_diag::AssemblyDiagnostic::for_arch(
+                    source_name,
+                    raw_text,
+                    inferred,
+                    &detail.atom,
+                    insn_offset,
+                    &detail.message,
+                );
+                diag.headline_override = Some(headline);
+                diag.extra_notes.push(reason);
+                return diag.into();
+            }
+        }
+
+        let failing_insn = insns.first().cloned().unwrap_or_default();
+        let insn_offset = spans.first().map_or(0, |(s, _)| *s);
+        crate::asm_diag::AssemblyDiagnostic {
+            source_name,
+            source_text: raw_text.to_owned(),
+            arch: None,
+            failing_insn,
+            insn_offset,
+            raw_error: "not recognized by any registered architecture".to_owned(),
+            headline_override: Some(headline),
+            extra_notes: Vec::new(),
+            extra_lines: assembly::summarized_no_arch_lines(diagnostics),
+            extra_helps: vec![
+                "specify a target with `--arch ARCH` (run `bsed asm --list` to see all targets)"
+                    .to_owned(),
+            ],
+        }
+        .into()
+    }
+}
+
+fn extract_backtick_atoms(text: &str) -> (Vec<String>, Vec<(usize, usize)>) {
+    let mut insns = Vec::new();
+    let mut spans = Vec::new();
+    let mut open: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        if ch == '`' {
+            if let Some(start) = open.take() {
+                let inner_start = start + 1;
+                if inner_start < idx {
+                    insns.push(text[inner_start..idx].to_owned());
+                    spans.push((inner_start, idx));
+                }
+            } else {
+                open = Some(idx);
+            }
+        }
+    }
+    if insns.is_empty() && !text.trim().is_empty() {
+        insns.push(text.trim().to_owned());
+        spans.push((0, text.trim().len()));
+    }
+    (insns, spans)
 }
 
 pub fn source_file(path: &Path) -> Result<SourceText> {

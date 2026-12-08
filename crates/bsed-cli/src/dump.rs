@@ -16,16 +16,25 @@ struct Layout {
 }
 
 impl Layout {
-    fn row(&self, out: &mut dyn Write, offset: u64, data: &[u8]) -> Result<()> {
-        let encode = |bytes: &[u8]| {
+    fn write_hex(&self, out: &mut dyn Write, bytes: &[u8]) -> Result<()> {
+        let mut stack = [0u8; 64];
+        for chunk in bytes.chunks(32) {
+            let dst = &mut stack[..chunk.len() * 2];
             if self.upper {
-                hex::encode_upper(bytes)
+                hex::encode_to_slice(chunk, dst).expect("hex buffer sized to 2 * chunk");
+                dst.make_ascii_uppercase();
             } else {
-                hex::encode(bytes)
+                hex::encode_to_slice(chunk, dst).expect("hex buffer sized to 2 * chunk");
             }
-        };
+            out.write_all(dst)?;
+        }
+        Ok(())
+    }
+
+    fn row(&self, out: &mut dyn Write, offset: u64, data: &[u8]) -> Result<()> {
         if self.plain {
-            writeln!(out, "{}", encode(data))?;
+            self.write_hex(out, data)?;
+            writeln!(out)?;
             return Ok(());
         }
         let p = self.palette;
@@ -52,7 +61,7 @@ impl Layout {
                         write!(out, "{byte:08b}")?;
                     }
                 } else {
-                    out.write_all(encode(group).as_bytes())?;
+                    self.write_hex(out, group)?;
                 }
                 continue;
             }
@@ -127,8 +136,13 @@ pub fn run(args: Dump, color: ColorConfig, out: &mut dyn Write) -> Result<()> {
             out,
         );
     }
-    let mut offset = args.range.offset.unwrap_or(0);
-    let mut input = BufReader::new(files::reader(&args.input, offset, args.range.length)?);
+    let (mut offset, length) = if let Some(sec_name) = &args.section {
+        let sec = crate::container::resolve_section(&args.input, sec_name)?;
+        (sec.offset, Some(sec.size))
+    } else {
+        (args.range.offset.unwrap_or(0), args.range.length)
+    };
+    let mut input = BufReader::new(files::reader(&args.input, offset, length)?);
     let cols = args.cols.unwrap_or(if args.plain {
         30
     } else if args.bits {

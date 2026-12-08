@@ -1,9 +1,10 @@
-//! Extended 24-family assembly backend (`bsed-isa` mainstream 7 + 17 opt-in ISAs).
-use std::{
-    io::{self, Read},
-    sync::Arc,
-};
+//! Extended 25-family assembly backend (`bsed-isa` mainstream 8 + 17 opt-in ISAs).
+use std::{io::Read, sync::Arc};
 
+use bsed_isa::{
+    fixed,
+    stream::{BufferedInstructionReader, UnsupportedInstructionReader},
+};
 use bsed_lang::{
     ArchitectureInfo, AssemblyBackend, BackendTemplateError, ClassInfo, CompiledTemplate,
     DescribedInstruction, InstructionDecodeOutcome, InstructionStreamReader, TemplatePosition,
@@ -11,12 +12,10 @@ use bsed_lang::{
 };
 
 mod catalog;
-#[path = "../../bsed-isa/src/fixed.rs"]
-mod fixed;
 
 static ALL_ISA_BACKEND: AllIsaBackend = AllIsaBackend;
 
-/// Register all 24 processor families (7 mainstream + 17 opt-in) with `bsed-lang`.
+/// Register all 25 processor families (8 mainstream + 17 opt-in) with `bsed-lang`.
 pub fn register() {
     register_assembly_backend(&ALL_ISA_BACKEND);
 }
@@ -140,10 +139,15 @@ impl AssemblyBackend for AllIsaBackend {
         if bsed_isa::backend().parse_architecture(arch_key).is_some() {
             return bsed_isa::backend().new_instruction_reader(arch_key, input);
         }
-        let key = Self::resolve_extra(arch_key)
-            .map(|(k, _)| k)
-            .unwrap_or("x86_64");
-        Box::new(ExtraInstructionReader::new(key, input))
+        let Some((key, _)) = Self::resolve_extra(arch_key) else {
+            return Box::new(UnsupportedInstructionReader);
+        };
+        Box::new(BufferedInstructionReader::new(
+            &ALL_ISA_BACKEND,
+            key,
+            false,
+            input,
+        ))
     }
 
     fn describe_instruction(&self, arch_key: &str, bytes: &[u8]) -> Option<DescribedInstruction> {
@@ -163,68 +167,101 @@ impl AssemblyBackend for AllIsaBackend {
     }
 }
 
-const LOOKAHEAD: usize = 64;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-struct ExtraInstructionReader<'a> {
-    arch_key: &'static str,
-    input: Box<dyn Read + 'a>,
-    buf: Box<[u8]>,
-    start: usize,
-    end: usize,
-    eof: bool,
-}
+    #[test]
+    fn resolves_all_advertised_aliases_and_rejects_unknown_stream() {
+        register();
+        let mut reader = ALL_ISA_BACKEND.new_instruction_reader(
+            "nonexistent_arch",
+            Box::new(std::io::Cursor::new([0x90u8; 4])),
+        );
+        assert!(matches!(
+            reader.next_len().unwrap(),
+            InstructionDecodeOutcome::Unsupported
+        ));
 
-impl<'a> ExtraInstructionReader<'a> {
-    fn new(arch_key: &'static str, input: Box<dyn Read + 'a>) -> Self {
-        Self {
-            arch_key,
-            input,
-            buf: vec![0; 64 * 1024].into_boxed_slice(),
-            start: 0,
-            end: 0,
-            eof: false,
+        for alias in [
+            #[cfg(feature = "xtensa")]
+            "esp32",
+            #[cfg(feature = "xtensa")]
+            "esp32s2",
+            #[cfg(feature = "xtensa")]
+            "esp32s3",
+            #[cfg(feature = "xtensa")]
+            "esp8266",
+            #[cfg(feature = "pic")]
+            "pic",
+            #[cfg(feature = "v850")]
+            "rh850",
+            #[cfg(feature = "hexagon")]
+            "q6",
+            #[cfg(feature = "arc")]
+            "arcompact",
+            #[cfg(feature = "mcs51")]
+            "i8051",
+            #[cfg(feature = "loongarch")]
+            "loongarch64",
+            #[cfg(feature = "sparc")]
+            "sparcv8",
+        ] {
+            assert!(
+                ALL_ISA_BACKEND.parse_architecture(alias).is_some(),
+                "expected alias `{alias}` to resolve"
+            );
         }
-    }
 
-    fn window(&mut self) -> io::Result<&[u8]> {
-        if self.end - self.start < LOOKAHEAD && !self.eof {
-            self.buf.copy_within(self.start..self.end, 0);
-            self.end -= self.start;
-            self.start = 0;
-            while self.end < LOOKAHEAD {
-                match self.input.read(&mut self.buf[self.end..]) {
-                    Ok(0) => {
-                        self.eof = true;
-                        break;
-                    }
-                    Ok(n) => self.end += n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e),
-                }
+        #[cfg(feature = "xtensa")]
+        {
+            // Density/windowed instructions unlocked on esp32 and default xtensa.
+            let bytes = bsed_lang::assemble_instructions("esp32", ["nop.n"]).unwrap();
+            assert_eq!(bytes.len(), 2);
+            let generic = bsed_lang::assemble_instructions("xtensa", ["nop.n"]).unwrap();
+            assert_eq!(generic, bytes);
+        }
+
+        #[cfg(feature = "loongarch")]
+        {
+            // FPU/LSX instructions unlocked on default loongarch64.
+            let fp =
+                bsed_lang::assemble_instructions("loongarch64", ["fadd.s $f0, $f1, $f2"]).unwrap();
+            assert_eq!(fp.len(), 4);
+        }
+
+        #[cfg(feature = "mos6502")]
+        {
+            // 6502 `$1234` and `#$ff` literals pass through bsed-lang's template scanner.
+            let imm = bsed_lang::assemble_instructions("mos6502", ["lda #$ff"]).unwrap();
+            assert_eq!(imm, [0xa9, 0xff]);
+            let abs = bsed_lang::assemble_instructions("mos6502", ["lda $1234"]).unwrap();
+            assert_eq!(abs, [0xad, 0x34, 0x12]);
+        }
+
+        #[cfg(feature = "arc")]
+        {
+            // Verify repacked ARC32 LE & BE binary tables load and round-trip cleanly.
+            for arch in ["arc32", "arc32be"] {
+                let nop = bsed_lang::assemble_instructions(arch, ["nop_s"]).unwrap();
+                assert_eq!(nop.len(), 2, "{arch} nop_s length");
+                let desc = ALL_ISA_BACKEND
+                    .describe_instruction(arch, &nop)
+                    .expect("arc32 nop_s should disassemble");
+                assert_eq!(desc.len, 2);
             }
         }
-        Ok(&self.buf[self.start..self.end.min(self.start + LOOKAHEAD)])
-    }
-}
 
-impl InstructionStreamReader for ExtraInstructionReader<'_> {
-    fn next_len(&mut self) -> io::Result<InstructionDecodeOutcome> {
-        let arch_key = self.arch_key;
-        let bytes = self.window()?;
-        if bytes.is_empty() {
-            return Ok(InstructionDecodeOutcome::Truncated);
+        #[cfg(feature = "amdgpu")]
+        {
+            // Verify repacked AMDGPU binary tables load and round-trip cleanly.
+            let nop = bsed_lang::assemble_instructions("amdgpu", ["s_nop 0"]).unwrap();
+            assert_eq!(nop.len(), 4);
+            let desc = ALL_ISA_BACKEND
+                .describe_instruction("amdgpu", &nop)
+                .expect("amdgpu s_nop 0 should disassemble");
+            assert_eq!(desc.len, 4);
+            assert!(desc.text.contains("s_nop"), "{}", desc.text);
         }
-        let outcome = ALL_ISA_BACKEND.template_instruction_len(arch_key, bytes);
-        if let InstructionDecodeOutcome::Decoded(n) = outcome {
-            self.start += n as usize;
-        }
-        Ok(outcome)
-    }
-
-    fn wildcard_table_len(
-        &mut self,
-        _check: &mut dyn FnMut(&[u8]) -> bool,
-    ) -> io::Result<Option<u64>> {
-        Ok(None)
     }
 }

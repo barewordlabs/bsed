@@ -3,12 +3,6 @@
 version = 4
 
 [[package]]
-name = "adler2"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -163,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "bsed-all-isas"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "bsed-cli",
  "bsed-isa",
@@ -189,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "bsed-cli"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "bsed-isa",
@@ -211,8 +205,9 @@ dependencies = [
 
 [[package]]
 name = "bsed-isa"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
+ "bsed-isa-arm",
  "bsed-isa-arm64",
  "bsed-isa-ebpf",
  "bsed-isa-mips",
@@ -225,11 +220,11 @@ dependencies = [
 
 [[package]]
 name = "bsed-isa-amdgpu"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-isa-arc"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "bsed-isa-arc32",
  "bsed-isa-arc32be",
@@ -237,117 +232,121 @@ dependencies = [
 
 [[package]]
 name = "bsed-isa-arc32"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "bsed-isa-arc32-tables",
 ]
 
 [[package]]
 name = "bsed-isa-arc32-tables"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-isa-arc32be"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "bsed-isa-arc32be-tables",
 ]
 
 [[package]]
 name = "bsed-isa-arc32be-tables"
-version = "1.1.0"
+version = "1.2.0"
+
+[[package]]
+name = "bsed-isa-arm"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-isa-arm64"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-isa-avr"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-isa-ebc"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-isa-ebpf"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-isa-hexagon"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-isa-loongarch"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-isa-mcs51"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-isa-mips"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-isa-mos6502"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-isa-msp430"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-isa-pic"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-isa-powerpc"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-isa-riscv"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-isa-sparc"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-isa-systemz"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-isa-tricore"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-isa-v850"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-isa-w65c816"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-isa-wasm"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-isa-x86"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-isa-xtensa"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-isa-z80"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bsed-lang"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "bytes",
  "criterion",
@@ -357,6 +356,7 @@ dependencies = [
  "lzma-rust2",
  "memchr",
  "proptest",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",
@@ -539,15 +539,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crc32fast"
-version = "1.5.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
-dependencies = [
- "cfg-if",
-]
-
-[[package]]
 name = "criterion"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -674,27 +665,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
-name = "flate2"
-version = "1.1.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
-dependencies = [
- "crc32fast",
- "miniz_oxide",
- "zlib-rs",
-]
-
-[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
-
-[[package]]
-name = "foldhash"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "futures-core"
@@ -761,9 +735,6 @@ name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
-dependencies = [
- "foldhash",
-]
 
 [[package]]
 name = "heck"
@@ -895,16 +866,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
-name = "miniz_oxide"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
-dependencies = [
- "adler2",
- "simd-adler32",
-]
-
-[[package]]
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -919,12 +880,7 @@ version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c"
 dependencies = [
- "crc32fast",
- "flate2",
- "hashbrown",
- "indexmap",
  "memchr",
- "ruzstd",
 ]
 
 [[package]]
@@ -957,9 +913,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "plotters"
@@ -1189,15 +1145,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ruzstd"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
-dependencies = [
- "twox-hash",
-]
-
-[[package]]
 name = "same-file"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1302,12 +1249,6 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
-
-[[package]]
-name = "simd-adler32"
-version = "0.3.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "similar"
@@ -1431,12 +1372,6 @@ checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
 ]
-
-[[package]]
-name = "twox-hash"
-version = "2.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "typenum"
@@ -1615,12 +1550,6 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
-
-[[package]]
-name = "zlib-rs"
-version = "0.6.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
 
 [[package]]
 name = "zmij"

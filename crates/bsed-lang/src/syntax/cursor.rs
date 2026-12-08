@@ -339,6 +339,7 @@ pub fn resolve_rule_assembly_with_parameters(
         })
         .collect::<BTreeMap<_, _>>();
     resolve_pattern_assembly(&mut rule.pattern, parsed, architecture, &mut types)?;
+    crate::syntax::capture_analysis::validate_pattern(&rule.pattern, true)?;
     rule.terms = rule
         .pattern
         .alternatives

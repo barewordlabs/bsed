@@ -46,8 +46,8 @@ pub use assembly::{
     ClassInfo, ClassKind, CompiledTemplate, DescribedInstruction, EncodeOperand,
     InstructionDecodeOutcome, InstructionStreamReader, MatchedOperand, TemplateClassDomain,
     TemplateDomain, TemplateHoleSpec, TemplatePosition, active_backend, assemble_instructions,
-    assembly_architectures, assembly_hole_shapes, check_assembly_atom, is_instruction_span,
-    register_assembly_backend,
+    assemble_instructions_at, assembly_architectures, assembly_hole_shapes, check_assembly_atom,
+    is_instruction_span, register_assembly_backend, try_register_assembly_backend,
 };
 mod facade;
 pub(crate) use facade::file_rewrite;

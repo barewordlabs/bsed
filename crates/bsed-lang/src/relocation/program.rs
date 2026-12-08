@@ -793,7 +793,7 @@ pub(super) fn relocation_emission_digest(
     let length = u64::try_from(encoded.len())
         .map_err(|_| RelocationError::EvidenceInvalid("emission evidence exceeds UInt64".into()))?;
     let mut hasher = Sha256::new();
-    hasher.update(b"splice-relocation-emission\0");
+    hasher.update(b"bsed-relocation-emission\0");
     hasher.update(length.to_be_bytes());
     hasher.update(encoded);
     Ok(format!("sha256:{}", hex::encode(hasher.finalize())))

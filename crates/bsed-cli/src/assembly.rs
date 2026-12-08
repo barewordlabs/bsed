@@ -1,35 +1,8 @@
 //! The assembly dialect is a property of the query. Input metadata is a tie-breaker.
-use std::cell::OnceCell;
-
 use anyhow::{Context, Result, bail, ensure};
 use bsed_lang::{SourceText, assembly_architectures};
 
 pub(crate) mod header;
-
-pub struct InputArchitecture<'a> {
-    bytes: &'a [u8],
-    range: std::ops::Range<u64>,
-    names: OnceCell<Vec<String>>,
-}
-
-impl<'a> InputArchitecture<'a> {
-    pub fn new(bytes: &'a [u8], range: std::ops::Range<u64>) -> Self {
-        Self {
-            bytes,
-            range,
-            names: OnceCell::new(),
-        }
-    }
-
-    fn names(&self) -> &[String] {
-        self.names.get_or_init(|| {
-            let size = self.bytes.len() as u64;
-            header::probe(&mut std::io::Cursor::new(self.bytes), Some(size), true)
-                .unwrap_or_default()
-                .names(self.range.clone())
-        })
-    }
-}
 
 fn select_index<T>(options: &[(&str, T)], hints: &[String]) -> Result<usize> {
     let resolved_hints: Vec<&str> = hints
@@ -44,14 +17,15 @@ fn select_index<T>(options: &[(&str, T)], hints: &[String]) -> Result<usize> {
         .iter()
         .enumerate()
         .filter(|(_, (arch, _))| resolved_hints.contains(arch));
-    if let Some((index, (first, _))) = matching.next()
-        && matching.all(|(_, (arch, _))| dialect(arch) == dialect(first))
-    {
-        return Ok(index);
-    }
-    if hints.is_empty()
-        && let Some(index) = default_x86_mode(options)
-    {
+    let any_matched = if let Some((index, (first, _))) = matching.next() {
+        if matching.all(|(_, (arch, _))| dialect(arch) == dialect(first)) {
+            return Ok(index);
+        }
+        true
+    } else {
+        false
+    };
+    if !any_matched && let Some(index) = default_x86_mode(options) {
         return Ok(index);
     }
     let possible = names(options);
@@ -61,7 +35,8 @@ fn select_index<T>(options: &[(&str, T)], hints: &[String]) -> Result<usize> {
         hints.join(", ")
     };
     bail!(
-        "ambiguous assembly ({possible}); input: {identified}. Select the instruction set with --arch ARCH"
+        "ambiguous assembly ({possible}); input: {identified}. Select the instruction set with --arch ARCH\n\
+         hint: pass `--arch ARCH` (run `bsed asm --list` to see all supported targets)"
     )
 }
 
@@ -149,7 +124,7 @@ impl<T> Programs<T> {
             }
         }
         let Some(&(first, _)) = variants.first() else {
-            bail!("{}", format_no_arch_error(&diagnostics));
+            return Err(NoArchMatchError { diagnostics }.into());
         };
         let portable_wasm = match variants.as_slice() {
             [("wasm32", small), ("wasm64", large)] => equivalent_wasm(small, large),
@@ -167,7 +142,8 @@ impl<T> Programs<T> {
         }
         ensure!(
             !syntax_only,
-            "ambiguous assembly from syntax alone ({}). Select the instruction set with --arch ARCH",
+            "ambiguous assembly from syntax alone ({}). Select the instruction set with --arch ARCH\n\
+             hint: pass `--arch ARCH` (run `bsed asm --list` to see all supported targets)",
             names(&variants)
         );
         Ok(Self::Ambiguous(variants))
@@ -184,16 +160,6 @@ impl<T> Programs<T> {
         match self {
             Self::One(program) => Ok(program),
             Self::Ambiguous(options) => Ok(&options[select_index(options, hints)?].1),
-        }
-    }
-
-    pub fn into_selected(self, input: &InputArchitecture<'_>) -> Result<T> {
-        match self {
-            Self::One(program) => Ok(program),
-            Self::Ambiguous(mut options) => {
-                let index = select_index(&options, input.names())?;
-                Ok(options.swap_remove(index).1)
-            }
         }
     }
 }
@@ -253,6 +219,72 @@ fn names<T>(options: &[(&str, T)]) -> String {
     format!("{shown}, ... ({} total)", options.len())
 }
 
+#[derive(Debug)]
+pub(crate) struct NoArchMatchError {
+    pub(crate) diagnostics: Vec<String>,
+}
+
+impl std::fmt::Display for NoArchMatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&format_no_arch_error(&self.diagnostics))
+    }
+}
+
+impl std::error::Error for NoArchMatchError {}
+
+pub(crate) fn no_arch_headline(checked: usize) -> String {
+    if checked <= MAX_LISTED_ARCHS {
+        "no supported architecture accepts this assembly".to_owned()
+    } else {
+        format!(
+            "no supported architecture accepts this assembly ({checked} architectures checked; pass --arch ARCH for a specific diagnostic)"
+        )
+    }
+}
+
+pub(crate) fn summarized_no_arch_lines(diagnostics: &[String]) -> Vec<String> {
+    if diagnostics.len() <= MAX_LISTED_ARCHS {
+        return diagnostics.to_vec();
+    }
+    let mut lines = diagnostics[..MAX_LISTED_ARCHS].to_vec();
+    lines.push(format!(
+        "... ({} more)",
+        diagnostics.len() - MAX_LISTED_ARCHS
+    ));
+    lines
+}
+
+pub(crate) fn infer_arch_for_instructions(
+    instructions: &[String],
+    preferred_hints: &[String],
+    supported: &[&'static str],
+) -> Option<(&'static str, String)> {
+    for insn in instructions {
+        if let Some(inferred) = crate::asm_diag::infer_likely_arch(insn, supported) {
+            return Some((
+                inferred,
+                format!(
+                    "operands suggest target `{inferred}` (pass `--arch {inferred}` to target it explicitly)"
+                ),
+            ));
+        }
+    }
+    for hint in preferred_hints {
+        let resolved = bsed_lang::active_backend()
+            .and_then(|b| b.parse_architecture(hint))
+            .map_or(hint.as_str(), |info| info.key);
+        if let Some(&arch) = supported.iter().find(|&&c| c == resolved) {
+            return Some((
+                arch,
+                format!(
+                    "input binary header suggests target `{arch}` (pass `--arch {arch}` to target it explicitly)"
+                ),
+            ));
+        }
+    }
+    None
+}
+
 fn format_no_arch_error(diagnostics: &[String]) -> String {
     if diagnostics.len() <= MAX_LISTED_ARCHS {
         return format!(
@@ -270,7 +302,10 @@ fn format_no_arch_error(diagnostics: &[String]) -> String {
 }
 
 /// One unquoted instruction per line or semicolon. Keep semicolons inside ISA packet braces.
-pub struct Sequence(Vec<String>);
+pub struct Sequence {
+    instructions: Vec<String>,
+    spans: Vec<(usize, usize)>,
+}
 
 #[derive(Default)]
 pub struct Assembled {
@@ -363,86 +398,264 @@ impl Programs<Assembled> {
 impl Sequence {
     pub fn parse(text: &str) -> Result<Self> {
         let mut instructions = Vec::new();
+        let mut spans = Vec::new();
         let mut instruction = String::new();
+        let mut cur_start: Option<usize> = None;
+        let mut cur_end = 0usize;
         let mut braces = 0usize;
-        for line in text.lines() {
-            let code = line.split_once("//").map_or(line, |(code, _)| code);
-            for ch in code.chars().chain(std::iter::once('\n')) {
-                match ch {
-                    '`' | '\0' => bail!("--asm takes plain instructions without backticks or NUL"),
-                    '{' => braces += 1,
-                    '}' => {
-                        braces = braces
-                            .checked_sub(1)
-                            .context("unmatched closing brace in assembly sequence")?
-                    }
-                    ';' | '\n' if braces == 0 => {
+        let mut in_comment = false;
+        let bytes = text.as_bytes();
+        let mut chars = text.char_indices().peekable();
+        while let Some((idx, ch)) = chars.next() {
+            if in_comment {
+                if ch == '\n' {
+                    in_comment = false;
+                    if braces == 0 {
                         if !instruction.trim().is_empty() {
+                            let s = cur_start.unwrap_or(idx);
+                            let e = cur_end.max(s);
                             instructions.push(instruction.trim().to_owned());
+                            spans.push((s, e));
                         }
                         instruction.clear();
-                        continue;
+                        cur_start = None;
+                        cur_end = 0;
+                    } else {
+                        instruction.push('\n');
                     }
-                    _ => {}
                 }
-                instruction.push(ch);
+                continue;
             }
+            if ch == '/' && bytes.get(idx + 1) == Some(&b'/') {
+                in_comment = true;
+                chars.next();
+                continue;
+            }
+            match ch {
+                '`' | '\0' => bail!(
+                    "--asm takes plain instructions without backticks or NUL\n\
+                     hint: omit backticks when passing `--asm` (e.g. `bsed --asm 'nop'`), or omit `--asm` to embed backtick atoms in a structural pattern"
+                ),
+                '{' => braces += 1,
+                '}' => {
+                    braces = braces
+                        .checked_sub(1)
+                        .context("unmatched closing brace in assembly sequence")?
+                }
+                ';' | '\n' if braces == 0 => {
+                    if !instruction.trim().is_empty() {
+                        let s = cur_start.unwrap_or(idx);
+                        let e = cur_end.max(s);
+                        instructions.push(instruction.trim().to_owned());
+                        spans.push((s, e));
+                    }
+                    instruction.clear();
+                    cur_start = None;
+                    cur_end = 0;
+                    continue;
+                }
+                _ => {}
+            }
+            if !ch.is_whitespace() {
+                if cur_start.is_none() {
+                    cur_start = Some(idx);
+                }
+                cur_end = idx + ch.len_utf8();
+            }
+            instruction.push(ch);
+        }
+        if !instruction.trim().is_empty() {
+            let s = cur_start.unwrap_or(0);
+            let e = cur_end.max(s);
+            instructions.push(instruction.trim().to_owned());
+            spans.push((s, e));
         }
         ensure!(braces == 0, "unclosed brace in assembly sequence");
-        Ok(Self(instructions))
+        Ok(Self {
+            instructions,
+            spans,
+        })
     }
 
     fn atoms(&self) -> String {
-        self.0
+        self.instructions
             .iter()
             .map(|instruction| format!("`{instruction}`"))
             .collect::<Vec<_>>()
             .join(" ")
     }
 
+    pub fn instructions(&self) -> &[String] {
+        &self.instructions
+    }
+
+    pub fn spans(&self) -> &[(usize, usize)] {
+        &self.spans
+    }
+
     pub fn formatted(&self) -> String {
-        self.0.join("\n")
+        self.instructions.join("\n")
     }
 
     pub fn pattern(&self) -> Result<String> {
-        ensure!(!self.0.is_empty(), "empty assembly search sequence");
+        ensure!(
+            !self.instructions.is_empty(),
+            "empty assembly search sequence"
+        );
         Ok(self.atoms())
     }
 
     pub fn emission(&self) -> String {
-        if self.0.is_empty() {
+        if self.instructions.is_empty() {
             "<>".into()
         } else {
             self.atoms()
         }
     }
 
-    pub fn bytes_with_hints(
+    #[allow(clippy::too_many_arguments)]
+    pub fn bytes_with_hints_at_source(
         &self,
+        source_name: &str,
+        source_text: &str,
         explicit: Option<&str>,
         syntax_only: bool,
         require_arch: bool,
         preferred_hints: &[String],
         keep_ambiguous: bool,
+        base_address: u64,
     ) -> Result<Programs<Assembled>> {
-        if self.0.is_empty() && explicit.is_none() && !require_arch {
+        if self.instructions.is_empty() && explicit.is_none() && !require_arch {
             return Ok(Programs::One(Assembled::default()));
         }
-        Programs::compile_with_hints(
+        let result = Programs::compile_with_hints(
             explicit,
             syntax_only,
             preferred_hints,
             keep_ambiguous,
             |a: &Assembled, b| !require_arch && a.bytes == b.bytes,
             |arch| {
-                bsed_lang::assemble_instructions(arch, self.0.iter().map(String::as_str))
-                    .map(|bytes| Assembled {
-                        arch: Some(arch.to_owned()),
-                        bytes,
-                    })
-                    .map_err(anyhow::Error::msg)
+                bsed_lang::assemble_instructions_at(
+                    arch,
+                    base_address,
+                    self.instructions.iter().map(String::as_str),
+                )
+                .map(|bytes| Assembled {
+                    arch: Some(arch.to_owned()),
+                    bytes,
+                })
+                .map_err(anyhow::Error::msg)
             },
-        )
+        );
+        match result {
+            Ok(ok) => Ok(ok),
+            Err(err) => {
+                if self.instructions.is_empty() {
+                    return Err(err);
+                }
+                let (effective_source, effective_spans) =
+                    self.effective_source_and_spans(source_text);
+                if let Some(arch) = explicit {
+                    // Only upgrade into AssemblyDiagnostic if the arch itself is supported.
+                    if bsed_lang::active_backend()
+                        .is_some_and(|b| b.parse_architecture(arch).is_some())
+                    {
+                        let (idx, insn_err) = self.locate_failing_instruction(
+                            arch,
+                            base_address,
+                            &err.root_cause().to_string(),
+                        );
+                        let (start, _) = effective_spans[idx];
+                        return Err(crate::asm_diag::AssemblyDiagnostic::for_arch(
+                            source_name,
+                            effective_source,
+                            arch,
+                            &self.instructions[idx],
+                            start,
+                            insn_err,
+                        )
+                        .into());
+                    }
+                    return Err(err);
+                }
+                if let Some(no_arch) = err.downcast_ref::<NoArchMatchError>() {
+                    let supported = assembly_architectures();
+                    let headline = no_arch_headline(no_arch.diagnostics.len());
+                    if let Some((inferred, reason)) =
+                        infer_arch_for_instructions(&self.instructions, preferred_hints, supported)
+                    {
+                        let (idx, insn_err) = self.locate_failing_instruction(
+                            inferred,
+                            base_address,
+                            "invalid instruction syntax",
+                        );
+                        let (start, _) = effective_spans[idx];
+                        let mut diag = crate::asm_diag::AssemblyDiagnostic::for_arch(
+                            source_name,
+                            effective_source,
+                            inferred,
+                            &self.instructions[idx],
+                            start,
+                            insn_err,
+                        );
+                        diag.headline_override = Some(headline);
+                        diag.extra_notes.push(reason);
+                        return Err(diag.into());
+                    }
+                    let (start, _) = effective_spans[0];
+                    return Err(crate::asm_diag::AssemblyDiagnostic {
+                        source_name: source_name.to_owned(),
+                        source_text: effective_source,
+                        arch: None,
+                        failing_insn: self.instructions[0].clone(),
+                        insn_offset: start,
+                        raw_error: "not recognized by any registered architecture".to_owned(),
+                        headline_override: Some(headline),
+                        extra_notes: Vec::new(),
+                        extra_lines: summarized_no_arch_lines(&no_arch.diagnostics),
+                        extra_helps: vec![
+                            "specify a target with `--arch ARCH` (run `bsed asm --list` to see all targets)"
+                                .to_owned(),
+                        ],
+                    }
+                    .into());
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn effective_source_and_spans(&self, source_text: &str) -> (String, Vec<(usize, usize)>) {
+        if !source_text.is_empty() && self.spans.len() == self.instructions.len() {
+            return (source_text.to_owned(), self.spans.clone());
+        }
+        let mut text = String::new();
+        let mut spans = Vec::with_capacity(self.instructions.len());
+        for (i, insn) in self.instructions.iter().enumerate() {
+            if i > 0 {
+                text.push_str("; ");
+            }
+            let start = text.len();
+            text.push_str(insn);
+            spans.push((start, text.len()));
+        }
+        (text, spans)
+    }
+
+    fn locate_failing_instruction(
+        &self,
+        arch: &str,
+        base_address: u64,
+        fallback_err: &str,
+    ) -> (usize, String) {
+        let mut pc = base_address;
+        for (idx, insn) in self.instructions.iter().enumerate() {
+            match bsed_lang::assemble_instructions_at(arch, pc, [insn.as_str()]) {
+                Ok(bytes) => pc = pc.wrapping_add(bytes.len() as u64),
+                Err(err) => return (idx, err),
+            }
+        }
+        (0, fallback_err.to_owned())
     }
 }
 

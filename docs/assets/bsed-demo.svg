@@ -6,7 +6,7 @@
   <circle cx="24" cy="20" r="6" fill="#ef4444" fill-opacity="0.88"/>
   <circle cx="44" cy="20" r="6" fill="#f59e0b" fill-opacity="0.88"/>
   <circle cx="64" cy="20" r="6" fill="#22c55e" fill-opacity="0.88"/>
-  <text x="600" y="24" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5">bsed 1.0 — verified quickstart session (zero external tools)</text>
+  <text x="600" y="24" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5">bsed 1.2 — verified quickstart session (zero external tools)</text>
 
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">
     <!-- Block 1: ARM64 pipe rewrite -->

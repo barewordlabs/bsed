@@ -8,7 +8,7 @@ Binary patching tools fail catastrophically when they silently patch the wrong o
 
 ## 1. Preview by default
 
-Running `bsed patch`, `bsed run`, or `bsed apply` without `-o OUTPUT` or `-i` **never modifies any file**. It prints a concise diff (or a machine-readable replayable JSON plan with `--json` / `--patch`) and exits `0`:
+Running `bsed patch`, `bsed run`, or `bsed apply` without `-o OUTPUT` or `-i` **never modifies any file**. It prints a concise diff (or a machine-readable replayable JSON plan with `--json`; `bsed diff` also accepts `--patch`) and exits `0`:
 
 ```sh
 bsed patch app.bin --asm --arch x86_64 \
@@ -27,7 +27,7 @@ To commit the edit, either write to a new file (`-o patched.bin`), stream to std
 Before publishing any output, Bsed validates every precondition you give it:
 
 - **`--expect-bytes HEX`**: Refuses to patch if the bytes at `--at OFFSET` don't match bit-for-bit.
-- **`--expect-matches N`** (or exact match cardinality in rules): Fails if a pattern matches more or fewer sites than expected — preventing accidental multi-site corruption.
+- **`--expect N`** (or `MIN..MAX` / `MIN..` / `--all`): Fails if a pattern matches more or fewer sites than expected — preventing accidental multi-site corruption.
 - **Concurrent source-change detection**: When rewriting in place (`-i`), Bsed stages the complete output into a private temporary file in the destination directory, checks the original file's identity/lock state, preserves execute permissions, and atomically replaces the target. If another process modified the source file mid-run, publication aborts and the destination is left untouched.
 - **No-op preservation**: If an edit produces identical bytes, Bsed preserves the original inode.
 
@@ -64,7 +64,7 @@ bsed apply app.bin -f changes.json -o copy.bin
 bsed apply copy.bin -f changes.json --reverse -o restored.bin
 ```
 
-Because each JSON edit records both `before` and `after` hex slices plus `input_size` and `output_size`, `bsed apply` will refuse to apply a patch to the wrong file version — both forward and in reverse.
+Because each JSON edit records both `before` and `after` hex slices plus `input_size`, `output_size`, `input_sha256`, and `output_sha256`, `bsed apply` (including `bsed apply --checked`) will refuse to apply a patch to the wrong file version — both forward and in reverse.
 
 ---
 
@@ -74,18 +74,6 @@ Bsed streams reads and staged writes through bounded windows so peak resident me
 
 ---
 
-## 5. Raw-byte patching vs. format-aware patching
+## 5. Raw-byte patching scope
 
-Bsed operates cleanly on **raw byte streams and instruction encodings** — it intentionally does not rewrite container headers, grow Mach-O segments, update PE checksums, or re-sign binaries.
-
-When you need **format-aware structural patching**:
-- Growing or injecting Mach-O/ELF/PE sections, segments, imports, or code caves
-- Updating Mach-O load commands, chained fixups, and re-signing Apple binaries (`codesign` / ad-hoc / identity signing)
-- Program Database persistence, decompilation, MBA simplification, emulation, or live instrumentation
-
-Step up to [**Splice**](https://barewordlabs.com/get/) (free Community edition, no account required):
-
-```sh
-brew install --cask barewordlabs/tap/splice
-splice ui ./program
-```
+Bsed operates cleanly on **raw byte streams and instruction encodings** — while it can read ELF, Mach-O (including universal/fat binaries), and PE headers, sections (`--section`), VMAs, and symbol tables read-only, it intentionally does not rewrite container headers, grow Mach-O segments, update PE checksums, or re-sign binaries. Use a format-aware linker or code-signing tool after patching if your edit requires structural header changes or a renewed signature.

@@ -235,7 +235,10 @@ impl BsedEngine {
             request.width_policy,
             self.inner.limits,
             |_, offset| {
-                let address = base.checked_add(offset).ok_or(BsedError::Range)?;
+                let address = base
+                    .checked_add(request.region.layout.origin)
+                    .and_then(|v| v.checked_add(offset))
+                    .ok_or(BsedError::Range)?;
                 program
                     .emit(&digest, address, resolver)
                     .map(|emission| emission.bytes)

@@ -1,4 +1,4 @@
-//! Vendored mkasm template-only ebc instruction codec.
+//! Vendored template-only ebc instruction codec.
 #![forbid(unsafe_code)]
 #![allow(dead_code, unused_imports, clippy::all, clippy::pedantic)]
 
