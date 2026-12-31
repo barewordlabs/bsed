@@ -90,10 +90,33 @@ pub(super) fn session_error(error: BsedSyntaxDiagnostic) -> BsedError {
             configured: error.configured.unwrap_or(0),
             required: error.required.unwrap_or(u64::MAX),
         },
-        _ => BsedError::Syntax(SyntaxError::Token {
-            token: error.actual.unwrap_or_else(|| "<source>".into()),
-            message: error.message,
-        }),
+        _ => {
+            if let Some(rest) = error.message.strip_prefix("invalid assembly atom `")
+                && let Some((atom, inner_msg)) = rest.split_once("`: ")
+            {
+                return BsedError::Syntax(SyntaxError::Assembly(Box::new(AssemblySyntaxError {
+                    atom: atom.to_owned(),
+                    architecture: None,
+                    expected: None,
+                    actual: None,
+                    message: inner_msg.to_owned(),
+                    location: None,
+                    classes: Vec::new(),
+                })));
+            }
+            if let Some(rest) = error.message.strip_prefix("invalid Bsed token `")
+                && let Some((inner_token, inner_msg)) = rest.split_once("`: ")
+            {
+                return BsedError::Syntax(SyntaxError::Token {
+                    token: error.actual.unwrap_or_else(|| inner_token.to_owned()),
+                    message: inner_msg.to_owned(),
+                });
+            }
+            BsedError::Syntax(SyntaxError::Token {
+                token: error.actual.unwrap_or_else(|| "<source>".into()),
+                message: error.message,
+            })
+        }
     }
 }
 #[allow(clippy::too_many_arguments)]

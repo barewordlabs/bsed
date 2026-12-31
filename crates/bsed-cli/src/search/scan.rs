@@ -1,9 +1,10 @@
 use std::{cmp::Reverse, collections::BinaryHeap, io::Read, ops::Range, path::Path};
 
 use anyhow::{Context, Result};
-use bsed_lang::{Candidate, Capture, CompiledPattern, MatchRequest};
+use bsed_lang::{Candidate, Capture, CompiledPattern, MatchRequest, MatchVisit};
 use regex::bytes::{Captures, Regex, RegexBuilder};
 use serde_json::{Value, json};
+use std::io::Write;
 
 use super::{OutputError, Report, fixed::Fixed};
 use crate::{
@@ -27,11 +28,17 @@ impl Matcher {
     }
 
     pub fn compile(
-        host: &Host,
+        host: &mut Option<Host>,
         args: &Search,
         hints: &[String],
         source: SearchInput,
     ) -> Result<Self> {
+        fn get_host<'a>(host: &'a mut Option<Host>, args: &Search) -> Result<&'a Host> {
+            if host.is_none() {
+                *host = Some(Host::new(&args.language)?);
+            }
+            Ok(host.as_ref().unwrap())
+        }
         let source = match source {
             SearchInput::Default(s) if args.regex => SearchInput::Regex(s),
             SearchInput::Default(s) if args.fixed_strings => SearchInput::Literal(s),
@@ -40,18 +47,22 @@ impl Matcher {
         };
         let expression = match source {
             SearchInput::Default(text) if args.asm => {
-                return Ok(Self::Assembly(Box::new(host.assembly_pattern_with_hints(
-                    language::inline(text)?,
-                    args.code_start.is_some(),
-                    hints,
-                )?)));
+                return Ok(Self::Assembly(Box::new(
+                    get_host(host, args)?.assembly_pattern_with_hints(
+                        language::inline(text)?,
+                        args.code_start.is_some(),
+                        hints,
+                    )?,
+                )));
             }
             SearchInput::File(path) if args.asm => {
-                return Ok(Self::Assembly(Box::new(host.assembly_pattern_with_hints(
-                    language::source_file(&path)?,
-                    args.code_start.is_some(),
-                    hints,
-                )?)));
+                return Ok(Self::Assembly(Box::new(
+                    get_host(host, args)?.assembly_pattern_with_hints(
+                        language::source_file(&path)?,
+                        args.code_start.is_some(),
+                        hints,
+                    )?,
+                )));
             }
             SearchInput::File(path) if args.fixed_strings => {
                 let source = language::source_file(&path)?;
@@ -83,7 +94,7 @@ impl Matcher {
             }
             SearchInput::File(path) => {
                 return Ok(Self::Bsed(Box::new(
-                    host.pattern(language::source_file(&path)?)?,
+                    get_host(host, args)?.pattern(language::source_file(&path)?)?,
                 )));
             }
             SearchInput::Literal(text) => {
@@ -101,7 +112,9 @@ impl Matcher {
                 ));
             }
             SearchInput::Structural(text) => {
-                return Ok(Self::Bsed(Box::new(host.pattern(language::inline(text)?)?)));
+                return Ok(Self::Bsed(Box::new(
+                    get_host(host, args)?.pattern(language::inline(text)?)?,
+                )));
             }
             SearchInput::Default(text) => text,
         };
@@ -117,7 +130,7 @@ impl Matcher {
         } else {
             expression
         };
-        let compiled = host.pattern(language::inline(source)?)?;
+        let compiled = get_host(host, args)?.pattern(language::inline(source)?)?;
         if shorthand
             && let bsed_lang::syntax::Atom::Bytes(atoms) = &compiled.ast().alternatives[0][0].atom
         {
@@ -131,6 +144,7 @@ enum Details<'a> {
     Bytes,
     Regex(&'a Regex, Captures<'a>),
     Native(Candidate, u64),
+    Visit(&'a MatchVisit<'a>, u64),
 }
 
 pub(super) struct Hit<'a> {
@@ -151,6 +165,7 @@ impl Hit<'_> {
                 .ok()
                 .map_or_else(|| caps.name(name), |i| caps.get(i))
                 .map(|m| m.range()),
+            Details::Visit(visit, _) => visit.capture_range(name),
             Details::Native(candidate, _) => {
                 let mut fields = candidate.captures();
                 let mut result: Option<&Capture> = None;
@@ -165,14 +180,116 @@ impl Hit<'_> {
         }
     }
 
-    pub fn captures(&self, origin: u64) -> Value {
+    pub fn write_captures_json(
+        &self,
+        origin: u64,
+        asm_text_buf: &mut String,
+        out: &mut dyn Write,
+    ) -> std::io::Result<()> {
         match &self.details {
-            Details::Bytes => json!({}),
-            Details::Native(candidate, base) => super::capture_values(candidate.captures(), *base),
-            Details::Regex(regex, caps) => Value::Object(regex.capture_names().flatten().filter_map(|name| {
-                let m = caps.name(name)?;
-                Some((name.into(), json!({"offset": origin + m.start() as u64, "length": m.len(), "hex": hex::encode(m.as_bytes())})))
-            }).collect()),
+            Details::Bytes => out.write_all(b"{}"),
+            Details::Visit(visit, base) => {
+                if visit.has_nested_captures() {
+                    let materialized = visit.materialize_captures().unwrap_or_default();
+                    return write!(out, "{}", super::capture_values(&materialized, *base));
+                }
+                out.write_all(b"{")?;
+                let mut first = true;
+                let mut write_err: Option<std::io::Error> = None;
+                visit.for_each_capture(|cap| {
+                    if write_err.is_some() {
+                        return;
+                    }
+                    let res = (|| -> std::io::Result<()> {
+                        if !first {
+                            out.write_all(b",")?;
+                        }
+                        first = false;
+                        super::write_json_str(out, cap.name())?;
+                        out.write_all(b":{")?;
+                        let mut need_comma = false;
+                        if cap.write_assembly_text(asm_text_buf) {
+                            out.write_all(b"\"assembly_text\":")?;
+                            super::write_json_str(out, asm_text_buf)?;
+                            need_comma = true;
+                        }
+                        if let Some(kind) = cap.assembly_type() {
+                            if need_comma {
+                                out.write_all(b",")?;
+                            }
+                            out.write_all(b"\"assembly_type\":")?;
+                            super::write_json_str(out, kind)?;
+                            need_comma = true;
+                        }
+                        if let Some(count) = cap.count() {
+                            if need_comma {
+                                out.write_all(b",")?;
+                            }
+                            write!(out, "\"count\":{count}")?;
+                            need_comma = true;
+                        }
+                        if need_comma {
+                            out.write_all(b",")?;
+                        }
+                        out.write_all(b"\"hex\":\"")?;
+                        super::write_hex(out, cap.bytes())?;
+                        out.write_all(b"\"")?;
+                        write!(
+                            out,
+                            ",\"length\":{},\"offset\":{}",
+                            cap.bytes().len(),
+                            base + cap.range().start as u64
+                        )?;
+                        if let Some(target) = cap.signed_file_target() {
+                            if let Ok(v) = i64::try_from(target) {
+                                write!(out, ",\"target\":{v}")?;
+                            } else if let Ok(v) = u64::try_from(target) {
+                                write!(out, ",\"target\":{v}")?;
+                            } else {
+                                write!(out, ",\"target\":\"{target}\"")?;
+                            }
+                        }
+                        if let Some(number) = cap.value() {
+                            write!(out, ",\"value\":\"{number}\"")?;
+                        }
+                        out.write_all(b"}")
+                    })();
+                    if let Err(err) = res {
+                        write_err = Some(err);
+                    }
+                });
+                if let Some(err) = write_err {
+                    return Err(err);
+                }
+                out.write_all(b"}")
+            }
+            Details::Native(candidate, base) => {
+                write!(
+                    out,
+                    "{}",
+                    super::capture_values(candidate.captures(), *base)
+                )
+            }
+            Details::Regex(regex, caps) => {
+                let obj = Value::Object(
+                    regex
+                        .capture_names()
+                        .flatten()
+                        .filter_map(|name| {
+                            let m = caps.name(name)?;
+                            Some((
+                                name.into(),
+                                json!({
+                                    "offset": origin + m.start() as u64,
+                                    "length": m.len(),
+                                    "hex": hex::encode(m.as_bytes()),
+                                }),
+                            ))
+                        })
+                        .collect(),
+                );
+                write!(out, "{obj}")
+            }
         }
     }
 }
@@ -262,7 +379,7 @@ fn native_hits<'a>(host: &'a Host, request: MatchRequest, size: u32, base: u64) 
 }
 
 pub(super) fn scan(
-    host: &Host,
+    host: Option<&Host>,
     matchers: &[Matcher],
     path: &Path,
     report: &mut Report<'_>,
@@ -271,16 +388,41 @@ pub(super) fn scan(
         return Ok(());
     }
     let args = report.args;
-    let (effective_offset, effective_length, section_arch) = if let Some(sec_name) = &args.section {
-        let sec = crate::container::resolve_section_for_arch(
-            path,
-            sec_name,
-            args.language.arch.as_deref(),
-        )?;
-        (sec.offset, Some(sec.size), sec.arch)
-    } else {
-        (args.offset, args.length, None)
-    };
+    let (effective_offset, effective_length, section_arch, prepared) =
+        if let Some(sec_name) = &args.section {
+            let prepared = files::prepare_seekable(path)?;
+            let sec = crate::container::resolve_section_input(
+                &prepared,
+                path,
+                sec_name,
+                args.language.arch.as_deref(),
+            )?;
+            let (abs_offset, eff_len, eff_vma) =
+                crate::container::apply_section_range(&sec, args.offset, args.length)?;
+            report.vma_delta = eff_vma.wrapping_sub(abs_offset);
+            report.has_vma_delta = true;
+            (abs_offset, Some(eff_len), sec.arch, Some(prepared))
+        } else if let Some(sym_name) = &args.symbol {
+            let prepared = files::prepare_seekable(path)?;
+            let sym = crate::container::resolve_symbol_input(
+                &prepared,
+                path,
+                sym_name,
+                args.language.arch.as_deref(),
+            )?;
+            let eff_len = match (args.length, sym.size) {
+                (Some(req), Some(sz)) => Some(req.min(sz)),
+                (Some(req), None) => Some(req),
+                (None, Some(sz)) => Some(sz),
+                (None, None) => None,
+            };
+            report.vma_delta = sym.vma.wrapping_sub(sym.file_offset);
+            report.has_vma_delta = true;
+            (sym.file_offset, eff_len, sym.arch, Some(prepared))
+        } else {
+            (args.offset, args.length, None, None)
+        };
+    let need_vma = args.disasm || args.vma;
     if args.disasm {
         report.disasm_arch = args
             .language
@@ -298,12 +440,6 @@ pub(super) fn scan(
             });
     }
     if matchers.iter().all(|m| matches!(m, Matcher::Fixed(_))) {
-        if args.disasm && report.disasm_arch.is_none() {
-            let hints = header::probe_file_hints(path, Some(effective_offset), effective_length);
-            if hints.len() == 1 {
-                report.disasm_arch = Some(hints[0].clone());
-            }
-        }
         let needles = matchers
             .iter()
             .filter_map(|m| match m {
@@ -311,19 +447,111 @@ pub(super) fn scan(
                 _ => None,
             })
             .collect::<Vec<_>>();
-        return stream_fixed(
-            &mut files::reader(path, effective_offset, effective_length)?,
-            effective_offset,
-            &needles,
-            report,
-        );
+        let requested_end =
+            effective_length.map_or(u64::MAX, |len| effective_offset.saturating_add(len));
+        if need_vma {
+            if let Some(prepared) = &prepared {
+                if !report.has_vma_delta && report.vma_map.is_none() {
+                    report.vma_map = crate::container::load_vma_map_input(prepared);
+                }
+                if args.disasm
+                    && report.disasm_arch.is_none()
+                    && let Ok(mut rr) = prepared.region_reader()
+                {
+                    let range = effective_offset.min(prepared.len)..requested_end.min(prepared.len);
+                    if let Ok(hints) = header::probe_range(&mut rr, prepared.len, &range) {
+                        let names = hints.names(range);
+                        if names.len() == 1 {
+                            report.disasm_arch = Some(names[0].clone());
+                        }
+                    }
+                }
+                let mut reader = prepared.reader(effective_offset, effective_length)?;
+                return stream_fixed(&mut reader, effective_offset, &needles, report);
+            }
+            if files::stdin_path(path) {
+                let mut input = WindowInput::open(path, effective_offset..requested_end)?;
+                if let Some(view) = input.try_prepared_view() {
+                    if !report.has_vma_delta && report.vma_map.is_none() {
+                        report.vma_map = crate::container::load_vma_map_input(&view);
+                    }
+                    if args.disasm
+                        && report.disasm_arch.is_none()
+                        && let Ok(mut rr) = view.region_reader()
+                    {
+                        let range = effective_offset.min(view.len)..requested_end.min(view.len);
+                        if let Ok(hints) = header::probe_range(&mut rr, view.len, &range) {
+                            let names = hints.names(range);
+                            if names.len() == 1 {
+                                report.disasm_arch = Some(names[0].clone());
+                            }
+                        }
+                    }
+                } else {
+                    let (prefix, complete) =
+                        input.peek_pipe_prefix(crate::input::PIPE_HEADER_PREFIX_BYTES)?;
+                    if !report.has_vma_delta && report.vma_map.is_none() {
+                        report.vma_map = crate::container::load_vma_map_prefix(prefix, complete);
+                    }
+                    if args.disasm && report.disasm_arch.is_none() {
+                        let size = complete.then_some(prefix.len() as u64);
+                        let mut cursor = std::io::Cursor::new(prefix);
+                        if let Ok(hints) = header::probe(&mut cursor, size, true) {
+                            let end = requested_end.min(size.unwrap_or(u64::MAX));
+                            let names = hints.names(effective_offset..end);
+                            if names.len() == 1 {
+                                report.disasm_arch = Some(names[0].clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(map) = report.vma_map.as_mut()
+                    && map.has_pending_slices()
+                {
+                    input.advance_to_window_observing(|off, chunk| {
+                        map.ingest_stream_bytes(off, chunk);
+                    })?;
+                }
+                let mut reader = input.into_window_reader(requested_end)?;
+                return stream_fixed(&mut reader, effective_offset, &needles, report);
+            }
+            if !report.has_vma_delta && report.vma_map.is_none() {
+                report.vma_map = crate::container::load_vma_map_file(path);
+            }
+            if args.disasm && report.disasm_arch.is_none() {
+                let hints =
+                    header::probe_file_hints(path, Some(effective_offset), effective_length);
+                if hints.len() == 1 {
+                    report.disasm_arch = Some(hints[0].clone());
+                }
+            }
+        }
+        let mut reader = if let Some(prepared) = &prepared {
+            prepared.reader(effective_offset, effective_length)?
+        } else {
+            files::reader(path, effective_offset, effective_length)?
+        };
+        return stream_fixed(&mut reader, effective_offset, &needles, report);
     }
     let base = args
         .code_start
         .map_or(effective_offset, |at| at.min(effective_offset));
     let requested_end =
         effective_length.map_or(u64::MAX, |len| effective_offset.saturating_add(len));
-    let mut input = WindowInput::open(path, base..requested_end)?;
+    let mut input = if let Some(prepared) = &prepared {
+        prepared.window_input(base..requested_end)?
+    } else {
+        WindowInput::open(path, base..requested_end)?
+    };
+    if need_vma && !report.has_vma_delta && report.vma_map.is_none() {
+        if let Some(view) = input.try_prepared_view() {
+            report.vma_map = crate::container::load_vma_map_input(&view);
+        } else if input.length().is_none() {
+            let (prefix, complete) =
+                input.peek_pipe_prefix(crate::input::PIPE_HEADER_PREFIX_BYTES)?;
+            report.vma_map = crate::container::load_vma_map_prefix(prefix, complete);
+        }
+    }
     let size = input.length();
     if size.is_some_and(|n| effective_offset > n) {
         return Ok(());
@@ -368,27 +596,40 @@ pub(super) fn scan(
             })
             .or_else(|| (names_for_disasm.len() == 1).then(|| names_for_disasm[0].clone()));
     }
-    const STREAM_THRESHOLD: u64 = 16 * 1024 * 1024;
+    const STREAM_THRESHOLD: u64 = 2 * 1024 * 1024;
     if args.code_start.is_none()
         && let Some(total_size) = size
         && let Some(names) = resolved_names.as_deref()
         && let range_end = requested_end.min(total_size)
-        && range_end.saturating_sub(effective_offset) > STREAM_THRESHOLD
+        && range_end.saturating_sub(effective_offset) >= STREAM_THRESHOLD
         && let Some(max_width) = bounded_matchers_max_width(matchers, names)?
     {
         return stream_bounded_native(
-            host,
+            host.context("missing language host for native matcher")?,
             matchers,
             names,
             path,
+            prepared.as_ref(),
             effective_offset..range_end,
             max_width,
             report,
         );
     }
+    if let Some(map) = report.vma_map.as_mut()
+        && map.has_pending_slices()
+    {
+        input.advance_to_window_observing(|off, chunk| {
+            map.ingest_stream_bytes(off, chunk);
+        })?;
+    }
     let Some(mut bytes) = input.read_window(requested_end)? else {
         return Ok(());
     };
+    if let Some(map) = report.vma_map.as_mut()
+        && map.has_pending_slices()
+    {
+        map.ingest_stream_bytes(base, &bytes);
+    }
     let start = effective_offset - base;
     if start > bytes.len() as u64 {
         return Ok(());
@@ -396,6 +637,7 @@ pub(super) fn scan(
     let (_, end) = files::checked_range(bytes.len() as u64, Some(start), effective_length)?;
     let native = matchers.iter().any(Matcher::is_native);
     let region = if native {
+        let host = host.context("missing language host for native matcher")?;
         let input = host.engine.snapshot(std::mem::take(&mut bytes))?;
         Some(host.engine.file_region(&input, start, end, base)?)
     } else {
@@ -424,6 +666,75 @@ pub(super) fn scan(
             })
             .or_else(|| (names.len() == 1).then(|| names[0].clone()));
     }
+    if let [matcher] = matchers
+        && matcher.is_native()
+    {
+        let host = host.context("missing language host for native matcher")?;
+        let mut selected_region = region.as_ref().unwrap().clone();
+        let pattern = match matcher {
+            Matcher::Assembly(programs) => {
+                let pattern = programs.select(&names)?;
+                if let Some(anchor) = args.code_start {
+                    selected_region = selected_region.with_instruction_boundaries(
+                        pattern
+                            .schema()
+                            .assembly_arch()
+                            .context("missing assembly architecture")?,
+                        anchor - base,
+                    )?;
+                }
+                pattern
+            }
+            Matcher::Bsed(pattern) => pattern.as_ref(),
+            _ => unreachable!(),
+        };
+        let req = MatchRequest::new(
+            pattern.clone(),
+            selected_region,
+            host.engine.cardinality(0, None)?,
+            host.bindings.pattern_values()?,
+        )?;
+        let mut output_err: Option<anyhow::Error> = None;
+        if !args.captures && !args.json && args.select.is_none() {
+            host.engine.visit_match_spans(&req, |span| {
+                let hit = Hit {
+                    span,
+                    details: Details::Bytes,
+                };
+                match report
+                    .hit(0, effective_offset, data, hit)
+                    .context(OutputError)
+                {
+                    Ok(keep_going) => Ok(keep_going),
+                    Err(err) => {
+                        output_err = Some(err);
+                        Ok(false)
+                    }
+                }
+            })?;
+        } else {
+            host.engine.visit_matches(&req, |visit| {
+                let hit = Hit {
+                    span: visit.range(),
+                    details: Details::Visit(&visit, base),
+                };
+                match report
+                    .hit(0, effective_offset, data, hit)
+                    .context(OutputError)
+                {
+                    Ok(keep_going) => Ok(keep_going),
+                    Err(err) => {
+                        output_err = Some(err);
+                        Ok(false)
+                    }
+                }
+            })?;
+        }
+        if let Some(err) = output_err {
+            return Err(err);
+        }
+        return Ok(());
+    }
     for matcher in matchers {
         sources.push(match matcher {
             Matcher::Fixed(f) => fixed_hits(
@@ -443,6 +754,7 @@ pub(super) fn scan(
                 })
             })),
             Matcher::Assembly(_) | Matcher::Bsed(_) => {
+                let host = host.context("missing language host for native matcher")?;
                 let mut selected_region = region.as_ref().unwrap().clone();
                 let pattern = match matcher {
                     Matcher::Assembly(programs) => {
@@ -467,7 +779,7 @@ pub(super) fn scan(
                     host.engine.cardinality(0, None)?,
                     host.bindings.pattern_values()?,
                 )?;
-                native_hits(host, req, report.limit().min(256) as u32, base)
+                native_hits(host, req, report.limit().min(4096) as u32, base)
             }
         });
     }
@@ -493,9 +805,18 @@ fn stream_fixed(
     let mut block = [0u8; 64 * 1024];
     let mut window = Vec::new();
     let mut origin = start_offset;
+    let mut stream_pos = start_offset;
     let mut next = 0usize;
     loop {
         let n = input.read(&mut block)?;
+        if n > 0 {
+            if let Some(map) = report.vma_map.as_mut()
+                && map.has_pending_slices()
+            {
+                map.ingest_stream_bytes(stream_pos, &block[..n]);
+            }
+            stream_pos = stream_pos.saturating_add(n as u64);
+        }
         window.extend_from_slice(&block[..n]);
         let reserve = if n == 0 {
             min_width
@@ -508,21 +829,42 @@ fn stream_fixed(
             let end = window.len().min(last.saturating_add(max_width));
             let candidates = &window[next..end];
             let lower = folded.then(|| candidates.to_ascii_lowercase());
-            let sources = needles
-                .iter()
-                .map(|f| {
-                    let data = if f.fold {
-                        lower.as_deref().unwrap()
-                    } else {
-                        candidates
+            if let [only] = needles {
+                let data = if only.fold {
+                    lower.as_deref().unwrap()
+                } else {
+                    candidates
+                };
+                let limit_end = data.len().min((last - next).saturating_add(only.width));
+                let mut pos = 0usize;
+                while let Some(rel) = data.get(pos..limit_end).and_then(|s| only.find(s)) {
+                    let offset = pos + rel;
+                    pos = offset + 1;
+                    let hit = Hit {
+                        span: next + offset..next + offset + only.width,
+                        details: Details::Bytes,
                     };
-                    fixed_hits(f, data, 0, last - next)
-                })
-                .collect();
-            merge(sources, |id, mut hit| {
-                hit.span = next + hit.span.start..next + hit.span.end;
-                report.hit(id, origin, &window, hit).context(OutputError)
-            })?;
+                    if !report.hit(0, origin, &window, hit).context(OutputError)? {
+                        break;
+                    }
+                }
+            } else {
+                let sources = needles
+                    .iter()
+                    .map(|f| {
+                        let data = if f.fold {
+                            lower.as_deref().unwrap()
+                        } else {
+                            candidates
+                        };
+                        fixed_hits(f, data, 0, last - next)
+                    })
+                    .collect();
+                merge(sources, |id, mut hit| {
+                    hit.span = next + hit.span.start..next + hit.span.end;
+                    report.hit(id, origin, &window, hit).context(OutputError)
+                })?;
+            }
             if report.count == report.limit() {
                 break;
             }
@@ -564,7 +906,12 @@ fn bounded_pattern_max_width(pattern: &bsed_lang::syntax::Pattern) -> Option<usi
                         value.encode_utf16().count() * 2
                     }
                 },
-                Atom::Assembly { .. } => 64,
+                Atom::Assembly { architecture, .. } => {
+                    if matches!(architecture.as_str(), "wasm32" | "wasm64") {
+                        return None;
+                    }
+                    64
+                }
                 Atom::Group(inner) => bounded_pattern_max_width(inner)?,
                 Atom::AnchorStart
                 | Atom::AnchorEnd
@@ -615,13 +962,23 @@ fn stream_bounded_native(
     matchers: &[Matcher],
     names: &[String],
     path: &Path,
+    prepared: Option<&files::PreparedInput>,
     range: Range<u64>,
     max_width: usize,
     report: &mut Report<'_>,
 ) -> Result<()> {
-    const CHUNK_LEN: u64 = 8 * 1024 * 1024;
+    const CHUNK_LEN: u64 = 2 * 1024 * 1024;
     let (before_ctx, after_ctx) = report.context();
-    let (file, origin, _) = files::open_input(path)?;
+    let (file, origin) = if let Some(prepared) = prepared {
+        (prepared.file.try_clone()?, prepared.origin)
+    } else {
+        let (f, o, _) = files::open_input(path)?;
+        (f, o)
+    };
+    let budgets: Vec<bsed_lang::ScanBudget> = (0..matchers.len())
+        .map(|_| bsed_lang::ScanBudget::new())
+        .collect();
+    let mut reusable_buf: Vec<u8> = Vec::new();
     let mut pos = range.start;
     while pos < range.end {
         let chunk_end = pos.saturating_add(CHUNK_LEN).min(range.end);
@@ -630,59 +987,127 @@ fn stream_bounded_native(
             .saturating_add(max_width.saturating_add(after_ctx) as u64)
             .min(range.end);
         let read_len = usize::try_from(read_end - read_start)?;
-        let mut buf = vec![0u8; read_len];
-        crate::platform::io::read_exact_at(&file, origin + read_start, &mut buf)?;
+        reusable_buf.resize(read_len, 0);
+        crate::platform::io::read_exact_at(&file, origin + read_start, &mut reusable_buf)?;
 
         let active_start = (pos - read_start) as usize;
         let active_end = (chunk_end - read_start) as usize;
-        let snap = host.engine.snapshot(buf)?;
-        let region = host
-            .engine
-            .file_region(&snap, 0, read_len as u64, read_start)?;
-        let data = region.snapshot().bytes();
-        let lower = matchers
-            .iter()
-            .any(|m| matches!(m, Matcher::Fixed(f) if f.fold))
-            .then(|| data.to_ascii_lowercase());
-        let mut sources: Vec<Hits<'_>> = Vec::with_capacity(matchers.len());
-        for matcher in matchers {
-            sources.push(match matcher {
-                Matcher::Fixed(f) => fixed_hits(
-                    f,
-                    if f.fold {
-                        lower.as_deref().unwrap()
-                    } else {
-                        data
-                    },
-                    active_start,
-                    active_end,
-                ),
-                Matcher::Assembly(_) | Matcher::Bsed(_) => {
-                    let pattern = match matcher {
-                        Matcher::Assembly(programs) => programs.select(names)?,
-                        Matcher::Bsed(pattern) => pattern.as_ref(),
-                        _ => unreachable!(),
-                    };
-                    let req = MatchRequest::new(
-                        pattern.clone(),
-                        region.clone(),
-                        host.engine.cardinality(0, None)?,
-                        host.bindings.pattern_values()?,
-                    )?;
-                    native_hits(host, req, report.limit().min(256) as u32, read_start)
+        let snap = host.engine.snapshot(std::mem::take(&mut reusable_buf))?;
+        {
+            let region = host
+                .engine
+                .file_region(&snap, 0, read_len as u64, read_start)?
+                .with_region_origin(range.start)?;
+            let data = region.snapshot().bytes();
+            if let [matcher] = matchers
+                && matcher.is_native()
+            {
+                let pattern = match matcher {
+                    Matcher::Assembly(programs) => programs.select(names)?,
+                    Matcher::Bsed(pattern) => pattern.as_ref(),
+                    _ => unreachable!(),
+                };
+                let req = MatchRequest::new(
+                    pattern.clone(),
+                    region.clone(),
+                    host.engine.cardinality(0, None)?,
+                    host.bindings.pattern_values()?,
+                )?
+                .with_budget(budgets[0].clone());
+                let mut output_err: Option<anyhow::Error> = None;
+                if !report.args.captures && !report.args.json && report.args.select.is_none() {
+                    host.engine.visit_match_spans(&req, |span| {
+                        if span.start < active_start {
+                            return Ok(true);
+                        }
+                        if span.start >= active_end {
+                            return Ok(false);
+                        }
+                        let hit = Hit {
+                            span,
+                            details: Details::Bytes,
+                        };
+                        match report.hit(0, read_start, data, hit).context(OutputError) {
+                            Ok(keep_going) => Ok(keep_going),
+                            Err(err) => {
+                                output_err = Some(err);
+                                Ok(false)
+                            }
+                        }
+                    })?;
+                } else {
+                    host.engine.visit_matches(&req, |visit| {
+                        let span = visit.range();
+                        if span.start < active_start {
+                            return Ok(true);
+                        }
+                        if span.start >= active_end {
+                            return Ok(false);
+                        }
+                        let hit = Hit {
+                            span,
+                            details: Details::Visit(&visit, read_start),
+                        };
+                        match report.hit(0, read_start, data, hit).context(OutputError) {
+                            Ok(keep_going) => Ok(keep_going),
+                            Err(err) => {
+                                output_err = Some(err);
+                                Ok(false)
+                            }
+                        }
+                    })?;
                 }
-                Matcher::Regex(_) => unreachable!(),
-            });
+                if let Some(err) = output_err {
+                    return Err(err);
+                }
+            } else {
+                let lower = matchers
+                    .iter()
+                    .any(|m| matches!(m, Matcher::Fixed(f) if f.fold))
+                    .then(|| data.to_ascii_lowercase());
+                let mut sources: Vec<Hits<'_>> = Vec::with_capacity(matchers.len());
+                for (idx, matcher) in matchers.iter().enumerate() {
+                    sources.push(match matcher {
+                        Matcher::Fixed(f) => fixed_hits(
+                            f,
+                            if f.fold {
+                                lower.as_deref().unwrap()
+                            } else {
+                                data
+                            },
+                            active_start,
+                            active_end,
+                        ),
+                        Matcher::Assembly(_) | Matcher::Bsed(_) => {
+                            let pattern = match matcher {
+                                Matcher::Assembly(programs) => programs.select(names)?,
+                                Matcher::Bsed(pattern) => pattern.as_ref(),
+                                _ => unreachable!(),
+                            };
+                            let req = MatchRequest::new(
+                                pattern.clone(),
+                                region.clone(),
+                                host.engine.cardinality(0, None)?,
+                                host.bindings.pattern_values()?,
+                            )?
+                            .with_budget(budgets[idx].clone());
+                            native_hits(host, req, report.limit().min(4096) as u32, read_start)
+                        }
+                        Matcher::Regex(_) => unreachable!(),
+                    });
+                }
+                merge(sources, |id, hit| {
+                    if hit.span.start < active_start {
+                        return Ok(true);
+                    }
+                    if hit.span.start >= active_end {
+                        return Ok(false);
+                    }
+                    report.hit(id, read_start, data, hit).context(OutputError)
+                })?;
+            }
         }
-        merge(sources, |id, hit| {
-            if hit.span.start < active_start {
-                return Ok(true);
-            }
-            if hit.span.start >= active_end {
-                return Ok(false);
-            }
-            report.hit(id, read_start, data, hit).context(OutputError)
-        })?;
+        reusable_buf = snap.try_into_bytes().unwrap_or_default();
         if report.count == report.limit() {
             break;
         }

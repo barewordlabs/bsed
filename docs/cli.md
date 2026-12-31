@@ -1,6 +1,6 @@
 # `bsed` on the command line
 
-> **Docs:** [README](../README.md) · **CLI Reference** · [Assembly Guide](assembly.md) · [Pattern Language](language.md) · [Patching & Safety](patching-and-safety.md)
+> **Docs:** [README](../README.md) · **CLI Reference** · [Assembly Guide](assembly.md) · [Pattern Language](language.md) · [Patching & Safety](patching-and-safety.md) · [Verification](verification.md)
 
 `bsed` searches, inspects, and patches binary files using byte offsets, hex
 masks, strings, byte regexes, typed structural patterns, and multi-ISA assembly
@@ -73,8 +73,7 @@ select stdin explicitly. Explicitly named FIFOs and shell process substitutions 
 is the current directory.
 
 Offsets are absolute file bytes. `-s OFFSET` and `--length N` restrict the
-search range, or pass `--section NAME` to target a named ELF, Mach-O, or PE
-section (such as `.text`, `.rodata`, or `__TEXT,__text`) read-only. Numbers accept decimal and `0x` hex. `-C N` shows context on
+search range, or pass `--section NAME` (ELF, Mach-O, PE, or WebAssembly `code`/`data`/`custom:...`) or `--symbol NAME` to target a named section or function read-only. Pass `--vma` to display resolved virtual memory addresses (and include `"vma"` in `--json`). Numbers accept decimal and `0x` hex. `-C N` shows context on
 either side inside that range. `-c` counts per file, `-l` lists matching paths,
 `-l0` produces NUL-delimited paths, `-q` stops at the first match, and `-m N`
 limits the combined results per file. `-B N` and `-A N` override the before
@@ -128,21 +127,35 @@ printf '21040091' | bsed undump -p | \
 bsed asm 'add x1, x1, #1; ret'
 bsed asm --arch x86_64 --at 0x1000 'jmp 0x1010'
 bsed asm --list                                  # List all active targets by family (or --json)
+bsed asm --classes --arch arm64                  # List operand classes & examples for $name:class
+bsed asm --classes --arch arm64 'add $r:gpr64, $r, #1'  # Inspect template holes & numeric domains
 
-# Disassemble an ELF/Mach-O/PE section (including universal Mach-O slices) or raw byte range.
+# Inspect container sections, symbols, imports, exports, and extract strings.
+bsed info app --all                              # ELF, Mach-O (incl. universal), PE, and Wasm
+bsed strings firmware.bin --encoding both --vma  # Streaming ASCII + UTF-16LE extractor
+
+# Disassemble a section, symbol, VMA, or raw byte range (with symbol labels & LC_DATA_IN_CODE).
 bsed disasm --section .text -n 16 app
-bsed disasm --section .text --arch x86_64 -n 16 /bin/ls
-bsed asm --raw 'nop; ret' | bsed disasm --arch x86_64
+bsed disasm --symbol main app
+bsed disasm --vma 0x100000700 -n 20 /bin/ls
+bsed disasm --section code module.wasm
+bsed asm --arch x86_64 --raw 'nop; ret' | bsed disasm --arch x86_64
 ~~~
 
 `bsed asm` assembles concrete instructions to compact hex (default), `--spaced`
 hex, `--json`, or `--raw` bytes, using `--base` / `--at` for PC-relative
-encodings, or lists every registered target profile grouped by family with
-`bsed asm --list` (and `--list --json`). `bsed disasm` decodes instructions from
-a file, `--section NAME`, or `-s`/`-l` byte range (inferring the architecture
-and section VMA automatically for ELF, Mach-O — including universal Mach-O
-slices selected via `--arch` — and PE binaries, and emitting `.byte 0x..` to
-resynchronize across embedded data).
+encodings, lists every registered target profile grouped by family with
+`bsed asm --list`, and explores operand classes or compiled template hole domains
+with `bsed asm --classes --arch ARCH [TEMPLATE]`. `bsed disasm` decodes instructions
+from a file, `--section NAME`, `--symbol NAME`, `--vma ADDRESS`, or `-s`/`-l`
+byte range — automatically rendering `<symbol>:` labels and `; <target>` call/branch
+annotations (disable with `--no-symbols`), honoring Mach-O `LC_DATA_IN_CODE` jump
+tables, supporting WebAssembly `--section code`, streaming in bounded memory, and
+emitting `.byte 0x..` to resynchronize across embedded data. `bsed dump` likewise
+supports `--section`, `--vma`, and `--symbol`. When `--section NAME` is combined with `-s`/`--offset` or `--length` (`-l` on
+`dump`, `disasm`, `patch`, and `run`; long-only `--length` on `search` and
+`extract`, where `-l` is `--files-with-matches`), `-s` is section-relative and
+`--length` is clamped to the section bounds.
 
 Architecture belongs to the instruction sequence. An explicit `--arch ARCH`
 selects its instruction set for every input. Otherwise Bsed compiles the whole

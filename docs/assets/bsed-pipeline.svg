@@ -77,7 +77,7 @@
 
       <rect x="0" y="52" width="288" height="44" rx="8" fill="#162136" stroke="#293854"/>
       <text x="14" y="71" fill="#f8fafc" font-weight="700">Byte &amp; Count Assertions</text>
-      <text x="14" y="88" fill="#94a3b8" font-size="11.5">--expect-bytes · --expect-matches · source lock</text>
+      <text x="14" y="88" fill="#94a3b8" font-size="11.5">--expect-bytes · --expect · source lock</text>
 
       <rect x="0" y="104" width="288" height="44" rx="8" fill="#162136" stroke="#293854"/>
       <text x="14" y="123" fill="#f8fafc" font-weight="700">Atomic Publication</text>

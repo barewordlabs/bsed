@@ -10,9 +10,9 @@ use anyhow::{Context, Result};
 use bsed_lang::{Cardinality, CompiledRule, FileRewrite, RewriteBatch, WidthPolicy};
 
 use super::{
-    EditFile, Precondition, Rules,
+    EditFile, Precondition, PreviewDisasm, Rules,
     report::{MatchLog, Reports},
-    source::{Source, with_source},
+    source::{Source, with_prepared_source},
     stage::{Backing, Stage},
 };
 use crate::{
@@ -26,47 +26,63 @@ use crate::{
 
 pub(super) fn write(
     path: &Path,
+    prepared: Option<files::PreparedInput>,
+    editing: Option<EditFile>,
     rules: &Rules<'_>,
     programs: &Programs<CompiledRule>,
     color: ColorConfig,
     out: &mut dyn Write,
 ) -> Result<()> {
-    with_source(path, &rules.options.destination, |source, edit| {
-        Pipeline::new(rules, source, edit, color)?.step(programs, None, None, Some(out))
-    })
+    with_prepared_source(
+        path,
+        prepared,
+        editing,
+        &rules.options.destination,
+        |source, edit| {
+            Pipeline::new(rules, source, edit, color)?.step(programs, None, None, Some(out))
+        },
+    )
 }
 
 pub(super) fn run(
     path: &Path,
+    prepared: Option<files::PreparedInput>,
+    editing: Option<EditFile>,
     rules: &Rules<'_>,
     steps: Prepared,
     asm: bool,
     color: ColorConfig,
     out: &mut dyn Write,
 ) -> Result<()> {
-    with_source(path, &rules.options.destination, |source, edit| {
-        let mut pipeline = Pipeline::new(rules, source, edit, color)?;
-        let last = steps.len();
-        let mut destination = Some(out);
-        steps.visit(
-            rules.host,
-            asm,
-            rules.options.code_start.is_some(),
-            |index, step| {
-                let dest = if index == last {
-                    destination.take()
-                } else {
-                    None
-                };
-                pipeline
-                    .step(&step.rule, step.expected, step.width, dest)
-                    .with_context(|| {
-                        format!("execute {}", step.rule.first().source().path().display())
-                    })
-                    .with_context(|| format!("step {index} (source line {})", step.line))
-            },
-        )
-    })
+    with_prepared_source(
+        path,
+        prepared,
+        editing,
+        &rules.options.destination,
+        |source, edit| {
+            let mut pipeline = Pipeline::new(rules, source, edit, color)?;
+            let last = steps.len();
+            let mut destination = Some(out);
+            steps.visit(
+                rules.host,
+                asm,
+                rules.options.code_start.is_some(),
+                |index, step| {
+                    let dest = if index == last {
+                        destination.take()
+                    } else {
+                        None
+                    };
+                    pipeline
+                        .step(&step.rule, step.expected, step.width, dest)
+                        .with_context(|| {
+                            format!("execute {}", step.rule.first().source().path().display())
+                        })
+                        .with_context(|| format!("step {index} (source line {})", step.line))
+                },
+            )
+        },
+    )
 }
 
 struct Pipeline<'a> {
@@ -76,6 +92,7 @@ struct Pipeline<'a> {
     current: Option<Source>,
     hints: Option<Vec<String>>,
     report: Option<Reports>,
+    disasm: Option<PreviewDisasm>,
     number: usize,
 }
 
@@ -87,9 +104,12 @@ impl<'a> Pipeline<'a> {
         color: ColorConfig,
     ) -> Result<Self> {
         let dest = &rules.options.destination;
-        let report = (!dest.in_place && dest.output.is_none())
+        let is_preview = !dest.in_place && dest.output.is_none();
+        let report = is_preview
             .then(|| Reports::new(dest.json, color.stdout()))
             .transpose()?;
+        let disasm = (is_preview && dest.disasm)
+            .then(|| PreviewDisasm::for_source(original, rules.language.arch.as_deref(), None));
         Ok(Self {
             rules,
             original,
@@ -97,6 +117,7 @@ impl<'a> Pipeline<'a> {
             current: None,
             hints: None,
             report,
+            disasm,
             number: 0,
         })
     }
@@ -129,6 +150,25 @@ impl<'a> Pipeline<'a> {
             }
         };
         let params = rules.host.bindings.rule_values();
+        let step_symbols = if let Some(prog) = rule.relocation_program()
+            && rules.language.arch.is_none()
+        {
+            let step_arch = crate::container::relocation_arch_name(prog.architecture());
+            if rules.fallback_arch.as_deref() != Some(step_arch) {
+                let view = files::PreparedInput::from_file(
+                    self.original.file.try_clone()?,
+                    self.original.origin,
+                    self.original.len,
+                );
+                let fallback = crate::container::load_symbols_input(&view, Some(step_arch));
+                Some(crate::symbols::Symbols::parse(rules.symbol_args)?.with_fallback(fallback))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let resolver = step_symbols.as_ref().unwrap_or(&rules.symbols);
         let request = FileRewrite {
             rule,
             expected: count.unwrap_or(rules.expected),
@@ -136,7 +176,7 @@ impl<'a> Pipeline<'a> {
             parameters: &params,
             target: rules.host.target.as_ref(),
             code_start: rules.options.code_start,
-            resolver: Some(&rules.symbols),
+            resolver: Some(resolver),
         };
         let execution = Execution {
             request,
@@ -159,6 +199,10 @@ impl<'a> Pipeline<'a> {
             } else {
                 None
             };
+            let step_disasm = self
+                .disasm
+                .as_ref()
+                .map(|d| d.with_fallback_arch(rule.schema().assembly_arch()));
             report.append(
                 self.number,
                 rule.source().path(),
@@ -167,6 +211,7 @@ impl<'a> Pipeline<'a> {
                 input,
                 output,
                 precondition.as_ref(),
+                step_disasm.as_ref(),
             )?;
             if let Some(out) = final_output {
                 self.original.recheck()?;

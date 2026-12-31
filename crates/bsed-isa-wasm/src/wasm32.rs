@@ -1,4 +1,5 @@
 // Generated from wasm-tools 0.262.0 (e22db44da4eaf17a0e46ec55b911c7539589a3cc). Instruction codec; module validation is separate.
+#![cfg_attr(rustfmt, rustfmt::skip)]
 pub const ADDRESS_BITS:u32=32;
 pub const ARCHITECTURE:&str="wasm32";
 use std::fmt;
@@ -80,6 +81,9 @@ pub struct Opcode {
     pub stack_arity: Option<(u8, u8)>,
     pub feature: &'static str,
     pub nullable: Option<bool>,
+    /// Architectural natural alignment exponent (`log2` of access width in bytes)
+    /// for instructions with a `memarg` operand.
+    pub natural_align: Option<u8>,
     pub fields: &'static [Field],
 }
 #[derive(Debug)]
@@ -100,6 +104,117 @@ impl fmt::Display for Instruction {
             write!(f, " {}", Value::List(self.operands.clone()))?
         };
         Ok(())
+    }
+}
+impl Instruction {
+    /// Format this instruction in standard WebAssembly text (WAT) syntax when
+    /// representable without module context, falling back to canonical
+    /// `Display` syntax for structured control/GC/table operands so
+    /// `assemble(&i.format_wat())` always round-trips losslessly.
+    pub fn format_wat(&self) -> String {
+        let mut out = String::new();
+        self.write_wat(&mut out);
+        out
+    }
+
+    pub fn write_wat(&self, out: &mut String) {
+        use std::fmt::Write as _;
+        out.clear();
+        let op = self.opcode;
+        if self.operands.is_empty() {
+            out.push_str(op.mnemonic);
+            return;
+        }
+        if op.nullable.is_some()
+            || definitions(op.mnemonic)
+                .filter(|cand| cand.fields.len() == self.operands.len())
+                .count()
+                != 1
+        {
+            let _ = write!(out, "{self}");
+            return;
+        }
+        if op.fields.first().is_some_and(|f| f.kind == "memarg") {
+            if let (Some(nat), Some(Value::List(parts))) =
+                (op.natural_align, self.operands.first())
+            {
+                if let [Value::U(align_exp), Value::U(offset), Value::U(memory)] = parts.as_slice()
+                {
+                    out.push_str(op.mnemonic);
+                    if *memory != 0 {
+                        let _ = write!(out, " {memory}");
+                    }
+                    if *offset != 0 {
+                        let _ = write!(out, " offset={offset}");
+                    }
+                    if *align_exp != u64::from(nat) && *align_exp < 64 {
+                        let _ = write!(out, " align={}", 1u64 << *align_exp);
+                    }
+                    let mut ok = true;
+                    for extra in &self.operands[1..] {
+                        match extra {
+                            Value::U(v) => {
+                                let _ = write!(out, " {v}");
+                            }
+                            Value::I(v) => {
+                                let _ = write!(out, " {v}");
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        return;
+                    }
+                    out.clear();
+                }
+            }
+        }
+        if let [field] = op.fields {
+            if matches!(field.kind, "v128" | "shuffle") {
+                if let [Value::List(bytes)] = self.operands.as_slice() {
+                    if bytes.len() == 16 && bytes.iter().all(|b| matches!(b, Value::U(_))) {
+                        out.push_str(op.mnemonic);
+                        if field.kind == "v128" {
+                            out.push_str(" i8x16");
+                        }
+                        for b in bytes {
+                            if let Value::U(v) = b {
+                                let _ = write!(out, " {v}");
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        if op.fields.iter().all(|f| {
+            matches!(
+                f.kind,
+                "u32" | "s32" | "s64" | "f32" | "f64" | "lane" | "ordering" | "zero"
+            )
+        }) && self
+            .operands
+            .iter()
+            .all(|v| matches!(v, Value::U(_) | Value::I(_)))
+        {
+            out.push_str(op.mnemonic);
+            for v in &self.operands {
+                match v {
+                    Value::U(n) => {
+                        let _ = write!(out, " {n}");
+                    }
+                    Value::I(n) => {
+                        let _ = write!(out, " {n}");
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            return;
+        }
+        let _ = write!(out, "{self}");
     }
 }
 struct Reader<'a> {
@@ -594,6 +709,204 @@ static BASE_OPCODE_INDEX: [u16; 256] = {
 pub fn decode(src: &[u8]) -> Result<Instruction, String> {
     decode_with_fields(src, |_, _| {})
 }
+
+#[derive(Clone, Copy)]
+enum ScalarValue {
+    U(u64),
+    I(i64),
+}
+
+fn is_scalar_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "u32" | "s32" | "s64" | "f32" | "f64" | "lane" | "ordering" | "zero"
+    )
+}
+
+fn read_scalar(r: &mut Reader<'_>, kind: &str, op: &Opcode) -> Option<ScalarValue> {
+    match kind {
+        "u32" => Some(ScalarValue::U(r.uleb(32).ok()?)),
+        "ordering" => {
+            let n = r.uleb(32).ok()?;
+            (n <= 1).then_some(ScalarValue::U(n))
+        }
+        "s32" => Some(ScalarValue::I(r.sleb(32).ok()?)),
+        "s64" => Some(ScalarValue::I(r.sleb(64).ok()?)),
+        "f32" | "f64" => {
+            let n = if kind == "f32" { 4 } else { 8 };
+            let mut x = 0u64;
+            for i in 0..n {
+                x |= u64::from(r.byte().ok()?) << (8 * i);
+            }
+            Some(ScalarValue::U(x))
+        }
+        "zero" => (r.byte().ok()? == 0).then_some(ScalarValue::U(0)),
+        "lane" => {
+            let n = u64::from(r.byte().ok()?);
+            (n < lane_limit(op)).then_some(ScalarValue::U(n))
+        }
+        _ => None,
+    }
+}
+
+/// Decode one instruction and format it in standard WAT syntax directly into
+/// `out` without intermediate heap allocations for zero-operand, scalar,
+/// memory (`memarg`), and SIMD (`v128`/`shuffle`) instructions. Falls back to
+/// `decode(src)?.write_wat(out)` for structured control, GC, and table ops.
+pub fn describe_wat_into(src: &[u8], out: &mut String) -> Option<usize> {
+    use std::fmt::Write as _;
+    let mut r = Reader {
+        bytes: src,
+        pos: 0,
+        truncated: false,
+    };
+    let op = read_opcode(&mut r).ok()?;
+    if op.fields.is_empty() {
+        out.clear();
+        out.push_str(op.mnemonic);
+        return Some(r.pos);
+    }
+    if op.nullable.is_none()
+        && definitions(op.mnemonic)
+            .filter(|cand| cand.fields.len() == op.fields.len())
+            .count()
+            == 1
+    {
+        if op.fields.first().is_some_and(|f| f.kind == "memarg")
+            && op.fields.len() <= 5
+            && op.fields[1..].iter().all(|f| is_scalar_kind(f.kind))
+        {
+            if let Some(nat) = op.natural_align {
+                let mut flags = r.uleb(32).ok()?;
+                let mut memory = 0u64;
+                if flags & 64 != 0 {
+                    flags ^= 64;
+                    memory = r.uleb(32).ok()?;
+                }
+                if flags >= 64 {
+                    return None;
+                }
+                let offset = r.uleb(ADDRESS_BITS).ok()?;
+                let mut extras = [ScalarValue::U(0); 4];
+                let extra_len = op.fields.len() - 1;
+                for (slot, field) in extras[..extra_len].iter_mut().zip(&op.fields[1..]) {
+                    *slot = read_scalar(&mut r, field.kind, op)?;
+                }
+                out.clear();
+                out.push_str(op.mnemonic);
+                if memory != 0 {
+                    let _ = write!(out, " {memory}");
+                }
+                if offset != 0 {
+                    let _ = write!(out, " offset={offset}");
+                }
+                if flags != u64::from(nat) {
+                    let _ = write!(out, " align={}", 1u64 << flags);
+                }
+                for v in &extras[..extra_len] {
+                    match *v {
+                        ScalarValue::U(n) => {
+                            let _ = write!(out, " {n}");
+                        }
+                        ScalarValue::I(n) => {
+                            let _ = write!(out, " {n}");
+                        }
+                    }
+                }
+                return Some(r.pos);
+            }
+        }
+        if let [field] = op.fields {
+            if matches!(field.kind, "v128" | "shuffle") {
+                let mut bytes = [0u8; 16];
+                for slot in &mut bytes {
+                    let b = r.byte().ok()?;
+                    if field.kind == "shuffle" && b >= 32 {
+                        return None;
+                    }
+                    *slot = b;
+                }
+                out.clear();
+                out.push_str(op.mnemonic);
+                if field.kind == "v128" {
+                    out.push_str(" i8x16");
+                }
+                for b in bytes {
+                    let _ = write!(out, " {b}");
+                }
+                return Some(r.pos);
+            }
+            if field.kind == "block" {
+                let b = r.peek().ok()?;
+                if b == 0x40 {
+                    r.pos += 1;
+                    out.clear();
+                    let _ = write!(out, "{} [\"empty\"]", op.mnemonic);
+                    return Some(r.pos);
+                }
+                if let Some(&(ty, _)) = types().iter().find(|(_, v)| *v == b) {
+                    r.pos += 1;
+                    out.clear();
+                    let _ = write!(out, "{} [\"{ty}\"]", op.mnemonic);
+                    return Some(r.pos);
+                }
+                if b != 0x63 && b != 0x64 && b != 0x65 && !heaps().iter().any(|(_, v)| *v == b) {
+                    let n = r.sleb(33).ok()?;
+                    if n < 0 {
+                        return None;
+                    }
+                    out.clear();
+                    let _ = write!(out, "{} [{}]", op.mnemonic, n as u64);
+                    return Some(r.pos);
+                }
+            }
+            if field.kind == "br_table" {
+                let n = r.count().ok()? + 1;
+                let items_start = r.pos;
+                for _ in 0..n {
+                    r.uleb(32).ok()?;
+                }
+                let end_pos = r.pos;
+                r.pos = items_start;
+                out.clear();
+                out.push_str(op.mnemonic);
+                out.push_str(" [[");
+                for idx in 0..n {
+                    if idx != 0 {
+                        out.push(',');
+                    }
+                    let target = r.uleb(32).ok()?;
+                    let _ = write!(out, "{target}");
+                }
+                out.push_str("]]");
+                return Some(end_pos);
+            }
+        }
+        if op.fields.len() <= 8 && op.fields.iter().all(|f| is_scalar_kind(f.kind)) {
+            let mut scalars = [ScalarValue::U(0); 8];
+            let count = op.fields.len();
+            for (slot, field) in scalars[..count].iter_mut().zip(op.fields) {
+                *slot = read_scalar(&mut r, field.kind, op)?;
+            }
+            out.clear();
+            out.push_str(op.mnemonic);
+            for v in &scalars[..count] {
+                match *v {
+                    ScalarValue::U(n) => {
+                        let _ = write!(out, " {n}");
+                    }
+                    ScalarValue::I(n) => {
+                        let _ = write!(out, " {n}");
+                    }
+                }
+            }
+            return Some(r.pos);
+        }
+    }
+    let i = decode(src).ok()?;
+    i.write_wat(out);
+    Some(i.length)
+}
 fn read_opcode(r: &mut Reader<'_>) -> Result<&'static Opcode, String> {
     let first = r.byte()?;
     let (prefix, code) = if first >= 0xfb && first <= 0xfe {
@@ -802,12 +1115,299 @@ impl Text<'_> {
         }
     }
 }
+fn parse_wat_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || s.starts_with(['+', '-']) {
+        return None;
+    }
+    let clean: std::borrow::Cow<'_, str> = if s.contains('_') {
+        std::borrow::Cow::Owned(s.replace('_', ""))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    };
+    if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        clean.parse::<u64>().ok()
+    }
+}
+fn parse_wat_i128(s: &str) -> Option<i128> {
+    let clean: std::borrow::Cow<'_, str> = if s.contains('_') {
+        std::borrow::Cow::Owned(s.replace('_', ""))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    };
+    if let Some(rest) = clean.strip_prefix('-') {
+        let mag = if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+            u128::from_str_radix(hex, 16).ok()?
+        } else {
+            rest.parse::<u128>().ok()?
+        };
+        if mag == 1u128 << 127 {
+            Some(i128::MIN)
+        } else {
+            i128::try_from(mag).ok()?.checked_neg()
+        }
+    } else if let Some(hex) = clean
+        .strip_prefix('+')
+        .unwrap_or(&clean)
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix('+').unwrap_or(&clean).strip_prefix("0X"))
+    {
+        i128::from_str_radix(hex, 16).ok()
+    } else {
+        clean.parse::<i128>().ok()
+    }
+}
+fn parse_wat_operands(name: &str, rest: &str, pattern: bool) -> Result<Option<Vec<Value>>, String> {
+    let mut cands = definitions(name);
+    let Some(op) = cands.next() else {
+        return Ok(None);
+    };
+    if cands.next().is_some() {
+        return Ok(None);
+    }
+
+    // 1. Standard WAT `memarg` syntax (`i32.load`, `i32.load offset=16 align=4`,
+    // `i32.load 1 offset=8`, `v128.load8_lane offset=8 align=1 3`).
+    if op.fields.first().is_some_and(|f| f.kind == "memarg") {
+        let Some(nat) = op.natural_align else {
+            return Ok(None);
+        };
+        if rest.starts_with('[') {
+            return Ok(None);
+        }
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if pattern
+            && tokens.len() == op.fields.len()
+            && tokens
+                .first()
+                .is_some_and(|t| *t == "_" || t.starts_with('$'))
+        {
+            return Ok(None);
+        }
+        let expected_trailing = op.fields.len().saturating_sub(1);
+        let bare_memidx_and_trailing = tokens.len() == expected_trailing + 1
+            && tokens.first().is_some_and(|t| parse_wat_u64(t).is_some());
+        let mut idx = 0usize;
+        let mut memory = 0u64;
+        let mut offset = 0u64;
+        let mut align_exp = u64::from(nat);
+        let mut saw_offset = false;
+        let mut saw_align = false;
+        if let Some(&first) = tokens.first() {
+            if !first.contains('=') {
+                if let Some(m) = parse_wat_u64(first) {
+                    if bare_memidx_and_trailing
+                        || tokens
+                            .get(1)
+                            .is_some_and(|t| t.starts_with("offset=") || t.starts_with("align="))
+                    {
+                        memory = m;
+                        idx = 1;
+                    }
+                }
+            }
+        }
+        while idx < tokens.len() {
+            let tok = tokens[idx];
+            if let Some(val) = tok.strip_prefix("offset=") {
+                if saw_offset {
+                    return Err(format!("duplicate `offset=` operand on `{}`", op.mnemonic));
+                }
+                offset = parse_wat_u64(val)
+                    .ok_or_else(|| format!("invalid memory offset `{val}` on `{}`", op.mnemonic))?;
+                saw_offset = true;
+                idx += 1;
+            } else if let Some(val) = tok.strip_prefix("align=") {
+                if saw_align {
+                    return Err(format!("duplicate `align=` operand on `{}`", op.mnemonic));
+                }
+                let align_bytes = parse_wat_u64(val).ok_or_else(|| {
+                    format!("invalid memory alignment `{val}` on `{}`", op.mnemonic)
+                })?;
+                if align_bytes == 0 || !align_bytes.is_power_of_two() {
+                    return Err(format!(
+                        "WebAssembly memory alignment `{val}` must be a power of two in bytes (e.g. align=1, align=2, align=4, align=8)"
+                    ));
+                }
+                align_exp = u64::from(align_bytes.trailing_zeros());
+                saw_align = true;
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        let trailing = &tokens[idx..];
+        if trailing.len() != expected_trailing {
+            return Err(format!(
+                "`{}` expects {} operand(s) after memarg (e.g. `{} offset=8 align={}`)",
+                op.mnemonic,
+                expected_trailing,
+                op.mnemonic,
+                1u64 << nat
+            ));
+        }
+        let mut values = Vec::with_capacity(op.fields.len());
+        values.push(Value::List(vec![
+            Value::U(align_exp),
+            Value::U(offset),
+            Value::U(memory),
+        ]));
+        for &tok in trailing {
+            if pattern && (tok == "_" || tok.starts_with('$')) {
+                values.push(Value::Text(tok.to_owned()));
+            } else {
+                values.push(scalar(tok));
+            }
+        }
+        return Ok(Some(values));
+    }
+
+    // 2. Standard WAT `v128.const` / `i8x16.shuffle` syntax (and single-bracket `[0, ..., 15]`).
+    if let [field] = op.fields {
+        if matches!(field.kind, "v128" | "shuffle") {
+            if rest.starts_with("[[")
+                || (pattern && (rest == "_" || rest.starts_with('$')))
+            {
+                return Ok(None);
+            }
+            if rest.starts_with('[') && rest.ends_with(']') {
+                let mut p = Text {
+                    pattern,
+                    s: rest.as_bytes(),
+                    p: 0,
+                };
+                let v = p.value(0)?;
+                p.space();
+                if p.p != p.s.len() {
+                    return Err("trailing operand text".into());
+                }
+                return Ok(Some(vec![v]));
+            }
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            if field.kind == "v128" {
+                if let Some(&shape) = tokens.first() {
+                    let (want_lanes, width, is_float) = match shape {
+                        "i8x16" => (16usize, 1usize, false),
+                        "i16x8" => (8, 2, false),
+                        "i32x4" => (4, 4, false),
+                        "i64x2" => (2, 8, false),
+                        "f32x4" => (4, 4, true),
+                        "f64x2" => (2, 8, true),
+                        _ => {
+                            return Err(format!(
+                                "invalid `{}` vector shape `{shape}` (expected i8x16, i16x8, i32x4, i64x2, f32x4, or f64x2)",
+                                op.mnemonic
+                            ));
+                        }
+                    };
+                    let lanes = &tokens[1..];
+                    if lanes.len() != want_lanes {
+                        return Err(format!(
+                            "`{} {shape}` expects {want_lanes} lane values, got {}",
+                            op.mnemonic,
+                            lanes.len()
+                        ));
+                    }
+                    let mut items = Vec::with_capacity(16);
+                    for &tok in lanes {
+                        if is_float {
+                            let clean = tok.replace('_', "");
+                            if width == 4 {
+                                let f: f32 = clean.parse().map_err(|_| {
+                                    format!("invalid `{shape}` lane value `{tok}`")
+                                })?;
+                                for b in f.to_le_bytes() {
+                                    items.push(Value::U(u64::from(b)));
+                                }
+                            } else {
+                                let f: f64 = clean.parse().map_err(|_| {
+                                    format!("invalid `{shape}` lane value `{tok}`")
+                                })?;
+                                for b in f.to_le_bytes() {
+                                    items.push(Value::U(u64::from(b)));
+                                }
+                            }
+                            continue;
+                        }
+                        let v = parse_wat_i128(tok)
+                            .ok_or_else(|| format!("invalid `{shape}` lane value `{tok}`"))?;
+                        let raw: u64 = match width {
+                            1 => {
+                                if (-128..=255).contains(&v) {
+                                    (v as i8) as u8 as u64
+                                } else {
+                                    return Err(format!(
+                                        "`i8x16` lane `{tok}` out of range (-128..=255)"
+                                    ));
+                                }
+                            }
+                            2 => {
+                                if (-32768..=65535).contains(&v) {
+                                    (v as i16) as u16 as u64
+                                } else {
+                                    return Err(format!("`i16x8` lane `{tok}` out of range"));
+                                }
+                            }
+                            4 => {
+                                if (i128::from(i32::MIN)..=i128::from(u32::MAX)).contains(&v) {
+                                    (v as i32) as u32 as u64
+                                } else {
+                                    return Err(format!("`i32x4` lane `{tok}` out of range"));
+                                }
+                            }
+                            8 => {
+                                if (i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(&v) {
+                                    v as u64
+                                } else {
+                                    return Err(format!("`i64x2` lane `{tok}` out of range"));
+                                }
+                            }
+                            _ => unreachable!(),
+                        };
+                        for b in &raw.to_le_bytes()[..width] {
+                            items.push(Value::U(u64::from(*b)));
+                        }
+                    }
+                    return Ok(Some(vec![Value::List(items)]));
+                }
+                return Err(format!(
+                    "invalid `{}` vector operand: use `v128.const i32x4 1 2 3 4` or `v128.const [0, 1, ..., 15]`",
+                    op.mnemonic
+                ));
+            }
+            if field.kind == "shuffle" {
+                if tokens.len() != 16 {
+                    return Err(format!(
+                        "`{}` expects 16 lane indices, got {}",
+                        op.mnemonic,
+                        tokens.len()
+                    ));
+                }
+                let mut items = Vec::with_capacity(16);
+                for &tok in &tokens {
+                    let lane = parse_wat_u64(tok)
+                        .ok_or_else(|| format!("invalid `{}` lane `{tok}`", op.mnemonic))?;
+                    items.push(Value::U(lane));
+                }
+                return Ok(Some(vec![Value::List(items)]));
+            }
+        }
+    }
+    Ok(None)
+}
 fn scalar(s: &str) -> Value {
-    let negative = s.starts_with('-');
-    let raw = s
+    let clean: std::borrow::Cow<'_, str> = if s.contains('_') && !s.starts_with('$') {
+        std::borrow::Cow::Owned(s.replace('_', ""))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    };
+    let s_ref = clean.as_ref();
+    let negative = s_ref.starts_with('-');
+    let raw = s_ref
         .strip_prefix('-')
-        .or_else(|| s.strip_prefix('+'))
-        .unwrap_or(s);
+        .or_else(|| s_ref.strip_prefix('+'))
+        .unwrap_or(s_ref);
     let (radix, digits) = if let Some(s) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))
     {
         (16, s)
@@ -831,7 +1431,7 @@ fn scalar(s: &str) -> Value {
     };
     Value::Text(s.to_string())
 }
-/// Assemble canonical `mnemonic [structured, operands]` syntax.
+/// Assemble canonical `mnemonic [structured, operands]` or standard WAT syntax.
 pub fn assemble(text: &str) -> Result<Vec<u8>, String> {
     let (name, values) = parse_operands(text, false)?;
     encode(name, &values)
@@ -840,6 +1440,9 @@ fn parse_operands(text:&str, pattern:bool) -> Result<(&str, Vec<Value>), String>
     let text = text.trim();
     let (name, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     let rest = rest.trim();
+    if let Some(wat_values) = parse_wat_operands(name, rest, pattern)? {
+        return Ok((name, wat_values));
+    }
     let values = if rest.starts_with('[') {
         let mut p = Text {
             pattern,
@@ -1377,17 +1980,162 @@ impl Pattern {
     pub fn could_match(&self, bytes: &[u8]) -> bool {
         self.template.could_match(bytes)
     }
-    pub fn matches(&self, bytes: &[u8]) -> Option<(usize, Vec<Value>)> {
-        let i = self.template.match_instruction(bytes)?;
-        let mut values = Vec::with_capacity(self.captures.len());
-        for &(field, slot) in &self.bindings {
-            if slot == values.len() {
-                values.push(i.operands[field].clone());
-            } else if values[slot] != i.operands[field] {
+    pub fn matches_into(&self, bytes: &[u8], out: &mut Vec<Value>) -> Option<usize> {
+        let op = self.template.opcode;
+        let mut r = Reader {
+            bytes,
+            pos: 0,
+            truncated: false,
+        };
+        let first = r.byte().ok()?;
+        if op.prefix == 0 {
+            if u32::from(first) != op.code {
+                return None;
+            }
+        } else {
+            if u32::from(first) != op.prefix {
+                return None;
+            }
+            if r.uleb(32).ok()? != u64::from(op.code) {
                 return None;
             }
         }
-        Some((i.length, values))
+        let cap_len = self.captures.len();
+        out.clear();
+        out.resize(cap_len, Value::U(0));
+        let mut bound_mask = 0u64;
+        let mut bound_extra: Option<Vec<bool>> = (cap_len > 64).then(|| vec![false; cap_len]);
+        for (index, field) in op.fields.iter().enumerate() {
+            let is_bound = self.bindings.iter().any(|&(f_idx, _)| f_idx == index);
+            if !is_bound {
+                match field.kind {
+                    "memarg" => {
+                        let Ok(mut flags) = r.uleb(32) else {
+                            out.clear();
+                            return None;
+                        };
+                        let mut memory = 0u64;
+                        if flags & 64 != 0 {
+                            flags ^= 64;
+                            let Ok(m) = r.uleb(32) else {
+                                out.clear();
+                                return None;
+                            };
+                            memory = m;
+                        }
+                        if flags >= 64 {
+                            out.clear();
+                            return None;
+                        }
+                        let Ok(offset) = r.uleb(ADDRESS_BITS) else {
+                            out.clear();
+                            return None;
+                        };
+                        if let Some(fixed) = &self.template.values[index] {
+                            let Ok(a) = fixed.list(Some(3)) else {
+                                out.clear();
+                                return None;
+                            };
+                            if a[0].u(6).ok() != Some(flags)
+                                || a[1].u(ADDRESS_BITS).ok() != Some(offset)
+                                || a[2].u(32).ok() != Some(memory)
+                            {
+                                out.clear();
+                                return None;
+                            }
+                        }
+                        continue;
+                    }
+                    "v128" | "shuffle" => {
+                        let mut raw = [0u8; 16];
+                        for slot in &mut raw {
+                            let Ok(b) = r.byte() else {
+                                out.clear();
+                                return None;
+                            };
+                            if field.kind == "shuffle" && b >= 32 {
+                                out.clear();
+                                return None;
+                            }
+                            *slot = b;
+                        }
+                        if let Some(fixed) = &self.template.values[index] {
+                            let Ok(a) = fixed.list(Some(16)) else {
+                                out.clear();
+                                return None;
+                            };
+                            if !a
+                                .iter()
+                                .zip(raw)
+                                .all(|(item, b)| item.u(8).ok() == Some(u64::from(b)))
+                            {
+                                out.clear();
+                                return None;
+                            }
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            let val = read_value(&mut r, field.kind, op).ok()?;
+            if let Some(fixed) = &self.template.values[index] {
+                let same = match (fixed, &val) {
+                    (Value::U(a), Value::U(b)) => a == b,
+                    (Value::I(a), Value::I(b)) => a == b,
+                    (Value::U(a), Value::I(b)) => *b >= 0 && *a == *b as u64,
+                    (Value::I(a), Value::U(b)) => *a >= 0 && *a as u64 == *b,
+                    _ => {
+                        thread_local! {
+                            static CMP_SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<u8>)> =
+                                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+                        }
+                        let matched = CMP_SCRATCH.with(|cell| {
+                            let (want, got) = &mut *cell.borrow_mut();
+                            want.clear();
+                            got.clear();
+                            write_value(want, fixed, field.kind, op).ok()?;
+                            write_value(got, &val, field.kind, op).ok()?;
+                            Some(want == got)
+                        });
+                        matched?
+                    }
+                };
+                if !same {
+                    out.clear();
+                    return None;
+                }
+            }
+            for &(f_idx, slot) in &self.bindings {
+                if f_idx != index {
+                    continue;
+                }
+                let already = if let Some(extra) = &mut bound_extra {
+                    let prev = extra[slot];
+                    extra[slot] = true;
+                    prev
+                } else {
+                    let bit = 1u64 << slot;
+                    let prev = (bound_mask & bit) != 0;
+                    bound_mask |= bit;
+                    prev
+                };
+                if already {
+                    if out[slot] != val {
+                        out.clear();
+                        return None;
+                    }
+                } else {
+                    out[slot] = val.clone();
+                }
+            }
+        }
+        Some(r.pos)
+    }
+    pub fn matches(&self, bytes: &[u8]) -> Option<(usize, Vec<Value>)> {
+        let mut values = Vec::with_capacity(self.captures.len());
+        let len = self.matches_into(bytes, &mut values)?;
+        Some((len, values))
     }
     pub fn encode(&self, values: &[Value]) -> Result<Vec<u8>, String> {
         if self.wildcard || values.len() != self.captures.len() {
@@ -1425,636 +2173,708 @@ mod pattern_tests {
         let repeat = Pattern::parse("memory.copy [$i,$i]").unwrap();
         assert!(repeat.matches(&[0xfc, 10, 0, 1]).is_none());
         assert!(repeat.matches(&[0xfc, 10, 3, 3]).is_some());
+        let mut scratch = Vec::with_capacity(4);
+        assert_eq!(scalar.matches_into(&[0x41, 0x81, 0], &mut scratch), Some(3));
+        assert_eq!(scratch, vec![Value::I(1)]);
+        assert_eq!(repeat.matches_into(&[0xfc, 10, 0, 1], &mut scratch), None);
+        assert!(scratch.is_empty());
+    }
+
+    #[test]
+    fn wat_syntax_and_format_wat_round_trip() {
+        // Default natural alignment, explicit offset/align, multi-memory, and lane instructions.
+        assert_eq!(assemble("i32.load").unwrap(), assemble("i32.load [[2,0,0]]").unwrap());
+        assert_eq!(assemble("i32.load offset=16 align=4").unwrap(), assemble("i32.load [[2,16,0]]").unwrap());
+        assert_eq!(assemble("i32.load 1 offset=16 align=2").unwrap(), assemble("i32.load [[1,16,1]]").unwrap());
+        assert_eq!(assemble("i32.load 1").unwrap(), assemble("i32.load [[2,0,1]]").unwrap());
+        assert_eq!(assemble("v128.load8_lane offset=8 align=1 3").unwrap(), assemble("v128.load8_lane [[0,8,0],3]").unwrap());
+        assert_eq!(assemble("v128.load8_lane 3").unwrap(), assemble("v128.load8_lane [[0,0,0],3]").unwrap());
+        assert_eq!(assemble("v128.load8_lane 1 3").unwrap(), assemble("v128.load8_lane [[0,0,1],3]").unwrap());
+
+        // WAT memarg + trailing lane capture and wildcard patterns.
+        let lane_pat = Pattern::parse("v128.load8_lane offset=8 $lane").unwrap();
+        let lane_bytes = assemble("v128.load8_lane offset=8 align=1 5").unwrap();
+        let mut scratch = Vec::new();
+        assert_eq!(lane_pat.matches_into(&lane_bytes, &mut scratch), Some(lane_bytes.len()));
+        assert_eq!(scratch, vec![Value::U(5)]);
+        assert_eq!(lane_pat.encode(&[Value::U(5)]).unwrap(), lane_bytes);
+        let default_lane_pat = Pattern::parse("v128.load8_lane $lane").unwrap();
+        let default_lane_bytes = assemble("v128.load8_lane 7").unwrap();
+        assert_eq!(default_lane_pat.matches_into(&default_lane_bytes, &mut scratch), Some(default_lane_bytes.len()));
+        assert_eq!(scratch, vec![Value::U(7)]);
+        let wild_memarg = Pattern::parse("v128.load8_lane _ $lane").unwrap();
+        assert_eq!(wild_memarg.matches_into(&lane_bytes, &mut scratch), Some(lane_bytes.len()));
+        assert_eq!(scratch, vec![Value::U(5)]);
+        let whole_memarg = Pattern::parse("i32.load $m").unwrap();
+        assert!(whole_memarg.matches(&assemble("i32.load offset=16").unwrap()).is_some());
+
+        // WAT v128.const shapes and i8x16.shuffle + single-bracket shorthand.
+        assert_eq!(
+            assemble("v128.const i32x4 1 2 3 4").unwrap(),
+            assemble("v128.const [[1,0,0,0,2,0,0,0,3,0,0,0,4,0,0,0]]").unwrap()
+        );
+        assert_eq!(
+            assemble("v128.const [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]").unwrap(),
+            assemble("v128.const i8x16 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15").unwrap()
+        );
+        assert_eq!(
+            assemble("v128.const f32x4 1.0 -0.5 0.0 2.5").unwrap(),
+            assemble("v128.const [[0,0,128,63,0,0,0,191,0,0,0,0,0,0,32,64]]").unwrap()
+        );
+        assert_eq!(
+            assemble("i8x16.shuffle 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15").unwrap(),
+            assemble("i8x16.shuffle [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]").unwrap()
+        );
+
+        // format_wat round-trips cleanly.
+        assert_eq!(decode(&assemble("i32.load").unwrap()).unwrap().format_wat(), "i32.load");
+        assert_eq!(decode(&assemble("i32.load offset=16 align=4").unwrap()).unwrap().format_wat(), "i32.load offset=16");
+        assert_eq!(decode(&assemble("i32.load 1 offset=16 align=2").unwrap()).unwrap().format_wat(), "i32.load 1 offset=16 align=2");
+        assert_eq!(decode(&assemble("i32.const -17").unwrap()).unwrap().format_wat(), "i32.const -17");
+
+        // Negative WAT syntax rejections.
+        for bad in [
+            "i32.load align=3",
+            "i32.load align=0",
+            "i32.load offset=4 offset=8",
+            "i32.load align=2 align=4",
+            "i32.load bogus",
+            "v128.const i32x4 1 2 3",
+            "v128.const i8x16 256 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0",
+            "i8x16.shuffle 0 1 2",
+        ] {
+            assert!(assemble(bad).is_err(), "expected error for `{bad}`");
+        }
     }
 }
 
 pub static OPCODES:&[Opcode]=&[
-Opcode{stack_arity:Some((0,0)),id:"Unreachable",mnemonic:"unreachable",prefix:0,code:0,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((0,0)),id:"Nop",mnemonic:"nop",prefix:0,code:1,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:None,id:"Block",mnemonic:"block",prefix:0,code:2,feature:"mvp",nullable:None,fields:&[Field{name:"blockty",kind:"block"},]},
-Opcode{stack_arity:None,id:"Loop",mnemonic:"loop",prefix:0,code:3,feature:"mvp",nullable:None,fields:&[Field{name:"blockty",kind:"block"},]},
-Opcode{stack_arity:None,id:"If",mnemonic:"if",prefix:0,code:4,feature:"mvp",nullable:None,fields:&[Field{name:"blockty",kind:"block"},]},
-Opcode{stack_arity:None,id:"Else",mnemonic:"else",prefix:0,code:5,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:None,id:"Try",mnemonic:"try",prefix:0,code:6,feature:"legacy_exceptions",nullable:None,fields:&[Field{name:"blockty",kind:"block"},]},
-Opcode{stack_arity:None,id:"Catch",mnemonic:"catch",prefix:0,code:7,feature:"legacy_exceptions",nullable:None,fields:&[Field{name:"tag_index",kind:"u32"},]},
-Opcode{stack_arity:None,id:"Throw",mnemonic:"throw",prefix:0,code:8,feature:"exceptions",nullable:None,fields:&[Field{name:"tag_index",kind:"u32"},]},
-Opcode{stack_arity:Some((0,0)),id:"Rethrow",mnemonic:"rethrow",prefix:0,code:9,feature:"legacy_exceptions",nullable:None,fields:&[Field{name:"relative_depth",kind:"u32"},]},
-Opcode{stack_arity:Some((1,0)),id:"ThrowRef",mnemonic:"throw_ref",prefix:0,code:10,feature:"exceptions",nullable:None,fields:&[]},
-Opcode{stack_arity:None,id:"End",mnemonic:"end",prefix:0,code:11,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:None,id:"Br",mnemonic:"br",prefix:0,code:12,feature:"mvp",nullable:None,fields:&[Field{name:"relative_depth",kind:"u32"},]},
-Opcode{stack_arity:None,id:"BrIf",mnemonic:"br_if",prefix:0,code:13,feature:"mvp",nullable:None,fields:&[Field{name:"relative_depth",kind:"u32"},]},
-Opcode{stack_arity:None,id:"BrTable",mnemonic:"br_table",prefix:0,code:14,feature:"mvp",nullable:None,fields:&[Field{name:"targets",kind:"br_table"},]},
-Opcode{stack_arity:None,id:"Return",mnemonic:"return",prefix:0,code:15,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:None,id:"Call",mnemonic:"call",prefix:0,code:16,feature:"mvp",nullable:None,fields:&[Field{name:"function_index",kind:"u32"},]},
-Opcode{stack_arity:None,id:"CallIndirect",mnemonic:"call_indirect",prefix:0,code:17,feature:"mvp",nullable:None,fields:&[Field{name:"type_index",kind:"u32"},Field{name:"table_index",kind:"u32"},]},
-Opcode{stack_arity:None,id:"ReturnCall",mnemonic:"return_call",prefix:0,code:18,feature:"tail_call",nullable:None,fields:&[Field{name:"function_index",kind:"u32"},]},
-Opcode{stack_arity:None,id:"ReturnCallIndirect",mnemonic:"return_call_indirect",prefix:0,code:19,feature:"tail_call",nullable:None,fields:&[Field{name:"type_index",kind:"u32"},Field{name:"table_index",kind:"u32"},]},
-Opcode{stack_arity:None,id:"CallRef",mnemonic:"call_ref",prefix:0,code:20,feature:"function_references",nullable:None,fields:&[Field{name:"type_index",kind:"u32"},]},
-Opcode{stack_arity:None,id:"ReturnCallRef",mnemonic:"return_call_ref",prefix:0,code:21,feature:"function_references",nullable:None,fields:&[Field{name:"type_index",kind:"u32"},]},
-Opcode{stack_arity:None,id:"Delegate",mnemonic:"delegate",prefix:0,code:24,feature:"legacy_exceptions",nullable:None,fields:&[Field{name:"relative_depth",kind:"u32"},]},
-Opcode{stack_arity:None,id:"CatchAll",mnemonic:"catch_all",prefix:0,code:25,feature:"legacy_exceptions",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,0)),id:"Drop",mnemonic:"drop",prefix:0,code:26,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((3,1)),id:"Select",mnemonic:"select",prefix:0,code:27,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:None,id:"TypedSelect",mnemonic:"select",prefix:0,code:28,feature:"reference_types",nullable:None,fields:&[Field{name:"types",kind:"valtypes"},]},
-Opcode{stack_arity:None,id:"TryTable",mnemonic:"try_table",prefix:0,code:31,feature:"exceptions",nullable:None,fields:&[Field{name:"try_table",kind:"try_table"},]},
-Opcode{stack_arity:Some((0,1)),id:"LocalGet",mnemonic:"local.get",prefix:0,code:32,feature:"mvp",nullable:None,fields:&[Field{name:"local_index",kind:"u32"},]},
-Opcode{stack_arity:Some((1,0)),id:"LocalSet",mnemonic:"local.set",prefix:0,code:33,feature:"mvp",nullable:None,fields:&[Field{name:"local_index",kind:"u32"},]},
-Opcode{stack_arity:Some((1,1)),id:"LocalTee",mnemonic:"local.tee",prefix:0,code:34,feature:"mvp",nullable:None,fields:&[Field{name:"local_index",kind:"u32"},]},
-Opcode{stack_arity:Some((0,1)),id:"GlobalGet",mnemonic:"global.get",prefix:0,code:35,feature:"mvp",nullable:None,fields:&[Field{name:"global_index",kind:"u32"},]},
-Opcode{stack_arity:Some((1,0)),id:"GlobalSet",mnemonic:"global.set",prefix:0,code:36,feature:"mvp",nullable:None,fields:&[Field{name:"global_index",kind:"u32"},]},
-Opcode{stack_arity:Some((1,1)),id:"TableGet",mnemonic:"table.get",prefix:0,code:37,feature:"reference_types",nullable:None,fields:&[Field{name:"table",kind:"u32"},]},
-Opcode{stack_arity:Some((2,0)),id:"TableSet",mnemonic:"table.set",prefix:0,code:38,feature:"reference_types",nullable:None,fields:&[Field{name:"table",kind:"u32"},]},
-Opcode{stack_arity:Some((1,1)),id:"I32Load",mnemonic:"i32.load",prefix:0,code:40,feature:"mvp",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"I64Load",mnemonic:"i64.load",prefix:0,code:41,feature:"mvp",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"F32Load",mnemonic:"f32.load",prefix:0,code:42,feature:"mvp",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"F64Load",mnemonic:"f64.load",prefix:0,code:43,feature:"mvp",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"I32Load8S",mnemonic:"i32.load8_s",prefix:0,code:44,feature:"mvp",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"I32Load8U",mnemonic:"i32.load8_u",prefix:0,code:45,feature:"mvp",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"I32Load16S",mnemonic:"i32.load16_s",prefix:0,code:46,feature:"mvp",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"I32Load16U",mnemonic:"i32.load16_u",prefix:0,code:47,feature:"mvp",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"I64Load8S",mnemonic:"i64.load8_s",prefix:0,code:48,feature:"mvp",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"I64Load8U",mnemonic:"i64.load8_u",prefix:0,code:49,feature:"mvp",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"I64Load16S",mnemonic:"i64.load16_s",prefix:0,code:50,feature:"mvp",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"I64Load16U",mnemonic:"i64.load16_u",prefix:0,code:51,feature:"mvp",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"I64Load32S",mnemonic:"i64.load32_s",prefix:0,code:52,feature:"mvp",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"I64Load32U",mnemonic:"i64.load32_u",prefix:0,code:53,feature:"mvp",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,0)),id:"I32Store",mnemonic:"i32.store",prefix:0,code:54,feature:"mvp",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,0)),id:"I64Store",mnemonic:"i64.store",prefix:0,code:55,feature:"mvp",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,0)),id:"F32Store",mnemonic:"f32.store",prefix:0,code:56,feature:"mvp",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,0)),id:"F64Store",mnemonic:"f64.store",prefix:0,code:57,feature:"mvp",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,0)),id:"I32Store8",mnemonic:"i32.store8",prefix:0,code:58,feature:"mvp",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,0)),id:"I32Store16",mnemonic:"i32.store16",prefix:0,code:59,feature:"mvp",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,0)),id:"I64Store8",mnemonic:"i64.store8",prefix:0,code:60,feature:"mvp",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,0)),id:"I64Store16",mnemonic:"i64.store16",prefix:0,code:61,feature:"mvp",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,0)),id:"I64Store32",mnemonic:"i64.store32",prefix:0,code:62,feature:"mvp",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((0,1)),id:"MemorySize",mnemonic:"memory.size",prefix:0,code:63,feature:"mvp",nullable:None,fields:&[Field{name:"mem",kind:"u32"},]},
-Opcode{stack_arity:Some((1,1)),id:"MemoryGrow",mnemonic:"memory.grow",prefix:0,code:64,feature:"mvp",nullable:None,fields:&[Field{name:"mem",kind:"u32"},]},
-Opcode{stack_arity:Some((0,1)),id:"I32Const",mnemonic:"i32.const",prefix:0,code:65,feature:"mvp",nullable:None,fields:&[Field{name:"value",kind:"s32"},]},
-Opcode{stack_arity:Some((0,1)),id:"I64Const",mnemonic:"i64.const",prefix:0,code:66,feature:"mvp",nullable:None,fields:&[Field{name:"value",kind:"s64"},]},
-Opcode{stack_arity:Some((0,1)),id:"F32Const",mnemonic:"f32.const",prefix:0,code:67,feature:"mvp",nullable:None,fields:&[Field{name:"value",kind:"f32"},]},
-Opcode{stack_arity:Some((0,1)),id:"F64Const",mnemonic:"f64.const",prefix:0,code:68,feature:"mvp",nullable:None,fields:&[Field{name:"value",kind:"f64"},]},
-Opcode{stack_arity:Some((1,1)),id:"I32Eqz",mnemonic:"i32.eqz",prefix:0,code:69,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32Eq",mnemonic:"i32.eq",prefix:0,code:70,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32Ne",mnemonic:"i32.ne",prefix:0,code:71,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32LtS",mnemonic:"i32.lt_s",prefix:0,code:72,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32LtU",mnemonic:"i32.lt_u",prefix:0,code:73,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32GtS",mnemonic:"i32.gt_s",prefix:0,code:74,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32GtU",mnemonic:"i32.gt_u",prefix:0,code:75,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32LeS",mnemonic:"i32.le_s",prefix:0,code:76,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32LeU",mnemonic:"i32.le_u",prefix:0,code:77,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32GeS",mnemonic:"i32.ge_s",prefix:0,code:78,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32GeU",mnemonic:"i32.ge_u",prefix:0,code:79,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64Eqz",mnemonic:"i64.eqz",prefix:0,code:80,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64Eq",mnemonic:"i64.eq",prefix:0,code:81,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64Ne",mnemonic:"i64.ne",prefix:0,code:82,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64LtS",mnemonic:"i64.lt_s",prefix:0,code:83,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64LtU",mnemonic:"i64.lt_u",prefix:0,code:84,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64GtS",mnemonic:"i64.gt_s",prefix:0,code:85,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64GtU",mnemonic:"i64.gt_u",prefix:0,code:86,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64LeS",mnemonic:"i64.le_s",prefix:0,code:87,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64LeU",mnemonic:"i64.le_u",prefix:0,code:88,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64GeS",mnemonic:"i64.ge_s",prefix:0,code:89,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64GeU",mnemonic:"i64.ge_u",prefix:0,code:90,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32Eq",mnemonic:"f32.eq",prefix:0,code:91,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32Ne",mnemonic:"f32.ne",prefix:0,code:92,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32Lt",mnemonic:"f32.lt",prefix:0,code:93,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32Gt",mnemonic:"f32.gt",prefix:0,code:94,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32Le",mnemonic:"f32.le",prefix:0,code:95,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32Ge",mnemonic:"f32.ge",prefix:0,code:96,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64Eq",mnemonic:"f64.eq",prefix:0,code:97,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64Ne",mnemonic:"f64.ne",prefix:0,code:98,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64Lt",mnemonic:"f64.lt",prefix:0,code:99,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64Gt",mnemonic:"f64.gt",prefix:0,code:100,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64Le",mnemonic:"f64.le",prefix:0,code:101,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64Ge",mnemonic:"f64.ge",prefix:0,code:102,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32Clz",mnemonic:"i32.clz",prefix:0,code:103,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32Ctz",mnemonic:"i32.ctz",prefix:0,code:104,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32Popcnt",mnemonic:"i32.popcnt",prefix:0,code:105,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32Add",mnemonic:"i32.add",prefix:0,code:106,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32Sub",mnemonic:"i32.sub",prefix:0,code:107,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32Mul",mnemonic:"i32.mul",prefix:0,code:108,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32DivS",mnemonic:"i32.div_s",prefix:0,code:109,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32DivU",mnemonic:"i32.div_u",prefix:0,code:110,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32RemS",mnemonic:"i32.rem_s",prefix:0,code:111,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32RemU",mnemonic:"i32.rem_u",prefix:0,code:112,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32And",mnemonic:"i32.and",prefix:0,code:113,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32Or",mnemonic:"i32.or",prefix:0,code:114,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32Xor",mnemonic:"i32.xor",prefix:0,code:115,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32Shl",mnemonic:"i32.shl",prefix:0,code:116,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32ShrS",mnemonic:"i32.shr_s",prefix:0,code:117,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32ShrU",mnemonic:"i32.shr_u",prefix:0,code:118,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32Rotl",mnemonic:"i32.rotl",prefix:0,code:119,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32Rotr",mnemonic:"i32.rotr",prefix:0,code:120,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64Clz",mnemonic:"i64.clz",prefix:0,code:121,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64Ctz",mnemonic:"i64.ctz",prefix:0,code:122,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64Popcnt",mnemonic:"i64.popcnt",prefix:0,code:123,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64Add",mnemonic:"i64.add",prefix:0,code:124,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64Sub",mnemonic:"i64.sub",prefix:0,code:125,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64Mul",mnemonic:"i64.mul",prefix:0,code:126,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64DivS",mnemonic:"i64.div_s",prefix:0,code:127,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64DivU",mnemonic:"i64.div_u",prefix:0,code:128,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64RemS",mnemonic:"i64.rem_s",prefix:0,code:129,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64RemU",mnemonic:"i64.rem_u",prefix:0,code:130,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64And",mnemonic:"i64.and",prefix:0,code:131,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64Or",mnemonic:"i64.or",prefix:0,code:132,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64Xor",mnemonic:"i64.xor",prefix:0,code:133,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64Shl",mnemonic:"i64.shl",prefix:0,code:134,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64ShrS",mnemonic:"i64.shr_s",prefix:0,code:135,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64ShrU",mnemonic:"i64.shr_u",prefix:0,code:136,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64Rotl",mnemonic:"i64.rotl",prefix:0,code:137,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64Rotr",mnemonic:"i64.rotr",prefix:0,code:138,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F32Abs",mnemonic:"f32.abs",prefix:0,code:139,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F32Neg",mnemonic:"f32.neg",prefix:0,code:140,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F32Ceil",mnemonic:"f32.ceil",prefix:0,code:141,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F32Floor",mnemonic:"f32.floor",prefix:0,code:142,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F32Trunc",mnemonic:"f32.trunc",prefix:0,code:143,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F32Nearest",mnemonic:"f32.nearest",prefix:0,code:144,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F32Sqrt",mnemonic:"f32.sqrt",prefix:0,code:145,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32Add",mnemonic:"f32.add",prefix:0,code:146,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32Sub",mnemonic:"f32.sub",prefix:0,code:147,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32Mul",mnemonic:"f32.mul",prefix:0,code:148,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32Div",mnemonic:"f32.div",prefix:0,code:149,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32Min",mnemonic:"f32.min",prefix:0,code:150,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32Max",mnemonic:"f32.max",prefix:0,code:151,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32Copysign",mnemonic:"f32.copysign",prefix:0,code:152,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F64Abs",mnemonic:"f64.abs",prefix:0,code:153,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F64Neg",mnemonic:"f64.neg",prefix:0,code:154,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F64Ceil",mnemonic:"f64.ceil",prefix:0,code:155,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F64Floor",mnemonic:"f64.floor",prefix:0,code:156,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F64Trunc",mnemonic:"f64.trunc",prefix:0,code:157,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F64Nearest",mnemonic:"f64.nearest",prefix:0,code:158,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F64Sqrt",mnemonic:"f64.sqrt",prefix:0,code:159,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64Add",mnemonic:"f64.add",prefix:0,code:160,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64Sub",mnemonic:"f64.sub",prefix:0,code:161,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64Mul",mnemonic:"f64.mul",prefix:0,code:162,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64Div",mnemonic:"f64.div",prefix:0,code:163,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64Min",mnemonic:"f64.min",prefix:0,code:164,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64Max",mnemonic:"f64.max",prefix:0,code:165,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64Copysign",mnemonic:"f64.copysign",prefix:0,code:166,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32WrapI64",mnemonic:"i32.wrap_i64",prefix:0,code:167,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32TruncF32S",mnemonic:"i32.trunc_f32_s",prefix:0,code:168,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32TruncF32U",mnemonic:"i32.trunc_f32_u",prefix:0,code:169,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32TruncF64S",mnemonic:"i32.trunc_f64_s",prefix:0,code:170,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32TruncF64U",mnemonic:"i32.trunc_f64_u",prefix:0,code:171,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64ExtendI32S",mnemonic:"i64.extend_i32_s",prefix:0,code:172,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64ExtendI32U",mnemonic:"i64.extend_i32_u",prefix:0,code:173,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64TruncF32S",mnemonic:"i64.trunc_f32_s",prefix:0,code:174,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64TruncF32U",mnemonic:"i64.trunc_f32_u",prefix:0,code:175,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64TruncF64S",mnemonic:"i64.trunc_f64_s",prefix:0,code:176,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64TruncF64U",mnemonic:"i64.trunc_f64_u",prefix:0,code:177,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F32ConvertI32S",mnemonic:"f32.convert_i32_s",prefix:0,code:178,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F32ConvertI32U",mnemonic:"f32.convert_i32_u",prefix:0,code:179,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F32ConvertI64S",mnemonic:"f32.convert_i64_s",prefix:0,code:180,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F32ConvertI64U",mnemonic:"f32.convert_i64_u",prefix:0,code:181,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F32DemoteF64",mnemonic:"f32.demote_f64",prefix:0,code:182,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F64ConvertI32S",mnemonic:"f64.convert_i32_s",prefix:0,code:183,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F64ConvertI32U",mnemonic:"f64.convert_i32_u",prefix:0,code:184,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F64ConvertI64S",mnemonic:"f64.convert_i64_s",prefix:0,code:185,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F64ConvertI64U",mnemonic:"f64.convert_i64_u",prefix:0,code:186,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F64PromoteF32",mnemonic:"f64.promote_f32",prefix:0,code:187,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32ReinterpretF32",mnemonic:"i32.reinterpret_f32",prefix:0,code:188,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64ReinterpretF64",mnemonic:"i64.reinterpret_f64",prefix:0,code:189,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F32ReinterpretI32",mnemonic:"f32.reinterpret_i32",prefix:0,code:190,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F64ReinterpretI64",mnemonic:"f64.reinterpret_i64",prefix:0,code:191,feature:"mvp",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32Extend8S",mnemonic:"i32.extend8_s",prefix:0,code:192,feature:"sign_extension",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32Extend16S",mnemonic:"i32.extend16_s",prefix:0,code:193,feature:"sign_extension",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64Extend8S",mnemonic:"i64.extend8_s",prefix:0,code:194,feature:"sign_extension",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64Extend16S",mnemonic:"i64.extend16_s",prefix:0,code:195,feature:"sign_extension",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64Extend32S",mnemonic:"i64.extend32_s",prefix:0,code:196,feature:"sign_extension",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((0,1)),id:"RefNull",mnemonic:"ref.null",prefix:0,code:208,feature:"reference_types",nullable:None,fields:&[Field{name:"hty",kind:"heaptype"},]},
-Opcode{stack_arity:Some((1,1)),id:"RefIsNull",mnemonic:"ref.is_null",prefix:0,code:209,feature:"reference_types",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((0,1)),id:"RefFunc",mnemonic:"ref.func",prefix:0,code:210,feature:"reference_types",nullable:None,fields:&[Field{name:"function_index",kind:"u32"},]},
-Opcode{stack_arity:Some((2,1)),id:"RefEq",mnemonic:"ref.eq",prefix:0,code:211,feature:"gc",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"RefAsNonNull",mnemonic:"ref.as_non_null",prefix:0,code:212,feature:"function_references",nullable:Some(false),fields:&[]},
-Opcode{stack_arity:None,id:"BrOnNull",mnemonic:"br_on_null",prefix:0,code:213,feature:"function_references",nullable:None,fields:&[Field{name:"relative_depth",kind:"u32"},]},
-Opcode{stack_arity:None,id:"BrOnNonNull",mnemonic:"br_on_non_null",prefix:0,code:214,feature:"function_references",nullable:Some(false),fields:&[Field{name:"relative_depth",kind:"u32"},]},
-Opcode{stack_arity:Some((1,1)),id:"ContNew",mnemonic:"cont.new",prefix:0,code:224,feature:"stack_switching",nullable:None,fields:&[Field{name:"cont_type_index",kind:"u32"},]},
-Opcode{stack_arity:None,id:"ContBind",mnemonic:"cont.bind",prefix:0,code:225,feature:"stack_switching",nullable:None,fields:&[Field{name:"argument_index",kind:"u32"},Field{name:"result_index",kind:"u32"},]},
-Opcode{stack_arity:None,id:"Suspend",mnemonic:"suspend",prefix:0,code:226,feature:"stack_switching",nullable:None,fields:&[Field{name:"tag_index",kind:"u32"},]},
-Opcode{stack_arity:None,id:"Resume",mnemonic:"resume",prefix:0,code:227,feature:"stack_switching",nullable:None,fields:&[Field{name:"cont_type_index",kind:"u32"},Field{name:"resume_table",kind:"resume_table"},]},
-Opcode{stack_arity:None,id:"ResumeThrow",mnemonic:"resume_throw",prefix:0,code:228,feature:"stack_switching",nullable:None,fields:&[Field{name:"cont_type_index",kind:"u32"},Field{name:"tag_index",kind:"u32"},Field{name:"resume_table",kind:"resume_table"},]},
-Opcode{stack_arity:None,id:"ResumeThrowRef",mnemonic:"resume_throw_ref",prefix:0,code:229,feature:"stack_switching",nullable:None,fields:&[Field{name:"cont_type_index",kind:"u32"},Field{name:"resume_table",kind:"resume_table"},]},
-Opcode{stack_arity:None,id:"Switch",mnemonic:"switch",prefix:0,code:230,feature:"stack_switching",nullable:None,fields:&[Field{name:"cont_type_index",kind:"u32"},Field{name:"tag_index",kind:"u32"},]},
-Opcode{stack_arity:None,id:"StructNew",mnemonic:"struct.new",prefix:251,code:0,feature:"gc",nullable:None,fields:&[Field{name:"struct_type_index",kind:"u32"},]},
-Opcode{stack_arity:Some((0,1)),id:"StructNewDefault",mnemonic:"struct.new_default",prefix:251,code:1,feature:"gc",nullable:None,fields:&[Field{name:"struct_type_index",kind:"u32"},]},
-Opcode{stack_arity:Some((1,1)),id:"StructGet",mnemonic:"struct.get",prefix:251,code:2,feature:"gc",nullable:None,fields:&[Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
-Opcode{stack_arity:Some((1,1)),id:"StructGetS",mnemonic:"struct.get_s",prefix:251,code:3,feature:"gc",nullable:None,fields:&[Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
-Opcode{stack_arity:Some((1,1)),id:"StructGetU",mnemonic:"struct.get_u",prefix:251,code:4,feature:"gc",nullable:None,fields:&[Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
-Opcode{stack_arity:Some((2,0)),id:"StructSet",mnemonic:"struct.set",prefix:251,code:5,feature:"gc",nullable:None,fields:&[Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
-Opcode{stack_arity:Some((2,1)),id:"ArrayNew",mnemonic:"array.new",prefix:251,code:6,feature:"gc",nullable:None,fields:&[Field{name:"array_type_index",kind:"u32"},]},
-Opcode{stack_arity:Some((1,1)),id:"ArrayNewDefault",mnemonic:"array.new_default",prefix:251,code:7,feature:"gc",nullable:None,fields:&[Field{name:"array_type_index",kind:"u32"},]},
-Opcode{stack_arity:None,id:"ArrayNewFixed",mnemonic:"array.new_fixed",prefix:251,code:8,feature:"gc",nullable:None,fields:&[Field{name:"array_type_index",kind:"u32"},Field{name:"array_size",kind:"u32"},]},
-Opcode{stack_arity:Some((2,1)),id:"ArrayNewData",mnemonic:"array.new_data",prefix:251,code:9,feature:"gc",nullable:None,fields:&[Field{name:"array_type_index",kind:"u32"},Field{name:"array_data_index",kind:"u32"},]},
-Opcode{stack_arity:Some((2,1)),id:"ArrayNewElem",mnemonic:"array.new_elem",prefix:251,code:10,feature:"gc",nullable:None,fields:&[Field{name:"array_type_index",kind:"u32"},Field{name:"array_elem_index",kind:"u32"},]},
-Opcode{stack_arity:Some((2,1)),id:"ArrayGet",mnemonic:"array.get",prefix:251,code:11,feature:"gc",nullable:None,fields:&[Field{name:"array_type_index",kind:"u32"},]},
-Opcode{stack_arity:Some((2,1)),id:"ArrayGetS",mnemonic:"array.get_s",prefix:251,code:12,feature:"gc",nullable:None,fields:&[Field{name:"array_type_index",kind:"u32"},]},
-Opcode{stack_arity:Some((2,1)),id:"ArrayGetU",mnemonic:"array.get_u",prefix:251,code:13,feature:"gc",nullable:None,fields:&[Field{name:"array_type_index",kind:"u32"},]},
-Opcode{stack_arity:Some((3,0)),id:"ArraySet",mnemonic:"array.set",prefix:251,code:14,feature:"gc",nullable:None,fields:&[Field{name:"array_type_index",kind:"u32"},]},
-Opcode{stack_arity:Some((1,1)),id:"ArrayLen",mnemonic:"array.len",prefix:251,code:15,feature:"gc",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((4,0)),id:"ArrayFill",mnemonic:"array.fill",prefix:251,code:16,feature:"gc",nullable:None,fields:&[Field{name:"array_type_index",kind:"u32"},]},
-Opcode{stack_arity:Some((5,0)),id:"ArrayCopy",mnemonic:"array.copy",prefix:251,code:17,feature:"gc",nullable:None,fields:&[Field{name:"array_type_index_dst",kind:"u32"},Field{name:"array_type_index_src",kind:"u32"},]},
-Opcode{stack_arity:Some((4,0)),id:"ArrayInitData",mnemonic:"array.init_data",prefix:251,code:18,feature:"gc",nullable:None,fields:&[Field{name:"array_type_index",kind:"u32"},Field{name:"array_data_index",kind:"u32"},]},
-Opcode{stack_arity:Some((4,0)),id:"ArrayInitElem",mnemonic:"array.init_elem",prefix:251,code:19,feature:"gc",nullable:None,fields:&[Field{name:"array_type_index",kind:"u32"},Field{name:"array_elem_index",kind:"u32"},]},
-Opcode{stack_arity:Some((1,1)),id:"RefTestNonNull",mnemonic:"ref.test",prefix:251,code:20,feature:"gc",nullable:Some(false),fields:&[Field{name:"hty",kind:"heaptype"},]},
-Opcode{stack_arity:Some((1,1)),id:"RefTestNullable",mnemonic:"ref.test",prefix:251,code:21,feature:"gc",nullable:Some(true),fields:&[Field{name:"hty",kind:"heaptype"},]},
-Opcode{stack_arity:Some((1,1)),id:"RefCastNonNull",mnemonic:"ref.cast",prefix:251,code:22,feature:"gc",nullable:Some(false),fields:&[Field{name:"hty",kind:"heaptype"},]},
-Opcode{stack_arity:Some((1,1)),id:"RefCastNullable",mnemonic:"ref.cast",prefix:251,code:23,feature:"gc",nullable:Some(true),fields:&[Field{name:"hty",kind:"heaptype"},]},
-Opcode{stack_arity:None,id:"BrOnCast",mnemonic:"br_on_cast",prefix:251,code:24,feature:"gc",nullable:None,fields:&[Field{name:"cast",kind:"cast"},]},
-Opcode{stack_arity:None,id:"BrOnCastFail",mnemonic:"br_on_cast_fail",prefix:251,code:25,feature:"gc",nullable:None,fields:&[Field{name:"cast",kind:"cast"},]},
-Opcode{stack_arity:Some((1,1)),id:"AnyConvertExtern",mnemonic:"any.convert_extern",prefix:251,code:26,feature:"gc",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"ExternConvertAny",mnemonic:"extern.convert_any",prefix:251,code:27,feature:"gc",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"RefI31",mnemonic:"ref.i31",prefix:251,code:28,feature:"gc",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I31GetS",mnemonic:"i31.get_s",prefix:251,code:29,feature:"gc",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I31GetU",mnemonic:"i31.get_u",prefix:251,code:30,feature:"gc",nullable:None,fields:&[]},
-Opcode{stack_arity:None,id:"StructNewDesc",mnemonic:"struct.new_desc",prefix:251,code:32,feature:"custom_descriptors",nullable:None,fields:&[Field{name:"struct_type_index",kind:"u32"},]},
-Opcode{stack_arity:Some((1,1)),id:"StructNewDefaultDesc",mnemonic:"struct.new_default_desc",prefix:251,code:33,feature:"custom_descriptors",nullable:None,fields:&[Field{name:"struct_type_index",kind:"u32"},]},
-Opcode{stack_arity:Some((1,1)),id:"RefGetDesc",mnemonic:"ref.get_desc",prefix:251,code:34,feature:"custom_descriptors",nullable:None,fields:&[Field{name:"type_index",kind:"u32"},]},
-Opcode{stack_arity:Some((2,1)),id:"RefCastDescEqNonNull",mnemonic:"ref.cast_desc_eq",prefix:251,code:35,feature:"custom_descriptors",nullable:Some(false),fields:&[Field{name:"hty",kind:"heaptype"},]},
-Opcode{stack_arity:Some((2,1)),id:"RefCastDescEqNullable",mnemonic:"ref.cast_desc_eq",prefix:251,code:36,feature:"custom_descriptors",nullable:Some(true),fields:&[Field{name:"hty",kind:"heaptype"},]},
-Opcode{stack_arity:None,id:"BrOnCastDescEq",mnemonic:"br_on_cast_desc_eq",prefix:251,code:37,feature:"custom_descriptors",nullable:None,fields:&[Field{name:"cast",kind:"cast"},]},
-Opcode{stack_arity:None,id:"BrOnCastDescEqFail",mnemonic:"br_on_cast_desc_eq_fail",prefix:251,code:38,feature:"custom_descriptors",nullable:None,fields:&[Field{name:"cast",kind:"cast"},]},
-Opcode{stack_arity:Some((1,1)),id:"I32TruncSatF32S",mnemonic:"i32.trunc_sat_f32_s",prefix:252,code:0,feature:"saturating_float_to_int",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32TruncSatF32U",mnemonic:"i32.trunc_sat_f32_u",prefix:252,code:1,feature:"saturating_float_to_int",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32TruncSatF64S",mnemonic:"i32.trunc_sat_f64_s",prefix:252,code:2,feature:"saturating_float_to_int",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32TruncSatF64U",mnemonic:"i32.trunc_sat_f64_u",prefix:252,code:3,feature:"saturating_float_to_int",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64TruncSatF32S",mnemonic:"i64.trunc_sat_f32_s",prefix:252,code:4,feature:"saturating_float_to_int",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64TruncSatF32U",mnemonic:"i64.trunc_sat_f32_u",prefix:252,code:5,feature:"saturating_float_to_int",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64TruncSatF64S",mnemonic:"i64.trunc_sat_f64_s",prefix:252,code:6,feature:"saturating_float_to_int",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64TruncSatF64U",mnemonic:"i64.trunc_sat_f64_u",prefix:252,code:7,feature:"saturating_float_to_int",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((3,0)),id:"MemoryInit",mnemonic:"memory.init",prefix:252,code:8,feature:"bulk_memory",nullable:None,fields:&[Field{name:"data_index",kind:"u32"},Field{name:"mem",kind:"u32"},]},
-Opcode{stack_arity:Some((0,0)),id:"DataDrop",mnemonic:"data.drop",prefix:252,code:9,feature:"bulk_memory",nullable:None,fields:&[Field{name:"data_index",kind:"u32"},]},
-Opcode{stack_arity:Some((3,0)),id:"MemoryCopy",mnemonic:"memory.copy",prefix:252,code:10,feature:"bulk_memory",nullable:None,fields:&[Field{name:"dst_mem",kind:"u32"},Field{name:"src_mem",kind:"u32"},]},
-Opcode{stack_arity:Some((3,0)),id:"MemoryFill",mnemonic:"memory.fill",prefix:252,code:11,feature:"bulk_memory",nullable:None,fields:&[Field{name:"mem",kind:"u32"},]},
-Opcode{stack_arity:Some((3,0)),id:"TableInit",mnemonic:"table.init",prefix:252,code:12,feature:"bulk_memory",nullable:None,fields:&[Field{name:"elem_index",kind:"u32"},Field{name:"table",kind:"u32"},]},
-Opcode{stack_arity:Some((0,0)),id:"ElemDrop",mnemonic:"elem.drop",prefix:252,code:13,feature:"bulk_memory",nullable:None,fields:&[Field{name:"elem_index",kind:"u32"},]},
-Opcode{stack_arity:Some((3,0)),id:"TableCopy",mnemonic:"table.copy",prefix:252,code:14,feature:"bulk_memory",nullable:None,fields:&[Field{name:"dst_table",kind:"u32"},Field{name:"src_table",kind:"u32"},]},
-Opcode{stack_arity:Some((2,1)),id:"TableGrow",mnemonic:"table.grow",prefix:252,code:15,feature:"reference_types",nullable:None,fields:&[Field{name:"table",kind:"u32"},]},
-Opcode{stack_arity:Some((0,1)),id:"TableSize",mnemonic:"table.size",prefix:252,code:16,feature:"reference_types",nullable:None,fields:&[Field{name:"table",kind:"u32"},]},
-Opcode{stack_arity:Some((3,0)),id:"TableFill",mnemonic:"table.fill",prefix:252,code:17,feature:"reference_types",nullable:None,fields:&[Field{name:"table",kind:"u32"},]},
-Opcode{stack_arity:Some((2,0)),id:"MemoryDiscard",mnemonic:"memory.discard",prefix:252,code:18,feature:"memory_control",nullable:None,fields:&[Field{name:"mem",kind:"u32"},]},
-Opcode{stack_arity:Some((4,2)),id:"I64Add128",mnemonic:"i64.add128",prefix:252,code:19,feature:"wide_arithmetic",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((4,2)),id:"I64Sub128",mnemonic:"i64.sub128",prefix:252,code:20,feature:"wide_arithmetic",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,2)),id:"I64MulWideS",mnemonic:"i64.mul_wide_s",prefix:252,code:21,feature:"wide_arithmetic",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,2)),id:"I64MulWideU",mnemonic:"i64.mul_wide_u",prefix:252,code:22,feature:"wide_arithmetic",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"V128Load",mnemonic:"v128.load",prefix:253,code:0,feature:"simd",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"V128Load8x8S",mnemonic:"v128.load8x8_s",prefix:253,code:1,feature:"simd",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"V128Load8x8U",mnemonic:"v128.load8x8_u",prefix:253,code:2,feature:"simd",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"V128Load16x4S",mnemonic:"v128.load16x4_s",prefix:253,code:3,feature:"simd",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"V128Load16x4U",mnemonic:"v128.load16x4_u",prefix:253,code:4,feature:"simd",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"V128Load32x2S",mnemonic:"v128.load32x2_s",prefix:253,code:5,feature:"simd",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"V128Load32x2U",mnemonic:"v128.load32x2_u",prefix:253,code:6,feature:"simd",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"V128Load8Splat",mnemonic:"v128.load8_splat",prefix:253,code:7,feature:"simd",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"V128Load16Splat",mnemonic:"v128.load16_splat",prefix:253,code:8,feature:"simd",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"V128Load32Splat",mnemonic:"v128.load32_splat",prefix:253,code:9,feature:"simd",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"V128Load64Splat",mnemonic:"v128.load64_splat",prefix:253,code:10,feature:"simd",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,0)),id:"V128Store",mnemonic:"v128.store",prefix:253,code:11,feature:"simd",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((0,1)),id:"V128Const",mnemonic:"v128.const",prefix:253,code:12,feature:"simd",nullable:None,fields:&[Field{name:"value",kind:"v128"},]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16Shuffle",mnemonic:"i8x16.shuffle",prefix:253,code:13,feature:"simd",nullable:None,fields:&[Field{name:"lanes",kind:"shuffle"},]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16Swizzle",mnemonic:"i8x16.swizzle",prefix:253,code:14,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I8x16Splat",mnemonic:"i8x16.splat",prefix:253,code:15,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I16x8Splat",mnemonic:"i16x8.splat",prefix:253,code:16,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32x4Splat",mnemonic:"i32x4.splat",prefix:253,code:17,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64x2Splat",mnemonic:"i64x2.splat",prefix:253,code:18,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F32x4Splat",mnemonic:"f32x4.splat",prefix:253,code:19,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F64x2Splat",mnemonic:"f64x2.splat",prefix:253,code:20,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I8x16ExtractLaneS",mnemonic:"i8x16.extract_lane_s",prefix:253,code:21,feature:"simd",nullable:None,fields:&[Field{name:"lane",kind:"lane"},]},
-Opcode{stack_arity:Some((1,1)),id:"I8x16ExtractLaneU",mnemonic:"i8x16.extract_lane_u",prefix:253,code:22,feature:"simd",nullable:None,fields:&[Field{name:"lane",kind:"lane"},]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16ReplaceLane",mnemonic:"i8x16.replace_lane",prefix:253,code:23,feature:"simd",nullable:None,fields:&[Field{name:"lane",kind:"lane"},]},
-Opcode{stack_arity:Some((1,1)),id:"I16x8ExtractLaneS",mnemonic:"i16x8.extract_lane_s",prefix:253,code:24,feature:"simd",nullable:None,fields:&[Field{name:"lane",kind:"lane"},]},
-Opcode{stack_arity:Some((1,1)),id:"I16x8ExtractLaneU",mnemonic:"i16x8.extract_lane_u",prefix:253,code:25,feature:"simd",nullable:None,fields:&[Field{name:"lane",kind:"lane"},]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8ReplaceLane",mnemonic:"i16x8.replace_lane",prefix:253,code:26,feature:"simd",nullable:None,fields:&[Field{name:"lane",kind:"lane"},]},
-Opcode{stack_arity:Some((1,1)),id:"I32x4ExtractLane",mnemonic:"i32x4.extract_lane",prefix:253,code:27,feature:"simd",nullable:None,fields:&[Field{name:"lane",kind:"lane"},]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4ReplaceLane",mnemonic:"i32x4.replace_lane",prefix:253,code:28,feature:"simd",nullable:None,fields:&[Field{name:"lane",kind:"lane"},]},
-Opcode{stack_arity:Some((1,1)),id:"I64x2ExtractLane",mnemonic:"i64x2.extract_lane",prefix:253,code:29,feature:"simd",nullable:None,fields:&[Field{name:"lane",kind:"lane"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64x2ReplaceLane",mnemonic:"i64x2.replace_lane",prefix:253,code:30,feature:"simd",nullable:None,fields:&[Field{name:"lane",kind:"lane"},]},
-Opcode{stack_arity:Some((1,1)),id:"F32x4ExtractLane",mnemonic:"f32x4.extract_lane",prefix:253,code:31,feature:"simd",nullable:None,fields:&[Field{name:"lane",kind:"lane"},]},
-Opcode{stack_arity:Some((2,1)),id:"F32x4ReplaceLane",mnemonic:"f32x4.replace_lane",prefix:253,code:32,feature:"simd",nullable:None,fields:&[Field{name:"lane",kind:"lane"},]},
-Opcode{stack_arity:Some((1,1)),id:"F64x2ExtractLane",mnemonic:"f64x2.extract_lane",prefix:253,code:33,feature:"simd",nullable:None,fields:&[Field{name:"lane",kind:"lane"},]},
-Opcode{stack_arity:Some((2,1)),id:"F64x2ReplaceLane",mnemonic:"f64x2.replace_lane",prefix:253,code:34,feature:"simd",nullable:None,fields:&[Field{name:"lane",kind:"lane"},]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16Eq",mnemonic:"i8x16.eq",prefix:253,code:35,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16Ne",mnemonic:"i8x16.ne",prefix:253,code:36,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16LtS",mnemonic:"i8x16.lt_s",prefix:253,code:37,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16LtU",mnemonic:"i8x16.lt_u",prefix:253,code:38,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16GtS",mnemonic:"i8x16.gt_s",prefix:253,code:39,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16GtU",mnemonic:"i8x16.gt_u",prefix:253,code:40,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16LeS",mnemonic:"i8x16.le_s",prefix:253,code:41,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16LeU",mnemonic:"i8x16.le_u",prefix:253,code:42,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16GeS",mnemonic:"i8x16.ge_s",prefix:253,code:43,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16GeU",mnemonic:"i8x16.ge_u",prefix:253,code:44,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8Eq",mnemonic:"i16x8.eq",prefix:253,code:45,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8Ne",mnemonic:"i16x8.ne",prefix:253,code:46,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8LtS",mnemonic:"i16x8.lt_s",prefix:253,code:47,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8LtU",mnemonic:"i16x8.lt_u",prefix:253,code:48,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8GtS",mnemonic:"i16x8.gt_s",prefix:253,code:49,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8GtU",mnemonic:"i16x8.gt_u",prefix:253,code:50,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8LeS",mnemonic:"i16x8.le_s",prefix:253,code:51,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8LeU",mnemonic:"i16x8.le_u",prefix:253,code:52,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8GeS",mnemonic:"i16x8.ge_s",prefix:253,code:53,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8GeU",mnemonic:"i16x8.ge_u",prefix:253,code:54,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4Eq",mnemonic:"i32x4.eq",prefix:253,code:55,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4Ne",mnemonic:"i32x4.ne",prefix:253,code:56,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4LtS",mnemonic:"i32x4.lt_s",prefix:253,code:57,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4LtU",mnemonic:"i32x4.lt_u",prefix:253,code:58,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4GtS",mnemonic:"i32x4.gt_s",prefix:253,code:59,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4GtU",mnemonic:"i32x4.gt_u",prefix:253,code:60,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4LeS",mnemonic:"i32x4.le_s",prefix:253,code:61,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4LeU",mnemonic:"i32x4.le_u",prefix:253,code:62,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4GeS",mnemonic:"i32x4.ge_s",prefix:253,code:63,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4GeU",mnemonic:"i32x4.ge_u",prefix:253,code:64,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32x4Eq",mnemonic:"f32x4.eq",prefix:253,code:65,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32x4Ne",mnemonic:"f32x4.ne",prefix:253,code:66,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32x4Lt",mnemonic:"f32x4.lt",prefix:253,code:67,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32x4Gt",mnemonic:"f32x4.gt",prefix:253,code:68,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32x4Le",mnemonic:"f32x4.le",prefix:253,code:69,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32x4Ge",mnemonic:"f32x4.ge",prefix:253,code:70,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64x2Eq",mnemonic:"f64x2.eq",prefix:253,code:71,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64x2Ne",mnemonic:"f64x2.ne",prefix:253,code:72,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64x2Lt",mnemonic:"f64x2.lt",prefix:253,code:73,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64x2Gt",mnemonic:"f64x2.gt",prefix:253,code:74,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64x2Le",mnemonic:"f64x2.le",prefix:253,code:75,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64x2Ge",mnemonic:"f64x2.ge",prefix:253,code:76,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"V128Not",mnemonic:"v128.not",prefix:253,code:77,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"V128And",mnemonic:"v128.and",prefix:253,code:78,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"V128AndNot",mnemonic:"v128.andnot",prefix:253,code:79,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"V128Or",mnemonic:"v128.or",prefix:253,code:80,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"V128Xor",mnemonic:"v128.xor",prefix:253,code:81,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((3,1)),id:"V128Bitselect",mnemonic:"v128.bitselect",prefix:253,code:82,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"V128AnyTrue",mnemonic:"v128.any_true",prefix:253,code:83,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"V128Load8Lane",mnemonic:"v128.load8_lane",prefix:253,code:84,feature:"simd",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},Field{name:"lane",kind:"lane"},]},
-Opcode{stack_arity:Some((2,1)),id:"V128Load16Lane",mnemonic:"v128.load16_lane",prefix:253,code:85,feature:"simd",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},Field{name:"lane",kind:"lane"},]},
-Opcode{stack_arity:Some((2,1)),id:"V128Load32Lane",mnemonic:"v128.load32_lane",prefix:253,code:86,feature:"simd",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},Field{name:"lane",kind:"lane"},]},
-Opcode{stack_arity:Some((2,1)),id:"V128Load64Lane",mnemonic:"v128.load64_lane",prefix:253,code:87,feature:"simd",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},Field{name:"lane",kind:"lane"},]},
-Opcode{stack_arity:Some((2,0)),id:"V128Store8Lane",mnemonic:"v128.store8_lane",prefix:253,code:88,feature:"simd",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},Field{name:"lane",kind:"lane"},]},
-Opcode{stack_arity:Some((2,0)),id:"V128Store16Lane",mnemonic:"v128.store16_lane",prefix:253,code:89,feature:"simd",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},Field{name:"lane",kind:"lane"},]},
-Opcode{stack_arity:Some((2,0)),id:"V128Store32Lane",mnemonic:"v128.store32_lane",prefix:253,code:90,feature:"simd",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},Field{name:"lane",kind:"lane"},]},
-Opcode{stack_arity:Some((2,0)),id:"V128Store64Lane",mnemonic:"v128.store64_lane",prefix:253,code:91,feature:"simd",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},Field{name:"lane",kind:"lane"},]},
-Opcode{stack_arity:Some((1,1)),id:"V128Load32Zero",mnemonic:"v128.load32_zero",prefix:253,code:92,feature:"simd",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"V128Load64Zero",mnemonic:"v128.load64_zero",prefix:253,code:93,feature:"simd",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"F32x4DemoteF64x2Zero",mnemonic:"f32x4.demote_f64x2_zero",prefix:253,code:94,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F64x2PromoteLowF32x4",mnemonic:"f64x2.promote_low_f32x4",prefix:253,code:95,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I8x16Abs",mnemonic:"i8x16.abs",prefix:253,code:96,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I8x16Neg",mnemonic:"i8x16.neg",prefix:253,code:97,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I8x16Popcnt",mnemonic:"i8x16.popcnt",prefix:253,code:98,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I8x16AllTrue",mnemonic:"i8x16.all_true",prefix:253,code:99,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I8x16Bitmask",mnemonic:"i8x16.bitmask",prefix:253,code:100,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16NarrowI16x8S",mnemonic:"i8x16.narrow_i16x8_s",prefix:253,code:101,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16NarrowI16x8U",mnemonic:"i8x16.narrow_i16x8_u",prefix:253,code:102,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F32x4Ceil",mnemonic:"f32x4.ceil",prefix:253,code:103,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F32x4Floor",mnemonic:"f32x4.floor",prefix:253,code:104,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F32x4Trunc",mnemonic:"f32x4.trunc",prefix:253,code:105,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F32x4Nearest",mnemonic:"f32x4.nearest",prefix:253,code:106,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16Shl",mnemonic:"i8x16.shl",prefix:253,code:107,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16ShrS",mnemonic:"i8x16.shr_s",prefix:253,code:108,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16ShrU",mnemonic:"i8x16.shr_u",prefix:253,code:109,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16Add",mnemonic:"i8x16.add",prefix:253,code:110,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16AddSatS",mnemonic:"i8x16.add_sat_s",prefix:253,code:111,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16AddSatU",mnemonic:"i8x16.add_sat_u",prefix:253,code:112,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16Sub",mnemonic:"i8x16.sub",prefix:253,code:113,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16SubSatS",mnemonic:"i8x16.sub_sat_s",prefix:253,code:114,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16SubSatU",mnemonic:"i8x16.sub_sat_u",prefix:253,code:115,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F64x2Ceil",mnemonic:"f64x2.ceil",prefix:253,code:116,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F64x2Floor",mnemonic:"f64x2.floor",prefix:253,code:117,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16MinS",mnemonic:"i8x16.min_s",prefix:253,code:118,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16MinU",mnemonic:"i8x16.min_u",prefix:253,code:119,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16MaxS",mnemonic:"i8x16.max_s",prefix:253,code:120,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16MaxU",mnemonic:"i8x16.max_u",prefix:253,code:121,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F64x2Trunc",mnemonic:"f64x2.trunc",prefix:253,code:122,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16AvgrU",mnemonic:"i8x16.avgr_u",prefix:253,code:123,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I16x8ExtAddPairwiseI8x16S",mnemonic:"i16x8.extadd_pairwise_i8x16_s",prefix:253,code:124,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I16x8ExtAddPairwiseI8x16U",mnemonic:"i16x8.extadd_pairwise_i8x16_u",prefix:253,code:125,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32x4ExtAddPairwiseI16x8S",mnemonic:"i32x4.extadd_pairwise_i16x8_s",prefix:253,code:126,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32x4ExtAddPairwiseI16x8U",mnemonic:"i32x4.extadd_pairwise_i16x8_u",prefix:253,code:127,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I16x8Abs",mnemonic:"i16x8.abs",prefix:253,code:128,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I16x8Neg",mnemonic:"i16x8.neg",prefix:253,code:129,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8Q15MulrSatS",mnemonic:"i16x8.q15mulr_sat_s",prefix:253,code:130,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I16x8AllTrue",mnemonic:"i16x8.all_true",prefix:253,code:131,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I16x8Bitmask",mnemonic:"i16x8.bitmask",prefix:253,code:132,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8NarrowI32x4S",mnemonic:"i16x8.narrow_i32x4_s",prefix:253,code:133,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8NarrowI32x4U",mnemonic:"i16x8.narrow_i32x4_u",prefix:253,code:134,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I16x8ExtendLowI8x16S",mnemonic:"i16x8.extend_low_i8x16_s",prefix:253,code:135,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I16x8ExtendHighI8x16S",mnemonic:"i16x8.extend_high_i8x16_s",prefix:253,code:136,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I16x8ExtendLowI8x16U",mnemonic:"i16x8.extend_low_i8x16_u",prefix:253,code:137,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I16x8ExtendHighI8x16U",mnemonic:"i16x8.extend_high_i8x16_u",prefix:253,code:138,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8Shl",mnemonic:"i16x8.shl",prefix:253,code:139,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8ShrS",mnemonic:"i16x8.shr_s",prefix:253,code:140,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8ShrU",mnemonic:"i16x8.shr_u",prefix:253,code:141,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8Add",mnemonic:"i16x8.add",prefix:253,code:142,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8AddSatS",mnemonic:"i16x8.add_sat_s",prefix:253,code:143,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8AddSatU",mnemonic:"i16x8.add_sat_u",prefix:253,code:144,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8Sub",mnemonic:"i16x8.sub",prefix:253,code:145,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8SubSatS",mnemonic:"i16x8.sub_sat_s",prefix:253,code:146,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8SubSatU",mnemonic:"i16x8.sub_sat_u",prefix:253,code:147,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F64x2Nearest",mnemonic:"f64x2.nearest",prefix:253,code:148,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8Mul",mnemonic:"i16x8.mul",prefix:253,code:149,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8MinS",mnemonic:"i16x8.min_s",prefix:253,code:150,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8MinU",mnemonic:"i16x8.min_u",prefix:253,code:151,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8MaxS",mnemonic:"i16x8.max_s",prefix:253,code:152,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8MaxU",mnemonic:"i16x8.max_u",prefix:253,code:153,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8AvgrU",mnemonic:"i16x8.avgr_u",prefix:253,code:155,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8ExtMulLowI8x16S",mnemonic:"i16x8.extmul_low_i8x16_s",prefix:253,code:156,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8ExtMulHighI8x16S",mnemonic:"i16x8.extmul_high_i8x16_s",prefix:253,code:157,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8ExtMulLowI8x16U",mnemonic:"i16x8.extmul_low_i8x16_u",prefix:253,code:158,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8ExtMulHighI8x16U",mnemonic:"i16x8.extmul_high_i8x16_u",prefix:253,code:159,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32x4Abs",mnemonic:"i32x4.abs",prefix:253,code:160,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32x4Neg",mnemonic:"i32x4.neg",prefix:253,code:161,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32x4AllTrue",mnemonic:"i32x4.all_true",prefix:253,code:163,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32x4Bitmask",mnemonic:"i32x4.bitmask",prefix:253,code:164,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32x4ExtendLowI16x8S",mnemonic:"i32x4.extend_low_i16x8_s",prefix:253,code:167,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32x4ExtendHighI16x8S",mnemonic:"i32x4.extend_high_i16x8_s",prefix:253,code:168,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32x4ExtendLowI16x8U",mnemonic:"i32x4.extend_low_i16x8_u",prefix:253,code:169,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32x4ExtendHighI16x8U",mnemonic:"i32x4.extend_high_i16x8_u",prefix:253,code:170,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4Shl",mnemonic:"i32x4.shl",prefix:253,code:171,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4ShrS",mnemonic:"i32x4.shr_s",prefix:253,code:172,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4ShrU",mnemonic:"i32x4.shr_u",prefix:253,code:173,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4Add",mnemonic:"i32x4.add",prefix:253,code:174,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4Sub",mnemonic:"i32x4.sub",prefix:253,code:177,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4Mul",mnemonic:"i32x4.mul",prefix:253,code:181,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4MinS",mnemonic:"i32x4.min_s",prefix:253,code:182,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4MinU",mnemonic:"i32x4.min_u",prefix:253,code:183,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4MaxS",mnemonic:"i32x4.max_s",prefix:253,code:184,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4MaxU",mnemonic:"i32x4.max_u",prefix:253,code:185,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4DotI16x8S",mnemonic:"i32x4.dot_i16x8_s",prefix:253,code:186,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4ExtMulLowI16x8S",mnemonic:"i32x4.extmul_low_i16x8_s",prefix:253,code:188,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4ExtMulHighI16x8S",mnemonic:"i32x4.extmul_high_i16x8_s",prefix:253,code:189,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4ExtMulLowI16x8U",mnemonic:"i32x4.extmul_low_i16x8_u",prefix:253,code:190,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I32x4ExtMulHighI16x8U",mnemonic:"i32x4.extmul_high_i16x8_u",prefix:253,code:191,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64x2Abs",mnemonic:"i64x2.abs",prefix:253,code:192,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64x2Neg",mnemonic:"i64x2.neg",prefix:253,code:193,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64x2AllTrue",mnemonic:"i64x2.all_true",prefix:253,code:195,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64x2Bitmask",mnemonic:"i64x2.bitmask",prefix:253,code:196,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64x2ExtendLowI32x4S",mnemonic:"i64x2.extend_low_i32x4_s",prefix:253,code:199,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64x2ExtendHighI32x4S",mnemonic:"i64x2.extend_high_i32x4_s",prefix:253,code:200,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64x2ExtendLowI32x4U",mnemonic:"i64x2.extend_low_i32x4_u",prefix:253,code:201,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I64x2ExtendHighI32x4U",mnemonic:"i64x2.extend_high_i32x4_u",prefix:253,code:202,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64x2Shl",mnemonic:"i64x2.shl",prefix:253,code:203,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64x2ShrS",mnemonic:"i64x2.shr_s",prefix:253,code:204,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64x2ShrU",mnemonic:"i64x2.shr_u",prefix:253,code:205,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64x2Add",mnemonic:"i64x2.add",prefix:253,code:206,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64x2Sub",mnemonic:"i64x2.sub",prefix:253,code:209,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64x2Mul",mnemonic:"i64x2.mul",prefix:253,code:213,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64x2Eq",mnemonic:"i64x2.eq",prefix:253,code:214,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64x2Ne",mnemonic:"i64x2.ne",prefix:253,code:215,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64x2LtS",mnemonic:"i64x2.lt_s",prefix:253,code:216,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64x2GtS",mnemonic:"i64x2.gt_s",prefix:253,code:217,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64x2LeS",mnemonic:"i64x2.le_s",prefix:253,code:218,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64x2GeS",mnemonic:"i64x2.ge_s",prefix:253,code:219,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64x2ExtMulLowI32x4S",mnemonic:"i64x2.extmul_low_i32x4_s",prefix:253,code:220,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64x2ExtMulHighI32x4S",mnemonic:"i64x2.extmul_high_i32x4_s",prefix:253,code:221,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64x2ExtMulLowI32x4U",mnemonic:"i64x2.extmul_low_i32x4_u",prefix:253,code:222,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I64x2ExtMulHighI32x4U",mnemonic:"i64x2.extmul_high_i32x4_u",prefix:253,code:223,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F32x4Abs",mnemonic:"f32x4.abs",prefix:253,code:224,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F32x4Neg",mnemonic:"f32x4.neg",prefix:253,code:225,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F32x4Sqrt",mnemonic:"f32x4.sqrt",prefix:253,code:227,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32x4Add",mnemonic:"f32x4.add",prefix:253,code:228,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32x4Sub",mnemonic:"f32x4.sub",prefix:253,code:229,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32x4Mul",mnemonic:"f32x4.mul",prefix:253,code:230,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32x4Div",mnemonic:"f32x4.div",prefix:253,code:231,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32x4Min",mnemonic:"f32x4.min",prefix:253,code:232,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32x4Max",mnemonic:"f32x4.max",prefix:253,code:233,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32x4PMin",mnemonic:"f32x4.pmin",prefix:253,code:234,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32x4PMax",mnemonic:"f32x4.pmax",prefix:253,code:235,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F64x2Abs",mnemonic:"f64x2.abs",prefix:253,code:236,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F64x2Neg",mnemonic:"f64x2.neg",prefix:253,code:237,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F64x2Sqrt",mnemonic:"f64x2.sqrt",prefix:253,code:239,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64x2Add",mnemonic:"f64x2.add",prefix:253,code:240,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64x2Sub",mnemonic:"f64x2.sub",prefix:253,code:241,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64x2Mul",mnemonic:"f64x2.mul",prefix:253,code:242,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64x2Div",mnemonic:"f64x2.div",prefix:253,code:243,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64x2Min",mnemonic:"f64x2.min",prefix:253,code:244,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64x2Max",mnemonic:"f64x2.max",prefix:253,code:245,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64x2PMin",mnemonic:"f64x2.pmin",prefix:253,code:246,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64x2PMax",mnemonic:"f64x2.pmax",prefix:253,code:247,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32x4TruncSatF32x4S",mnemonic:"i32x4.trunc_sat_f32x4_s",prefix:253,code:248,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32x4TruncSatF32x4U",mnemonic:"i32x4.trunc_sat_f32x4_u",prefix:253,code:249,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F32x4ConvertI32x4S",mnemonic:"f32x4.convert_i32x4_s",prefix:253,code:250,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F32x4ConvertI32x4U",mnemonic:"f32x4.convert_i32x4_u",prefix:253,code:251,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32x4TruncSatF64x2SZero",mnemonic:"i32x4.trunc_sat_f64x2_s_zero",prefix:253,code:252,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32x4TruncSatF64x2UZero",mnemonic:"i32x4.trunc_sat_f64x2_u_zero",prefix:253,code:253,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F64x2ConvertLowI32x4S",mnemonic:"f64x2.convert_low_i32x4_s",prefix:253,code:254,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"F64x2ConvertLowI32x4U",mnemonic:"f64x2.convert_low_i32x4_u",prefix:253,code:255,feature:"simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I8x16RelaxedSwizzle",mnemonic:"i8x16.relaxed_swizzle",prefix:253,code:256,feature:"relaxed_simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32x4RelaxedTruncF32x4S",mnemonic:"i32x4.relaxed_trunc_f32x4_s",prefix:253,code:257,feature:"relaxed_simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32x4RelaxedTruncF32x4U",mnemonic:"i32x4.relaxed_trunc_f32x4_u",prefix:253,code:258,feature:"relaxed_simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32x4RelaxedTruncF64x2SZero",mnemonic:"i32x4.relaxed_trunc_f64x2_s_zero",prefix:253,code:259,feature:"relaxed_simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((1,1)),id:"I32x4RelaxedTruncF64x2UZero",mnemonic:"i32x4.relaxed_trunc_f64x2_u_zero",prefix:253,code:260,feature:"relaxed_simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((3,1)),id:"F32x4RelaxedMadd",mnemonic:"f32x4.relaxed_madd",prefix:253,code:261,feature:"relaxed_simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((3,1)),id:"F32x4RelaxedNmadd",mnemonic:"f32x4.relaxed_nmadd",prefix:253,code:262,feature:"relaxed_simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((3,1)),id:"F64x2RelaxedMadd",mnemonic:"f64x2.relaxed_madd",prefix:253,code:263,feature:"relaxed_simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((3,1)),id:"F64x2RelaxedNmadd",mnemonic:"f64x2.relaxed_nmadd",prefix:253,code:264,feature:"relaxed_simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((3,1)),id:"I8x16RelaxedLaneselect",mnemonic:"i8x16.relaxed_laneselect",prefix:253,code:265,feature:"relaxed_simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((3,1)),id:"I16x8RelaxedLaneselect",mnemonic:"i16x8.relaxed_laneselect",prefix:253,code:266,feature:"relaxed_simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((3,1)),id:"I32x4RelaxedLaneselect",mnemonic:"i32x4.relaxed_laneselect",prefix:253,code:267,feature:"relaxed_simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((3,1)),id:"I64x2RelaxedLaneselect",mnemonic:"i64x2.relaxed_laneselect",prefix:253,code:268,feature:"relaxed_simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32x4RelaxedMin",mnemonic:"f32x4.relaxed_min",prefix:253,code:269,feature:"relaxed_simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F32x4RelaxedMax",mnemonic:"f32x4.relaxed_max",prefix:253,code:270,feature:"relaxed_simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64x2RelaxedMin",mnemonic:"f64x2.relaxed_min",prefix:253,code:271,feature:"relaxed_simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"F64x2RelaxedMax",mnemonic:"f64x2.relaxed_max",prefix:253,code:272,feature:"relaxed_simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8RelaxedQ15mulrS",mnemonic:"i16x8.relaxed_q15mulr_s",prefix:253,code:273,feature:"relaxed_simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"I16x8RelaxedDotI8x16I7x16S",mnemonic:"i16x8.relaxed_dot_i8x16_i7x16_s",prefix:253,code:274,feature:"relaxed_simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((3,1)),id:"I32x4RelaxedDotI8x16I7x16AddS",mnemonic:"i32x4.relaxed_dot_i8x16_i7x16_add_s",prefix:253,code:275,feature:"relaxed_simd",nullable:None,fields:&[]},
-Opcode{stack_arity:Some((2,1)),id:"MemoryAtomicNotify",mnemonic:"memory.atomic.notify",prefix:254,code:0,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((3,1)),id:"MemoryAtomicWait32",mnemonic:"memory.atomic.wait32",prefix:254,code:1,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((3,1)),id:"MemoryAtomicWait64",mnemonic:"memory.atomic.wait64",prefix:254,code:2,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((0,0)),id:"AtomicFence",mnemonic:"atomic.fence",prefix:254,code:3,feature:"threads",nullable:None,fields:&[Field{name:"reserved",kind:"zero"},]},
-Opcode{stack_arity:Some((1,1)),id:"I32AtomicLoad",mnemonic:"i32.atomic.load",prefix:254,code:16,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"I64AtomicLoad",mnemonic:"i64.atomic.load",prefix:254,code:17,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"I32AtomicLoad8U",mnemonic:"i32.atomic.load8_u",prefix:254,code:18,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"I32AtomicLoad16U",mnemonic:"i32.atomic.load16_u",prefix:254,code:19,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"I64AtomicLoad8U",mnemonic:"i64.atomic.load8_u",prefix:254,code:20,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"I64AtomicLoad16U",mnemonic:"i64.atomic.load16_u",prefix:254,code:21,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((1,1)),id:"I64AtomicLoad32U",mnemonic:"i64.atomic.load32_u",prefix:254,code:22,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,0)),id:"I32AtomicStore",mnemonic:"i32.atomic.store",prefix:254,code:23,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,0)),id:"I64AtomicStore",mnemonic:"i64.atomic.store",prefix:254,code:24,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,0)),id:"I32AtomicStore8",mnemonic:"i32.atomic.store8",prefix:254,code:25,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,0)),id:"I32AtomicStore16",mnemonic:"i32.atomic.store16",prefix:254,code:26,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,0)),id:"I64AtomicStore8",mnemonic:"i64.atomic.store8",prefix:254,code:27,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,0)),id:"I64AtomicStore16",mnemonic:"i64.atomic.store16",prefix:254,code:28,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,0)),id:"I64AtomicStore32",mnemonic:"i64.atomic.store32",prefix:254,code:29,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmwAdd",mnemonic:"i32.atomic.rmw.add",prefix:254,code:30,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmwAdd",mnemonic:"i64.atomic.rmw.add",prefix:254,code:31,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmw8AddU",mnemonic:"i32.atomic.rmw8.add_u",prefix:254,code:32,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmw16AddU",mnemonic:"i32.atomic.rmw16.add_u",prefix:254,code:33,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw8AddU",mnemonic:"i64.atomic.rmw8.add_u",prefix:254,code:34,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw16AddU",mnemonic:"i64.atomic.rmw16.add_u",prefix:254,code:35,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw32AddU",mnemonic:"i64.atomic.rmw32.add_u",prefix:254,code:36,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmwSub",mnemonic:"i32.atomic.rmw.sub",prefix:254,code:37,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmwSub",mnemonic:"i64.atomic.rmw.sub",prefix:254,code:38,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmw8SubU",mnemonic:"i32.atomic.rmw8.sub_u",prefix:254,code:39,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmw16SubU",mnemonic:"i32.atomic.rmw16.sub_u",prefix:254,code:40,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw8SubU",mnemonic:"i64.atomic.rmw8.sub_u",prefix:254,code:41,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw16SubU",mnemonic:"i64.atomic.rmw16.sub_u",prefix:254,code:42,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw32SubU",mnemonic:"i64.atomic.rmw32.sub_u",prefix:254,code:43,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmwAnd",mnemonic:"i32.atomic.rmw.and",prefix:254,code:44,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmwAnd",mnemonic:"i64.atomic.rmw.and",prefix:254,code:45,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmw8AndU",mnemonic:"i32.atomic.rmw8.and_u",prefix:254,code:46,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmw16AndU",mnemonic:"i32.atomic.rmw16.and_u",prefix:254,code:47,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw8AndU",mnemonic:"i64.atomic.rmw8.and_u",prefix:254,code:48,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw16AndU",mnemonic:"i64.atomic.rmw16.and_u",prefix:254,code:49,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw32AndU",mnemonic:"i64.atomic.rmw32.and_u",prefix:254,code:50,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmwOr",mnemonic:"i32.atomic.rmw.or",prefix:254,code:51,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmwOr",mnemonic:"i64.atomic.rmw.or",prefix:254,code:52,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmw8OrU",mnemonic:"i32.atomic.rmw8.or_u",prefix:254,code:53,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmw16OrU",mnemonic:"i32.atomic.rmw16.or_u",prefix:254,code:54,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw8OrU",mnemonic:"i64.atomic.rmw8.or_u",prefix:254,code:55,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw16OrU",mnemonic:"i64.atomic.rmw16.or_u",prefix:254,code:56,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw32OrU",mnemonic:"i64.atomic.rmw32.or_u",prefix:254,code:57,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmwXor",mnemonic:"i32.atomic.rmw.xor",prefix:254,code:58,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmwXor",mnemonic:"i64.atomic.rmw.xor",prefix:254,code:59,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmw8XorU",mnemonic:"i32.atomic.rmw8.xor_u",prefix:254,code:60,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmw16XorU",mnemonic:"i32.atomic.rmw16.xor_u",prefix:254,code:61,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw8XorU",mnemonic:"i64.atomic.rmw8.xor_u",prefix:254,code:62,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw16XorU",mnemonic:"i64.atomic.rmw16.xor_u",prefix:254,code:63,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw32XorU",mnemonic:"i64.atomic.rmw32.xor_u",prefix:254,code:64,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmwXchg",mnemonic:"i32.atomic.rmw.xchg",prefix:254,code:65,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmwXchg",mnemonic:"i64.atomic.rmw.xchg",prefix:254,code:66,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmw8XchgU",mnemonic:"i32.atomic.rmw8.xchg_u",prefix:254,code:67,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmw16XchgU",mnemonic:"i32.atomic.rmw16.xchg_u",prefix:254,code:68,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw8XchgU",mnemonic:"i64.atomic.rmw8.xchg_u",prefix:254,code:69,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw16XchgU",mnemonic:"i64.atomic.rmw16.xchg_u",prefix:254,code:70,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw32XchgU",mnemonic:"i64.atomic.rmw32.xchg_u",prefix:254,code:71,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((3,1)),id:"I32AtomicRmwCmpxchg",mnemonic:"i32.atomic.rmw.cmpxchg",prefix:254,code:72,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((3,1)),id:"I64AtomicRmwCmpxchg",mnemonic:"i64.atomic.rmw.cmpxchg",prefix:254,code:73,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((3,1)),id:"I32AtomicRmw8CmpxchgU",mnemonic:"i32.atomic.rmw8.cmpxchg_u",prefix:254,code:74,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((3,1)),id:"I32AtomicRmw16CmpxchgU",mnemonic:"i32.atomic.rmw16.cmpxchg_u",prefix:254,code:75,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((3,1)),id:"I64AtomicRmw8CmpxchgU",mnemonic:"i64.atomic.rmw8.cmpxchg_u",prefix:254,code:76,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((3,1)),id:"I64AtomicRmw16CmpxchgU",mnemonic:"i64.atomic.rmw16.cmpxchg_u",prefix:254,code:77,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((3,1)),id:"I64AtomicRmw32CmpxchgU",mnemonic:"i64.atomic.rmw32.cmpxchg_u",prefix:254,code:78,feature:"threads",nullable:None,fields:&[Field{name:"memarg",kind:"memarg"},]},
-Opcode{stack_arity:Some((0,1)),id:"GlobalAtomicGet",mnemonic:"global.atomic.get",prefix:254,code:79,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"global_index",kind:"u32"},]},
-Opcode{stack_arity:Some((1,0)),id:"GlobalAtomicSet",mnemonic:"global.atomic.set",prefix:254,code:80,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"global_index",kind:"u32"},]},
-Opcode{stack_arity:Some((1,1)),id:"GlobalAtomicRmwAdd",mnemonic:"global.atomic.rmw.add",prefix:254,code:81,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"global_index",kind:"u32"},]},
-Opcode{stack_arity:Some((1,1)),id:"GlobalAtomicRmwSub",mnemonic:"global.atomic.rmw.sub",prefix:254,code:82,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"global_index",kind:"u32"},]},
-Opcode{stack_arity:Some((1,1)),id:"GlobalAtomicRmwAnd",mnemonic:"global.atomic.rmw.and",prefix:254,code:83,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"global_index",kind:"u32"},]},
-Opcode{stack_arity:Some((1,1)),id:"GlobalAtomicRmwOr",mnemonic:"global.atomic.rmw.or",prefix:254,code:84,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"global_index",kind:"u32"},]},
-Opcode{stack_arity:Some((1,1)),id:"GlobalAtomicRmwXor",mnemonic:"global.atomic.rmw.xor",prefix:254,code:85,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"global_index",kind:"u32"},]},
-Opcode{stack_arity:Some((1,1)),id:"GlobalAtomicRmwXchg",mnemonic:"global.atomic.rmw.xchg",prefix:254,code:86,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"global_index",kind:"u32"},]},
-Opcode{stack_arity:Some((2,1)),id:"GlobalAtomicRmwCmpxchg",mnemonic:"global.atomic.rmw.cmpxchg",prefix:254,code:87,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"global_index",kind:"u32"},]},
-Opcode{stack_arity:Some((1,1)),id:"TableAtomicGet",mnemonic:"table.atomic.get",prefix:254,code:88,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"table_index",kind:"u32"},]},
-Opcode{stack_arity:Some((2,0)),id:"TableAtomicSet",mnemonic:"table.atomic.set",prefix:254,code:89,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"table_index",kind:"u32"},]},
-Opcode{stack_arity:Some((2,1)),id:"TableAtomicRmwXchg",mnemonic:"table.atomic.rmw.xchg",prefix:254,code:90,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"table_index",kind:"u32"},]},
-Opcode{stack_arity:Some((3,1)),id:"TableAtomicRmwCmpxchg",mnemonic:"table.atomic.rmw.cmpxchg",prefix:254,code:91,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"table_index",kind:"u32"},]},
-Opcode{stack_arity:Some((1,1)),id:"StructAtomicGet",mnemonic:"struct.atomic.get",prefix:254,code:92,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
-Opcode{stack_arity:Some((1,1)),id:"StructAtomicGetS",mnemonic:"struct.atomic.get_s",prefix:254,code:93,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
-Opcode{stack_arity:Some((1,1)),id:"StructAtomicGetU",mnemonic:"struct.atomic.get_u",prefix:254,code:94,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
-Opcode{stack_arity:Some((2,0)),id:"StructAtomicSet",mnemonic:"struct.atomic.set",prefix:254,code:95,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
-Opcode{stack_arity:Some((2,1)),id:"StructAtomicRmwAdd",mnemonic:"struct.atomic.rmw.add",prefix:254,code:96,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
-Opcode{stack_arity:Some((2,1)),id:"StructAtomicRmwSub",mnemonic:"struct.atomic.rmw.sub",prefix:254,code:97,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
-Opcode{stack_arity:Some((2,1)),id:"StructAtomicRmwAnd",mnemonic:"struct.atomic.rmw.and",prefix:254,code:98,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
-Opcode{stack_arity:Some((2,1)),id:"StructAtomicRmwOr",mnemonic:"struct.atomic.rmw.or",prefix:254,code:99,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
-Opcode{stack_arity:Some((2,1)),id:"StructAtomicRmwXor",mnemonic:"struct.atomic.rmw.xor",prefix:254,code:100,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
-Opcode{stack_arity:Some((2,1)),id:"StructAtomicRmwXchg",mnemonic:"struct.atomic.rmw.xchg",prefix:254,code:101,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
-Opcode{stack_arity:Some((3,1)),id:"StructAtomicRmwCmpxchg",mnemonic:"struct.atomic.rmw.cmpxchg",prefix:254,code:102,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
-Opcode{stack_arity:Some((2,1)),id:"ArrayAtomicGet",mnemonic:"array.atomic.get",prefix:254,code:103,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"array_type_index",kind:"u32"},]},
-Opcode{stack_arity:Some((2,1)),id:"ArrayAtomicGetS",mnemonic:"array.atomic.get_s",prefix:254,code:104,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"array_type_index",kind:"u32"},]},
-Opcode{stack_arity:Some((2,1)),id:"ArrayAtomicGetU",mnemonic:"array.atomic.get_u",prefix:254,code:105,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"array_type_index",kind:"u32"},]},
-Opcode{stack_arity:Some((3,0)),id:"ArrayAtomicSet",mnemonic:"array.atomic.set",prefix:254,code:106,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"array_type_index",kind:"u32"},]},
-Opcode{stack_arity:Some((3,1)),id:"ArrayAtomicRmwAdd",mnemonic:"array.atomic.rmw.add",prefix:254,code:107,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"array_type_index",kind:"u32"},]},
-Opcode{stack_arity:Some((3,1)),id:"ArrayAtomicRmwSub",mnemonic:"array.atomic.rmw.sub",prefix:254,code:108,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"array_type_index",kind:"u32"},]},
-Opcode{stack_arity:Some((3,1)),id:"ArrayAtomicRmwAnd",mnemonic:"array.atomic.rmw.and",prefix:254,code:109,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"array_type_index",kind:"u32"},]},
-Opcode{stack_arity:Some((3,1)),id:"ArrayAtomicRmwOr",mnemonic:"array.atomic.rmw.or",prefix:254,code:110,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"array_type_index",kind:"u32"},]},
-Opcode{stack_arity:Some((3,1)),id:"ArrayAtomicRmwXor",mnemonic:"array.atomic.rmw.xor",prefix:254,code:111,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"array_type_index",kind:"u32"},]},
-Opcode{stack_arity:Some((3,1)),id:"ArrayAtomicRmwXchg",mnemonic:"array.atomic.rmw.xchg",prefix:254,code:112,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"array_type_index",kind:"u32"},]},
-Opcode{stack_arity:Some((4,1)),id:"ArrayAtomicRmwCmpxchg",mnemonic:"array.atomic.rmw.cmpxchg",prefix:254,code:113,feature:"shared_everything_threads",nullable:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"array_type_index",kind:"u32"},]},
-Opcode{stack_arity:Some((1,1)),id:"RefI31Shared",mnemonic:"ref.i31_shared",prefix:254,code:114,feature:"shared_everything_threads",nullable:None,fields:&[]},
+Opcode{stack_arity:Some((0,0)),id:"Unreachable",mnemonic:"unreachable",prefix:0,code:0,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((0,0)),id:"Nop",mnemonic:"nop",prefix:0,code:1,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:None,id:"Block",mnemonic:"block",prefix:0,code:2,feature:"mvp",nullable:None,natural_align:None,fields:&[Field{name:"blockty",kind:"block"},]},
+Opcode{stack_arity:None,id:"Loop",mnemonic:"loop",prefix:0,code:3,feature:"mvp",nullable:None,natural_align:None,fields:&[Field{name:"blockty",kind:"block"},]},
+Opcode{stack_arity:None,id:"If",mnemonic:"if",prefix:0,code:4,feature:"mvp",nullable:None,natural_align:None,fields:&[Field{name:"blockty",kind:"block"},]},
+Opcode{stack_arity:None,id:"Else",mnemonic:"else",prefix:0,code:5,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:None,id:"Try",mnemonic:"try",prefix:0,code:6,feature:"legacy_exceptions",nullable:None,natural_align:None,fields:&[Field{name:"blockty",kind:"block"},]},
+Opcode{stack_arity:None,id:"Catch",mnemonic:"catch",prefix:0,code:7,feature:"legacy_exceptions",nullable:None,natural_align:None,fields:&[Field{name:"tag_index",kind:"u32"},]},
+Opcode{stack_arity:None,id:"Throw",mnemonic:"throw",prefix:0,code:8,feature:"exceptions",nullable:None,natural_align:None,fields:&[Field{name:"tag_index",kind:"u32"},]},
+Opcode{stack_arity:Some((0,0)),id:"Rethrow",mnemonic:"rethrow",prefix:0,code:9,feature:"legacy_exceptions",nullable:None,natural_align:None,fields:&[Field{name:"relative_depth",kind:"u32"},]},
+Opcode{stack_arity:Some((1,0)),id:"ThrowRef",mnemonic:"throw_ref",prefix:0,code:10,feature:"exceptions",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:None,id:"End",mnemonic:"end",prefix:0,code:11,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:None,id:"Br",mnemonic:"br",prefix:0,code:12,feature:"mvp",nullable:None,natural_align:None,fields:&[Field{name:"relative_depth",kind:"u32"},]},
+Opcode{stack_arity:None,id:"BrIf",mnemonic:"br_if",prefix:0,code:13,feature:"mvp",nullable:None,natural_align:None,fields:&[Field{name:"relative_depth",kind:"u32"},]},
+Opcode{stack_arity:None,id:"BrTable",mnemonic:"br_table",prefix:0,code:14,feature:"mvp",nullable:None,natural_align:None,fields:&[Field{name:"targets",kind:"br_table"},]},
+Opcode{stack_arity:None,id:"Return",mnemonic:"return",prefix:0,code:15,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:None,id:"Call",mnemonic:"call",prefix:0,code:16,feature:"mvp",nullable:None,natural_align:None,fields:&[Field{name:"function_index",kind:"u32"},]},
+Opcode{stack_arity:None,id:"CallIndirect",mnemonic:"call_indirect",prefix:0,code:17,feature:"mvp",nullable:None,natural_align:None,fields:&[Field{name:"type_index",kind:"u32"},Field{name:"table_index",kind:"u32"},]},
+Opcode{stack_arity:None,id:"ReturnCall",mnemonic:"return_call",prefix:0,code:18,feature:"tail_call",nullable:None,natural_align:None,fields:&[Field{name:"function_index",kind:"u32"},]},
+Opcode{stack_arity:None,id:"ReturnCallIndirect",mnemonic:"return_call_indirect",prefix:0,code:19,feature:"tail_call",nullable:None,natural_align:None,fields:&[Field{name:"type_index",kind:"u32"},Field{name:"table_index",kind:"u32"},]},
+Opcode{stack_arity:None,id:"CallRef",mnemonic:"call_ref",prefix:0,code:20,feature:"function_references",nullable:None,natural_align:None,fields:&[Field{name:"type_index",kind:"u32"},]},
+Opcode{stack_arity:None,id:"ReturnCallRef",mnemonic:"return_call_ref",prefix:0,code:21,feature:"function_references",nullable:None,natural_align:None,fields:&[Field{name:"type_index",kind:"u32"},]},
+Opcode{stack_arity:None,id:"Delegate",mnemonic:"delegate",prefix:0,code:24,feature:"legacy_exceptions",nullable:None,natural_align:None,fields:&[Field{name:"relative_depth",kind:"u32"},]},
+Opcode{stack_arity:None,id:"CatchAll",mnemonic:"catch_all",prefix:0,code:25,feature:"legacy_exceptions",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,0)),id:"Drop",mnemonic:"drop",prefix:0,code:26,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((3,1)),id:"Select",mnemonic:"select",prefix:0,code:27,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:None,id:"TypedSelect",mnemonic:"select",prefix:0,code:28,feature:"reference_types",nullable:None,natural_align:None,fields:&[Field{name:"types",kind:"valtypes"},]},
+Opcode{stack_arity:None,id:"TryTable",mnemonic:"try_table",prefix:0,code:31,feature:"exceptions",nullable:None,natural_align:None,fields:&[Field{name:"try_table",kind:"try_table"},]},
+Opcode{stack_arity:Some((0,1)),id:"LocalGet",mnemonic:"local.get",prefix:0,code:32,feature:"mvp",nullable:None,natural_align:None,fields:&[Field{name:"local_index",kind:"u32"},]},
+Opcode{stack_arity:Some((1,0)),id:"LocalSet",mnemonic:"local.set",prefix:0,code:33,feature:"mvp",nullable:None,natural_align:None,fields:&[Field{name:"local_index",kind:"u32"},]},
+Opcode{stack_arity:Some((1,1)),id:"LocalTee",mnemonic:"local.tee",prefix:0,code:34,feature:"mvp",nullable:None,natural_align:None,fields:&[Field{name:"local_index",kind:"u32"},]},
+Opcode{stack_arity:Some((0,1)),id:"GlobalGet",mnemonic:"global.get",prefix:0,code:35,feature:"mvp",nullable:None,natural_align:None,fields:&[Field{name:"global_index",kind:"u32"},]},
+Opcode{stack_arity:Some((1,0)),id:"GlobalSet",mnemonic:"global.set",prefix:0,code:36,feature:"mvp",nullable:None,natural_align:None,fields:&[Field{name:"global_index",kind:"u32"},]},
+Opcode{stack_arity:Some((1,1)),id:"TableGet",mnemonic:"table.get",prefix:0,code:37,feature:"reference_types",nullable:None,natural_align:None,fields:&[Field{name:"table",kind:"u32"},]},
+Opcode{stack_arity:Some((2,0)),id:"TableSet",mnemonic:"table.set",prefix:0,code:38,feature:"reference_types",nullable:None,natural_align:None,fields:&[Field{name:"table",kind:"u32"},]},
+Opcode{stack_arity:Some((1,1)),id:"I32Load",mnemonic:"i32.load",prefix:0,code:40,feature:"mvp",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"I64Load",mnemonic:"i64.load",prefix:0,code:41,feature:"mvp",nullable:None,natural_align:Some(3),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"F32Load",mnemonic:"f32.load",prefix:0,code:42,feature:"mvp",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"F64Load",mnemonic:"f64.load",prefix:0,code:43,feature:"mvp",nullable:None,natural_align:Some(3),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"I32Load8S",mnemonic:"i32.load8_s",prefix:0,code:44,feature:"mvp",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"I32Load8U",mnemonic:"i32.load8_u",prefix:0,code:45,feature:"mvp",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"I32Load16S",mnemonic:"i32.load16_s",prefix:0,code:46,feature:"mvp",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"I32Load16U",mnemonic:"i32.load16_u",prefix:0,code:47,feature:"mvp",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"I64Load8S",mnemonic:"i64.load8_s",prefix:0,code:48,feature:"mvp",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"I64Load8U",mnemonic:"i64.load8_u",prefix:0,code:49,feature:"mvp",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"I64Load16S",mnemonic:"i64.load16_s",prefix:0,code:50,feature:"mvp",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"I64Load16U",mnemonic:"i64.load16_u",prefix:0,code:51,feature:"mvp",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"I64Load32S",mnemonic:"i64.load32_s",prefix:0,code:52,feature:"mvp",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"I64Load32U",mnemonic:"i64.load32_u",prefix:0,code:53,feature:"mvp",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,0)),id:"I32Store",mnemonic:"i32.store",prefix:0,code:54,feature:"mvp",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,0)),id:"I64Store",mnemonic:"i64.store",prefix:0,code:55,feature:"mvp",nullable:None,natural_align:Some(3),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,0)),id:"F32Store",mnemonic:"f32.store",prefix:0,code:56,feature:"mvp",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,0)),id:"F64Store",mnemonic:"f64.store",prefix:0,code:57,feature:"mvp",nullable:None,natural_align:Some(3),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,0)),id:"I32Store8",mnemonic:"i32.store8",prefix:0,code:58,feature:"mvp",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,0)),id:"I32Store16",mnemonic:"i32.store16",prefix:0,code:59,feature:"mvp",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,0)),id:"I64Store8",mnemonic:"i64.store8",prefix:0,code:60,feature:"mvp",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,0)),id:"I64Store16",mnemonic:"i64.store16",prefix:0,code:61,feature:"mvp",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,0)),id:"I64Store32",mnemonic:"i64.store32",prefix:0,code:62,feature:"mvp",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((0,1)),id:"MemorySize",mnemonic:"memory.size",prefix:0,code:63,feature:"mvp",nullable:None,natural_align:None,fields:&[Field{name:"mem",kind:"u32"},]},
+Opcode{stack_arity:Some((1,1)),id:"MemoryGrow",mnemonic:"memory.grow",prefix:0,code:64,feature:"mvp",nullable:None,natural_align:None,fields:&[Field{name:"mem",kind:"u32"},]},
+Opcode{stack_arity:Some((0,1)),id:"I32Const",mnemonic:"i32.const",prefix:0,code:65,feature:"mvp",nullable:None,natural_align:None,fields:&[Field{name:"value",kind:"s32"},]},
+Opcode{stack_arity:Some((0,1)),id:"I64Const",mnemonic:"i64.const",prefix:0,code:66,feature:"mvp",nullable:None,natural_align:None,fields:&[Field{name:"value",kind:"s64"},]},
+Opcode{stack_arity:Some((0,1)),id:"F32Const",mnemonic:"f32.const",prefix:0,code:67,feature:"mvp",nullable:None,natural_align:None,fields:&[Field{name:"value",kind:"f32"},]},
+Opcode{stack_arity:Some((0,1)),id:"F64Const",mnemonic:"f64.const",prefix:0,code:68,feature:"mvp",nullable:None,natural_align:None,fields:&[Field{name:"value",kind:"f64"},]},
+Opcode{stack_arity:Some((1,1)),id:"I32Eqz",mnemonic:"i32.eqz",prefix:0,code:69,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32Eq",mnemonic:"i32.eq",prefix:0,code:70,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32Ne",mnemonic:"i32.ne",prefix:0,code:71,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32LtS",mnemonic:"i32.lt_s",prefix:0,code:72,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32LtU",mnemonic:"i32.lt_u",prefix:0,code:73,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32GtS",mnemonic:"i32.gt_s",prefix:0,code:74,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32GtU",mnemonic:"i32.gt_u",prefix:0,code:75,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32LeS",mnemonic:"i32.le_s",prefix:0,code:76,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32LeU",mnemonic:"i32.le_u",prefix:0,code:77,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32GeS",mnemonic:"i32.ge_s",prefix:0,code:78,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32GeU",mnemonic:"i32.ge_u",prefix:0,code:79,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64Eqz",mnemonic:"i64.eqz",prefix:0,code:80,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64Eq",mnemonic:"i64.eq",prefix:0,code:81,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64Ne",mnemonic:"i64.ne",prefix:0,code:82,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64LtS",mnemonic:"i64.lt_s",prefix:0,code:83,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64LtU",mnemonic:"i64.lt_u",prefix:0,code:84,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64GtS",mnemonic:"i64.gt_s",prefix:0,code:85,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64GtU",mnemonic:"i64.gt_u",prefix:0,code:86,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64LeS",mnemonic:"i64.le_s",prefix:0,code:87,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64LeU",mnemonic:"i64.le_u",prefix:0,code:88,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64GeS",mnemonic:"i64.ge_s",prefix:0,code:89,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64GeU",mnemonic:"i64.ge_u",prefix:0,code:90,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32Eq",mnemonic:"f32.eq",prefix:0,code:91,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32Ne",mnemonic:"f32.ne",prefix:0,code:92,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32Lt",mnemonic:"f32.lt",prefix:0,code:93,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32Gt",mnemonic:"f32.gt",prefix:0,code:94,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32Le",mnemonic:"f32.le",prefix:0,code:95,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32Ge",mnemonic:"f32.ge",prefix:0,code:96,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64Eq",mnemonic:"f64.eq",prefix:0,code:97,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64Ne",mnemonic:"f64.ne",prefix:0,code:98,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64Lt",mnemonic:"f64.lt",prefix:0,code:99,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64Gt",mnemonic:"f64.gt",prefix:0,code:100,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64Le",mnemonic:"f64.le",prefix:0,code:101,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64Ge",mnemonic:"f64.ge",prefix:0,code:102,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32Clz",mnemonic:"i32.clz",prefix:0,code:103,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32Ctz",mnemonic:"i32.ctz",prefix:0,code:104,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32Popcnt",mnemonic:"i32.popcnt",prefix:0,code:105,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32Add",mnemonic:"i32.add",prefix:0,code:106,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32Sub",mnemonic:"i32.sub",prefix:0,code:107,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32Mul",mnemonic:"i32.mul",prefix:0,code:108,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32DivS",mnemonic:"i32.div_s",prefix:0,code:109,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32DivU",mnemonic:"i32.div_u",prefix:0,code:110,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32RemS",mnemonic:"i32.rem_s",prefix:0,code:111,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32RemU",mnemonic:"i32.rem_u",prefix:0,code:112,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32And",mnemonic:"i32.and",prefix:0,code:113,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32Or",mnemonic:"i32.or",prefix:0,code:114,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32Xor",mnemonic:"i32.xor",prefix:0,code:115,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32Shl",mnemonic:"i32.shl",prefix:0,code:116,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32ShrS",mnemonic:"i32.shr_s",prefix:0,code:117,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32ShrU",mnemonic:"i32.shr_u",prefix:0,code:118,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32Rotl",mnemonic:"i32.rotl",prefix:0,code:119,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32Rotr",mnemonic:"i32.rotr",prefix:0,code:120,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64Clz",mnemonic:"i64.clz",prefix:0,code:121,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64Ctz",mnemonic:"i64.ctz",prefix:0,code:122,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64Popcnt",mnemonic:"i64.popcnt",prefix:0,code:123,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64Add",mnemonic:"i64.add",prefix:0,code:124,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64Sub",mnemonic:"i64.sub",prefix:0,code:125,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64Mul",mnemonic:"i64.mul",prefix:0,code:126,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64DivS",mnemonic:"i64.div_s",prefix:0,code:127,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64DivU",mnemonic:"i64.div_u",prefix:0,code:128,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64RemS",mnemonic:"i64.rem_s",prefix:0,code:129,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64RemU",mnemonic:"i64.rem_u",prefix:0,code:130,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64And",mnemonic:"i64.and",prefix:0,code:131,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64Or",mnemonic:"i64.or",prefix:0,code:132,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64Xor",mnemonic:"i64.xor",prefix:0,code:133,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64Shl",mnemonic:"i64.shl",prefix:0,code:134,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64ShrS",mnemonic:"i64.shr_s",prefix:0,code:135,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64ShrU",mnemonic:"i64.shr_u",prefix:0,code:136,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64Rotl",mnemonic:"i64.rotl",prefix:0,code:137,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64Rotr",mnemonic:"i64.rotr",prefix:0,code:138,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F32Abs",mnemonic:"f32.abs",prefix:0,code:139,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F32Neg",mnemonic:"f32.neg",prefix:0,code:140,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F32Ceil",mnemonic:"f32.ceil",prefix:0,code:141,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F32Floor",mnemonic:"f32.floor",prefix:0,code:142,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F32Trunc",mnemonic:"f32.trunc",prefix:0,code:143,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F32Nearest",mnemonic:"f32.nearest",prefix:0,code:144,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F32Sqrt",mnemonic:"f32.sqrt",prefix:0,code:145,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32Add",mnemonic:"f32.add",prefix:0,code:146,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32Sub",mnemonic:"f32.sub",prefix:0,code:147,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32Mul",mnemonic:"f32.mul",prefix:0,code:148,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32Div",mnemonic:"f32.div",prefix:0,code:149,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32Min",mnemonic:"f32.min",prefix:0,code:150,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32Max",mnemonic:"f32.max",prefix:0,code:151,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32Copysign",mnemonic:"f32.copysign",prefix:0,code:152,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F64Abs",mnemonic:"f64.abs",prefix:0,code:153,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F64Neg",mnemonic:"f64.neg",prefix:0,code:154,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F64Ceil",mnemonic:"f64.ceil",prefix:0,code:155,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F64Floor",mnemonic:"f64.floor",prefix:0,code:156,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F64Trunc",mnemonic:"f64.trunc",prefix:0,code:157,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F64Nearest",mnemonic:"f64.nearest",prefix:0,code:158,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F64Sqrt",mnemonic:"f64.sqrt",prefix:0,code:159,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64Add",mnemonic:"f64.add",prefix:0,code:160,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64Sub",mnemonic:"f64.sub",prefix:0,code:161,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64Mul",mnemonic:"f64.mul",prefix:0,code:162,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64Div",mnemonic:"f64.div",prefix:0,code:163,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64Min",mnemonic:"f64.min",prefix:0,code:164,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64Max",mnemonic:"f64.max",prefix:0,code:165,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64Copysign",mnemonic:"f64.copysign",prefix:0,code:166,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32WrapI64",mnemonic:"i32.wrap_i64",prefix:0,code:167,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32TruncF32S",mnemonic:"i32.trunc_f32_s",prefix:0,code:168,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32TruncF32U",mnemonic:"i32.trunc_f32_u",prefix:0,code:169,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32TruncF64S",mnemonic:"i32.trunc_f64_s",prefix:0,code:170,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32TruncF64U",mnemonic:"i32.trunc_f64_u",prefix:0,code:171,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64ExtendI32S",mnemonic:"i64.extend_i32_s",prefix:0,code:172,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64ExtendI32U",mnemonic:"i64.extend_i32_u",prefix:0,code:173,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64TruncF32S",mnemonic:"i64.trunc_f32_s",prefix:0,code:174,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64TruncF32U",mnemonic:"i64.trunc_f32_u",prefix:0,code:175,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64TruncF64S",mnemonic:"i64.trunc_f64_s",prefix:0,code:176,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64TruncF64U",mnemonic:"i64.trunc_f64_u",prefix:0,code:177,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F32ConvertI32S",mnemonic:"f32.convert_i32_s",prefix:0,code:178,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F32ConvertI32U",mnemonic:"f32.convert_i32_u",prefix:0,code:179,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F32ConvertI64S",mnemonic:"f32.convert_i64_s",prefix:0,code:180,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F32ConvertI64U",mnemonic:"f32.convert_i64_u",prefix:0,code:181,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F32DemoteF64",mnemonic:"f32.demote_f64",prefix:0,code:182,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F64ConvertI32S",mnemonic:"f64.convert_i32_s",prefix:0,code:183,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F64ConvertI32U",mnemonic:"f64.convert_i32_u",prefix:0,code:184,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F64ConvertI64S",mnemonic:"f64.convert_i64_s",prefix:0,code:185,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F64ConvertI64U",mnemonic:"f64.convert_i64_u",prefix:0,code:186,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F64PromoteF32",mnemonic:"f64.promote_f32",prefix:0,code:187,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32ReinterpretF32",mnemonic:"i32.reinterpret_f32",prefix:0,code:188,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64ReinterpretF64",mnemonic:"i64.reinterpret_f64",prefix:0,code:189,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F32ReinterpretI32",mnemonic:"f32.reinterpret_i32",prefix:0,code:190,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F64ReinterpretI64",mnemonic:"f64.reinterpret_i64",prefix:0,code:191,feature:"mvp",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32Extend8S",mnemonic:"i32.extend8_s",prefix:0,code:192,feature:"sign_extension",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32Extend16S",mnemonic:"i32.extend16_s",prefix:0,code:193,feature:"sign_extension",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64Extend8S",mnemonic:"i64.extend8_s",prefix:0,code:194,feature:"sign_extension",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64Extend16S",mnemonic:"i64.extend16_s",prefix:0,code:195,feature:"sign_extension",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64Extend32S",mnemonic:"i64.extend32_s",prefix:0,code:196,feature:"sign_extension",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((0,1)),id:"RefNull",mnemonic:"ref.null",prefix:0,code:208,feature:"reference_types",nullable:None,natural_align:None,fields:&[Field{name:"hty",kind:"heaptype"},]},
+Opcode{stack_arity:Some((1,1)),id:"RefIsNull",mnemonic:"ref.is_null",prefix:0,code:209,feature:"reference_types",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((0,1)),id:"RefFunc",mnemonic:"ref.func",prefix:0,code:210,feature:"reference_types",nullable:None,natural_align:None,fields:&[Field{name:"function_index",kind:"u32"},]},
+Opcode{stack_arity:Some((2,1)),id:"RefEq",mnemonic:"ref.eq",prefix:0,code:211,feature:"gc",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"RefAsNonNull",mnemonic:"ref.as_non_null",prefix:0,code:212,feature:"function_references",nullable:Some(false),natural_align:None,fields:&[]},
+Opcode{stack_arity:None,id:"BrOnNull",mnemonic:"br_on_null",prefix:0,code:213,feature:"function_references",nullable:None,natural_align:None,fields:&[Field{name:"relative_depth",kind:"u32"},]},
+Opcode{stack_arity:None,id:"BrOnNonNull",mnemonic:"br_on_non_null",prefix:0,code:214,feature:"function_references",nullable:Some(false),natural_align:None,fields:&[Field{name:"relative_depth",kind:"u32"},]},
+Opcode{stack_arity:Some((1,1)),id:"ContNew",mnemonic:"cont.new",prefix:0,code:224,feature:"stack_switching",nullable:None,natural_align:None,fields:&[Field{name:"cont_type_index",kind:"u32"},]},
+Opcode{stack_arity:None,id:"ContBind",mnemonic:"cont.bind",prefix:0,code:225,feature:"stack_switching",nullable:None,natural_align:None,fields:&[Field{name:"argument_index",kind:"u32"},Field{name:"result_index",kind:"u32"},]},
+Opcode{stack_arity:None,id:"Suspend",mnemonic:"suspend",prefix:0,code:226,feature:"stack_switching",nullable:None,natural_align:None,fields:&[Field{name:"tag_index",kind:"u32"},]},
+Opcode{stack_arity:None,id:"Resume",mnemonic:"resume",prefix:0,code:227,feature:"stack_switching",nullable:None,natural_align:None,fields:&[Field{name:"cont_type_index",kind:"u32"},Field{name:"resume_table",kind:"resume_table"},]},
+Opcode{stack_arity:None,id:"ResumeThrow",mnemonic:"resume_throw",prefix:0,code:228,feature:"stack_switching",nullable:None,natural_align:None,fields:&[Field{name:"cont_type_index",kind:"u32"},Field{name:"tag_index",kind:"u32"},Field{name:"resume_table",kind:"resume_table"},]},
+Opcode{stack_arity:None,id:"ResumeThrowRef",mnemonic:"resume_throw_ref",prefix:0,code:229,feature:"stack_switching",nullable:None,natural_align:None,fields:&[Field{name:"cont_type_index",kind:"u32"},Field{name:"resume_table",kind:"resume_table"},]},
+Opcode{stack_arity:None,id:"Switch",mnemonic:"switch",prefix:0,code:230,feature:"stack_switching",nullable:None,natural_align:None,fields:&[Field{name:"cont_type_index",kind:"u32"},Field{name:"tag_index",kind:"u32"},]},
+Opcode{stack_arity:None,id:"StructNew",mnemonic:"struct.new",prefix:251,code:0,feature:"gc",nullable:None,natural_align:None,fields:&[Field{name:"struct_type_index",kind:"u32"},]},
+Opcode{stack_arity:Some((0,1)),id:"StructNewDefault",mnemonic:"struct.new_default",prefix:251,code:1,feature:"gc",nullable:None,natural_align:None,fields:&[Field{name:"struct_type_index",kind:"u32"},]},
+Opcode{stack_arity:Some((1,1)),id:"StructGet",mnemonic:"struct.get",prefix:251,code:2,feature:"gc",nullable:None,natural_align:None,fields:&[Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
+Opcode{stack_arity:Some((1,1)),id:"StructGetS",mnemonic:"struct.get_s",prefix:251,code:3,feature:"gc",nullable:None,natural_align:None,fields:&[Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
+Opcode{stack_arity:Some((1,1)),id:"StructGetU",mnemonic:"struct.get_u",prefix:251,code:4,feature:"gc",nullable:None,natural_align:None,fields:&[Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
+Opcode{stack_arity:Some((2,0)),id:"StructSet",mnemonic:"struct.set",prefix:251,code:5,feature:"gc",nullable:None,natural_align:None,fields:&[Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
+Opcode{stack_arity:Some((2,1)),id:"ArrayNew",mnemonic:"array.new",prefix:251,code:6,feature:"gc",nullable:None,natural_align:None,fields:&[Field{name:"array_type_index",kind:"u32"},]},
+Opcode{stack_arity:Some((1,1)),id:"ArrayNewDefault",mnemonic:"array.new_default",prefix:251,code:7,feature:"gc",nullable:None,natural_align:None,fields:&[Field{name:"array_type_index",kind:"u32"},]},
+Opcode{stack_arity:None,id:"ArrayNewFixed",mnemonic:"array.new_fixed",prefix:251,code:8,feature:"gc",nullable:None,natural_align:None,fields:&[Field{name:"array_type_index",kind:"u32"},Field{name:"array_size",kind:"u32"},]},
+Opcode{stack_arity:Some((2,1)),id:"ArrayNewData",mnemonic:"array.new_data",prefix:251,code:9,feature:"gc",nullable:None,natural_align:None,fields:&[Field{name:"array_type_index",kind:"u32"},Field{name:"array_data_index",kind:"u32"},]},
+Opcode{stack_arity:Some((2,1)),id:"ArrayNewElem",mnemonic:"array.new_elem",prefix:251,code:10,feature:"gc",nullable:None,natural_align:None,fields:&[Field{name:"array_type_index",kind:"u32"},Field{name:"array_elem_index",kind:"u32"},]},
+Opcode{stack_arity:Some((2,1)),id:"ArrayGet",mnemonic:"array.get",prefix:251,code:11,feature:"gc",nullable:None,natural_align:None,fields:&[Field{name:"array_type_index",kind:"u32"},]},
+Opcode{stack_arity:Some((2,1)),id:"ArrayGetS",mnemonic:"array.get_s",prefix:251,code:12,feature:"gc",nullable:None,natural_align:None,fields:&[Field{name:"array_type_index",kind:"u32"},]},
+Opcode{stack_arity:Some((2,1)),id:"ArrayGetU",mnemonic:"array.get_u",prefix:251,code:13,feature:"gc",nullable:None,natural_align:None,fields:&[Field{name:"array_type_index",kind:"u32"},]},
+Opcode{stack_arity:Some((3,0)),id:"ArraySet",mnemonic:"array.set",prefix:251,code:14,feature:"gc",nullable:None,natural_align:None,fields:&[Field{name:"array_type_index",kind:"u32"},]},
+Opcode{stack_arity:Some((1,1)),id:"ArrayLen",mnemonic:"array.len",prefix:251,code:15,feature:"gc",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((4,0)),id:"ArrayFill",mnemonic:"array.fill",prefix:251,code:16,feature:"gc",nullable:None,natural_align:None,fields:&[Field{name:"array_type_index",kind:"u32"},]},
+Opcode{stack_arity:Some((5,0)),id:"ArrayCopy",mnemonic:"array.copy",prefix:251,code:17,feature:"gc",nullable:None,natural_align:None,fields:&[Field{name:"array_type_index_dst",kind:"u32"},Field{name:"array_type_index_src",kind:"u32"},]},
+Opcode{stack_arity:Some((4,0)),id:"ArrayInitData",mnemonic:"array.init_data",prefix:251,code:18,feature:"gc",nullable:None,natural_align:None,fields:&[Field{name:"array_type_index",kind:"u32"},Field{name:"array_data_index",kind:"u32"},]},
+Opcode{stack_arity:Some((4,0)),id:"ArrayInitElem",mnemonic:"array.init_elem",prefix:251,code:19,feature:"gc",nullable:None,natural_align:None,fields:&[Field{name:"array_type_index",kind:"u32"},Field{name:"array_elem_index",kind:"u32"},]},
+Opcode{stack_arity:Some((1,1)),id:"RefTestNonNull",mnemonic:"ref.test",prefix:251,code:20,feature:"gc",nullable:Some(false),natural_align:None,fields:&[Field{name:"hty",kind:"heaptype"},]},
+Opcode{stack_arity:Some((1,1)),id:"RefTestNullable",mnemonic:"ref.test",prefix:251,code:21,feature:"gc",nullable:Some(true),natural_align:None,fields:&[Field{name:"hty",kind:"heaptype"},]},
+Opcode{stack_arity:Some((1,1)),id:"RefCastNonNull",mnemonic:"ref.cast",prefix:251,code:22,feature:"gc",nullable:Some(false),natural_align:None,fields:&[Field{name:"hty",kind:"heaptype"},]},
+Opcode{stack_arity:Some((1,1)),id:"RefCastNullable",mnemonic:"ref.cast",prefix:251,code:23,feature:"gc",nullable:Some(true),natural_align:None,fields:&[Field{name:"hty",kind:"heaptype"},]},
+Opcode{stack_arity:None,id:"BrOnCast",mnemonic:"br_on_cast",prefix:251,code:24,feature:"gc",nullable:None,natural_align:None,fields:&[Field{name:"cast",kind:"cast"},]},
+Opcode{stack_arity:None,id:"BrOnCastFail",mnemonic:"br_on_cast_fail",prefix:251,code:25,feature:"gc",nullable:None,natural_align:None,fields:&[Field{name:"cast",kind:"cast"},]},
+Opcode{stack_arity:Some((1,1)),id:"AnyConvertExtern",mnemonic:"any.convert_extern",prefix:251,code:26,feature:"gc",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"ExternConvertAny",mnemonic:"extern.convert_any",prefix:251,code:27,feature:"gc",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"RefI31",mnemonic:"ref.i31",prefix:251,code:28,feature:"gc",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I31GetS",mnemonic:"i31.get_s",prefix:251,code:29,feature:"gc",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I31GetU",mnemonic:"i31.get_u",prefix:251,code:30,feature:"gc",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:None,id:"StructNewDesc",mnemonic:"struct.new_desc",prefix:251,code:32,feature:"custom_descriptors",nullable:None,natural_align:None,fields:&[Field{name:"struct_type_index",kind:"u32"},]},
+Opcode{stack_arity:Some((1,1)),id:"StructNewDefaultDesc",mnemonic:"struct.new_default_desc",prefix:251,code:33,feature:"custom_descriptors",nullable:None,natural_align:None,fields:&[Field{name:"struct_type_index",kind:"u32"},]},
+Opcode{stack_arity:Some((1,1)),id:"RefGetDesc",mnemonic:"ref.get_desc",prefix:251,code:34,feature:"custom_descriptors",nullable:None,natural_align:None,fields:&[Field{name:"type_index",kind:"u32"},]},
+Opcode{stack_arity:Some((2,1)),id:"RefCastDescEqNonNull",mnemonic:"ref.cast_desc_eq",prefix:251,code:35,feature:"custom_descriptors",nullable:Some(false),natural_align:None,fields:&[Field{name:"hty",kind:"heaptype"},]},
+Opcode{stack_arity:Some((2,1)),id:"RefCastDescEqNullable",mnemonic:"ref.cast_desc_eq",prefix:251,code:36,feature:"custom_descriptors",nullable:Some(true),natural_align:None,fields:&[Field{name:"hty",kind:"heaptype"},]},
+Opcode{stack_arity:None,id:"BrOnCastDescEq",mnemonic:"br_on_cast_desc_eq",prefix:251,code:37,feature:"custom_descriptors",nullable:None,natural_align:None,fields:&[Field{name:"cast",kind:"cast"},]},
+Opcode{stack_arity:None,id:"BrOnCastDescEqFail",mnemonic:"br_on_cast_desc_eq_fail",prefix:251,code:38,feature:"custom_descriptors",nullable:None,natural_align:None,fields:&[Field{name:"cast",kind:"cast"},]},
+Opcode{stack_arity:Some((1,1)),id:"I32TruncSatF32S",mnemonic:"i32.trunc_sat_f32_s",prefix:252,code:0,feature:"saturating_float_to_int",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32TruncSatF32U",mnemonic:"i32.trunc_sat_f32_u",prefix:252,code:1,feature:"saturating_float_to_int",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32TruncSatF64S",mnemonic:"i32.trunc_sat_f64_s",prefix:252,code:2,feature:"saturating_float_to_int",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32TruncSatF64U",mnemonic:"i32.trunc_sat_f64_u",prefix:252,code:3,feature:"saturating_float_to_int",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64TruncSatF32S",mnemonic:"i64.trunc_sat_f32_s",prefix:252,code:4,feature:"saturating_float_to_int",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64TruncSatF32U",mnemonic:"i64.trunc_sat_f32_u",prefix:252,code:5,feature:"saturating_float_to_int",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64TruncSatF64S",mnemonic:"i64.trunc_sat_f64_s",prefix:252,code:6,feature:"saturating_float_to_int",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64TruncSatF64U",mnemonic:"i64.trunc_sat_f64_u",prefix:252,code:7,feature:"saturating_float_to_int",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((3,0)),id:"MemoryInit",mnemonic:"memory.init",prefix:252,code:8,feature:"bulk_memory",nullable:None,natural_align:None,fields:&[Field{name:"data_index",kind:"u32"},Field{name:"mem",kind:"u32"},]},
+Opcode{stack_arity:Some((0,0)),id:"DataDrop",mnemonic:"data.drop",prefix:252,code:9,feature:"bulk_memory",nullable:None,natural_align:None,fields:&[Field{name:"data_index",kind:"u32"},]},
+Opcode{stack_arity:Some((3,0)),id:"MemoryCopy",mnemonic:"memory.copy",prefix:252,code:10,feature:"bulk_memory",nullable:None,natural_align:None,fields:&[Field{name:"dst_mem",kind:"u32"},Field{name:"src_mem",kind:"u32"},]},
+Opcode{stack_arity:Some((3,0)),id:"MemoryFill",mnemonic:"memory.fill",prefix:252,code:11,feature:"bulk_memory",nullable:None,natural_align:None,fields:&[Field{name:"mem",kind:"u32"},]},
+Opcode{stack_arity:Some((3,0)),id:"TableInit",mnemonic:"table.init",prefix:252,code:12,feature:"bulk_memory",nullable:None,natural_align:None,fields:&[Field{name:"elem_index",kind:"u32"},Field{name:"table",kind:"u32"},]},
+Opcode{stack_arity:Some((0,0)),id:"ElemDrop",mnemonic:"elem.drop",prefix:252,code:13,feature:"bulk_memory",nullable:None,natural_align:None,fields:&[Field{name:"elem_index",kind:"u32"},]},
+Opcode{stack_arity:Some((3,0)),id:"TableCopy",mnemonic:"table.copy",prefix:252,code:14,feature:"bulk_memory",nullable:None,natural_align:None,fields:&[Field{name:"dst_table",kind:"u32"},Field{name:"src_table",kind:"u32"},]},
+Opcode{stack_arity:Some((2,1)),id:"TableGrow",mnemonic:"table.grow",prefix:252,code:15,feature:"reference_types",nullable:None,natural_align:None,fields:&[Field{name:"table",kind:"u32"},]},
+Opcode{stack_arity:Some((0,1)),id:"TableSize",mnemonic:"table.size",prefix:252,code:16,feature:"reference_types",nullable:None,natural_align:None,fields:&[Field{name:"table",kind:"u32"},]},
+Opcode{stack_arity:Some((3,0)),id:"TableFill",mnemonic:"table.fill",prefix:252,code:17,feature:"reference_types",nullable:None,natural_align:None,fields:&[Field{name:"table",kind:"u32"},]},
+Opcode{stack_arity:Some((2,0)),id:"MemoryDiscard",mnemonic:"memory.discard",prefix:252,code:18,feature:"memory_control",nullable:None,natural_align:None,fields:&[Field{name:"mem",kind:"u32"},]},
+Opcode{stack_arity:Some((4,2)),id:"I64Add128",mnemonic:"i64.add128",prefix:252,code:19,feature:"wide_arithmetic",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((4,2)),id:"I64Sub128",mnemonic:"i64.sub128",prefix:252,code:20,feature:"wide_arithmetic",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,2)),id:"I64MulWideS",mnemonic:"i64.mul_wide_s",prefix:252,code:21,feature:"wide_arithmetic",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,2)),id:"I64MulWideU",mnemonic:"i64.mul_wide_u",prefix:252,code:22,feature:"wide_arithmetic",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"V128Load",mnemonic:"v128.load",prefix:253,code:0,feature:"simd",nullable:None,natural_align:Some(4),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"V128Load8x8S",mnemonic:"v128.load8x8_s",prefix:253,code:1,feature:"simd",nullable:None,natural_align:Some(3),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"V128Load8x8U",mnemonic:"v128.load8x8_u",prefix:253,code:2,feature:"simd",nullable:None,natural_align:Some(3),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"V128Load16x4S",mnemonic:"v128.load16x4_s",prefix:253,code:3,feature:"simd",nullable:None,natural_align:Some(3),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"V128Load16x4U",mnemonic:"v128.load16x4_u",prefix:253,code:4,feature:"simd",nullable:None,natural_align:Some(3),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"V128Load32x2S",mnemonic:"v128.load32x2_s",prefix:253,code:5,feature:"simd",nullable:None,natural_align:Some(3),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"V128Load32x2U",mnemonic:"v128.load32x2_u",prefix:253,code:6,feature:"simd",nullable:None,natural_align:Some(3),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"V128Load8Splat",mnemonic:"v128.load8_splat",prefix:253,code:7,feature:"simd",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"V128Load16Splat",mnemonic:"v128.load16_splat",prefix:253,code:8,feature:"simd",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"V128Load32Splat",mnemonic:"v128.load32_splat",prefix:253,code:9,feature:"simd",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"V128Load64Splat",mnemonic:"v128.load64_splat",prefix:253,code:10,feature:"simd",nullable:None,natural_align:Some(3),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,0)),id:"V128Store",mnemonic:"v128.store",prefix:253,code:11,feature:"simd",nullable:None,natural_align:Some(4),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((0,1)),id:"V128Const",mnemonic:"v128.const",prefix:253,code:12,feature:"simd",nullable:None,natural_align:None,fields:&[Field{name:"value",kind:"v128"},]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16Shuffle",mnemonic:"i8x16.shuffle",prefix:253,code:13,feature:"simd",nullable:None,natural_align:None,fields:&[Field{name:"lanes",kind:"shuffle"},]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16Swizzle",mnemonic:"i8x16.swizzle",prefix:253,code:14,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I8x16Splat",mnemonic:"i8x16.splat",prefix:253,code:15,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I16x8Splat",mnemonic:"i16x8.splat",prefix:253,code:16,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32x4Splat",mnemonic:"i32x4.splat",prefix:253,code:17,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64x2Splat",mnemonic:"i64x2.splat",prefix:253,code:18,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F32x4Splat",mnemonic:"f32x4.splat",prefix:253,code:19,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F64x2Splat",mnemonic:"f64x2.splat",prefix:253,code:20,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I8x16ExtractLaneS",mnemonic:"i8x16.extract_lane_s",prefix:253,code:21,feature:"simd",nullable:None,natural_align:None,fields:&[Field{name:"lane",kind:"lane"},]},
+Opcode{stack_arity:Some((1,1)),id:"I8x16ExtractLaneU",mnemonic:"i8x16.extract_lane_u",prefix:253,code:22,feature:"simd",nullable:None,natural_align:None,fields:&[Field{name:"lane",kind:"lane"},]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16ReplaceLane",mnemonic:"i8x16.replace_lane",prefix:253,code:23,feature:"simd",nullable:None,natural_align:None,fields:&[Field{name:"lane",kind:"lane"},]},
+Opcode{stack_arity:Some((1,1)),id:"I16x8ExtractLaneS",mnemonic:"i16x8.extract_lane_s",prefix:253,code:24,feature:"simd",nullable:None,natural_align:None,fields:&[Field{name:"lane",kind:"lane"},]},
+Opcode{stack_arity:Some((1,1)),id:"I16x8ExtractLaneU",mnemonic:"i16x8.extract_lane_u",prefix:253,code:25,feature:"simd",nullable:None,natural_align:None,fields:&[Field{name:"lane",kind:"lane"},]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8ReplaceLane",mnemonic:"i16x8.replace_lane",prefix:253,code:26,feature:"simd",nullable:None,natural_align:None,fields:&[Field{name:"lane",kind:"lane"},]},
+Opcode{stack_arity:Some((1,1)),id:"I32x4ExtractLane",mnemonic:"i32x4.extract_lane",prefix:253,code:27,feature:"simd",nullable:None,natural_align:None,fields:&[Field{name:"lane",kind:"lane"},]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4ReplaceLane",mnemonic:"i32x4.replace_lane",prefix:253,code:28,feature:"simd",nullable:None,natural_align:None,fields:&[Field{name:"lane",kind:"lane"},]},
+Opcode{stack_arity:Some((1,1)),id:"I64x2ExtractLane",mnemonic:"i64x2.extract_lane",prefix:253,code:29,feature:"simd",nullable:None,natural_align:None,fields:&[Field{name:"lane",kind:"lane"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64x2ReplaceLane",mnemonic:"i64x2.replace_lane",prefix:253,code:30,feature:"simd",nullable:None,natural_align:None,fields:&[Field{name:"lane",kind:"lane"},]},
+Opcode{stack_arity:Some((1,1)),id:"F32x4ExtractLane",mnemonic:"f32x4.extract_lane",prefix:253,code:31,feature:"simd",nullable:None,natural_align:None,fields:&[Field{name:"lane",kind:"lane"},]},
+Opcode{stack_arity:Some((2,1)),id:"F32x4ReplaceLane",mnemonic:"f32x4.replace_lane",prefix:253,code:32,feature:"simd",nullable:None,natural_align:None,fields:&[Field{name:"lane",kind:"lane"},]},
+Opcode{stack_arity:Some((1,1)),id:"F64x2ExtractLane",mnemonic:"f64x2.extract_lane",prefix:253,code:33,feature:"simd",nullable:None,natural_align:None,fields:&[Field{name:"lane",kind:"lane"},]},
+Opcode{stack_arity:Some((2,1)),id:"F64x2ReplaceLane",mnemonic:"f64x2.replace_lane",prefix:253,code:34,feature:"simd",nullable:None,natural_align:None,fields:&[Field{name:"lane",kind:"lane"},]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16Eq",mnemonic:"i8x16.eq",prefix:253,code:35,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16Ne",mnemonic:"i8x16.ne",prefix:253,code:36,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16LtS",mnemonic:"i8x16.lt_s",prefix:253,code:37,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16LtU",mnemonic:"i8x16.lt_u",prefix:253,code:38,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16GtS",mnemonic:"i8x16.gt_s",prefix:253,code:39,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16GtU",mnemonic:"i8x16.gt_u",prefix:253,code:40,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16LeS",mnemonic:"i8x16.le_s",prefix:253,code:41,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16LeU",mnemonic:"i8x16.le_u",prefix:253,code:42,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16GeS",mnemonic:"i8x16.ge_s",prefix:253,code:43,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16GeU",mnemonic:"i8x16.ge_u",prefix:253,code:44,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8Eq",mnemonic:"i16x8.eq",prefix:253,code:45,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8Ne",mnemonic:"i16x8.ne",prefix:253,code:46,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8LtS",mnemonic:"i16x8.lt_s",prefix:253,code:47,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8LtU",mnemonic:"i16x8.lt_u",prefix:253,code:48,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8GtS",mnemonic:"i16x8.gt_s",prefix:253,code:49,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8GtU",mnemonic:"i16x8.gt_u",prefix:253,code:50,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8LeS",mnemonic:"i16x8.le_s",prefix:253,code:51,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8LeU",mnemonic:"i16x8.le_u",prefix:253,code:52,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8GeS",mnemonic:"i16x8.ge_s",prefix:253,code:53,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8GeU",mnemonic:"i16x8.ge_u",prefix:253,code:54,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4Eq",mnemonic:"i32x4.eq",prefix:253,code:55,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4Ne",mnemonic:"i32x4.ne",prefix:253,code:56,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4LtS",mnemonic:"i32x4.lt_s",prefix:253,code:57,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4LtU",mnemonic:"i32x4.lt_u",prefix:253,code:58,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4GtS",mnemonic:"i32x4.gt_s",prefix:253,code:59,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4GtU",mnemonic:"i32x4.gt_u",prefix:253,code:60,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4LeS",mnemonic:"i32x4.le_s",prefix:253,code:61,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4LeU",mnemonic:"i32x4.le_u",prefix:253,code:62,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4GeS",mnemonic:"i32x4.ge_s",prefix:253,code:63,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4GeU",mnemonic:"i32x4.ge_u",prefix:253,code:64,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32x4Eq",mnemonic:"f32x4.eq",prefix:253,code:65,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32x4Ne",mnemonic:"f32x4.ne",prefix:253,code:66,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32x4Lt",mnemonic:"f32x4.lt",prefix:253,code:67,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32x4Gt",mnemonic:"f32x4.gt",prefix:253,code:68,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32x4Le",mnemonic:"f32x4.le",prefix:253,code:69,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32x4Ge",mnemonic:"f32x4.ge",prefix:253,code:70,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64x2Eq",mnemonic:"f64x2.eq",prefix:253,code:71,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64x2Ne",mnemonic:"f64x2.ne",prefix:253,code:72,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64x2Lt",mnemonic:"f64x2.lt",prefix:253,code:73,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64x2Gt",mnemonic:"f64x2.gt",prefix:253,code:74,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64x2Le",mnemonic:"f64x2.le",prefix:253,code:75,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64x2Ge",mnemonic:"f64x2.ge",prefix:253,code:76,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"V128Not",mnemonic:"v128.not",prefix:253,code:77,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"V128And",mnemonic:"v128.and",prefix:253,code:78,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"V128AndNot",mnemonic:"v128.andnot",prefix:253,code:79,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"V128Or",mnemonic:"v128.or",prefix:253,code:80,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"V128Xor",mnemonic:"v128.xor",prefix:253,code:81,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((3,1)),id:"V128Bitselect",mnemonic:"v128.bitselect",prefix:253,code:82,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"V128AnyTrue",mnemonic:"v128.any_true",prefix:253,code:83,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"V128Load8Lane",mnemonic:"v128.load8_lane",prefix:253,code:84,feature:"simd",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},Field{name:"lane",kind:"lane"},]},
+Opcode{stack_arity:Some((2,1)),id:"V128Load16Lane",mnemonic:"v128.load16_lane",prefix:253,code:85,feature:"simd",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},Field{name:"lane",kind:"lane"},]},
+Opcode{stack_arity:Some((2,1)),id:"V128Load32Lane",mnemonic:"v128.load32_lane",prefix:253,code:86,feature:"simd",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},Field{name:"lane",kind:"lane"},]},
+Opcode{stack_arity:Some((2,1)),id:"V128Load64Lane",mnemonic:"v128.load64_lane",prefix:253,code:87,feature:"simd",nullable:None,natural_align:Some(3),fields:&[Field{name:"memarg",kind:"memarg"},Field{name:"lane",kind:"lane"},]},
+Opcode{stack_arity:Some((2,0)),id:"V128Store8Lane",mnemonic:"v128.store8_lane",prefix:253,code:88,feature:"simd",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},Field{name:"lane",kind:"lane"},]},
+Opcode{stack_arity:Some((2,0)),id:"V128Store16Lane",mnemonic:"v128.store16_lane",prefix:253,code:89,feature:"simd",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},Field{name:"lane",kind:"lane"},]},
+Opcode{stack_arity:Some((2,0)),id:"V128Store32Lane",mnemonic:"v128.store32_lane",prefix:253,code:90,feature:"simd",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},Field{name:"lane",kind:"lane"},]},
+Opcode{stack_arity:Some((2,0)),id:"V128Store64Lane",mnemonic:"v128.store64_lane",prefix:253,code:91,feature:"simd",nullable:None,natural_align:Some(3),fields:&[Field{name:"memarg",kind:"memarg"},Field{name:"lane",kind:"lane"},]},
+Opcode{stack_arity:Some((1,1)),id:"V128Load32Zero",mnemonic:"v128.load32_zero",prefix:253,code:92,feature:"simd",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"V128Load64Zero",mnemonic:"v128.load64_zero",prefix:253,code:93,feature:"simd",nullable:None,natural_align:Some(3),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"F32x4DemoteF64x2Zero",mnemonic:"f32x4.demote_f64x2_zero",prefix:253,code:94,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F64x2PromoteLowF32x4",mnemonic:"f64x2.promote_low_f32x4",prefix:253,code:95,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I8x16Abs",mnemonic:"i8x16.abs",prefix:253,code:96,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I8x16Neg",mnemonic:"i8x16.neg",prefix:253,code:97,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I8x16Popcnt",mnemonic:"i8x16.popcnt",prefix:253,code:98,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I8x16AllTrue",mnemonic:"i8x16.all_true",prefix:253,code:99,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I8x16Bitmask",mnemonic:"i8x16.bitmask",prefix:253,code:100,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16NarrowI16x8S",mnemonic:"i8x16.narrow_i16x8_s",prefix:253,code:101,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16NarrowI16x8U",mnemonic:"i8x16.narrow_i16x8_u",prefix:253,code:102,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F32x4Ceil",mnemonic:"f32x4.ceil",prefix:253,code:103,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F32x4Floor",mnemonic:"f32x4.floor",prefix:253,code:104,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F32x4Trunc",mnemonic:"f32x4.trunc",prefix:253,code:105,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F32x4Nearest",mnemonic:"f32x4.nearest",prefix:253,code:106,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16Shl",mnemonic:"i8x16.shl",prefix:253,code:107,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16ShrS",mnemonic:"i8x16.shr_s",prefix:253,code:108,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16ShrU",mnemonic:"i8x16.shr_u",prefix:253,code:109,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16Add",mnemonic:"i8x16.add",prefix:253,code:110,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16AddSatS",mnemonic:"i8x16.add_sat_s",prefix:253,code:111,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16AddSatU",mnemonic:"i8x16.add_sat_u",prefix:253,code:112,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16Sub",mnemonic:"i8x16.sub",prefix:253,code:113,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16SubSatS",mnemonic:"i8x16.sub_sat_s",prefix:253,code:114,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16SubSatU",mnemonic:"i8x16.sub_sat_u",prefix:253,code:115,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F64x2Ceil",mnemonic:"f64x2.ceil",prefix:253,code:116,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F64x2Floor",mnemonic:"f64x2.floor",prefix:253,code:117,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16MinS",mnemonic:"i8x16.min_s",prefix:253,code:118,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16MinU",mnemonic:"i8x16.min_u",prefix:253,code:119,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16MaxS",mnemonic:"i8x16.max_s",prefix:253,code:120,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16MaxU",mnemonic:"i8x16.max_u",prefix:253,code:121,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F64x2Trunc",mnemonic:"f64x2.trunc",prefix:253,code:122,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16AvgrU",mnemonic:"i8x16.avgr_u",prefix:253,code:123,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I16x8ExtAddPairwiseI8x16S",mnemonic:"i16x8.extadd_pairwise_i8x16_s",prefix:253,code:124,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I16x8ExtAddPairwiseI8x16U",mnemonic:"i16x8.extadd_pairwise_i8x16_u",prefix:253,code:125,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32x4ExtAddPairwiseI16x8S",mnemonic:"i32x4.extadd_pairwise_i16x8_s",prefix:253,code:126,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32x4ExtAddPairwiseI16x8U",mnemonic:"i32x4.extadd_pairwise_i16x8_u",prefix:253,code:127,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I16x8Abs",mnemonic:"i16x8.abs",prefix:253,code:128,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I16x8Neg",mnemonic:"i16x8.neg",prefix:253,code:129,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8Q15MulrSatS",mnemonic:"i16x8.q15mulr_sat_s",prefix:253,code:130,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I16x8AllTrue",mnemonic:"i16x8.all_true",prefix:253,code:131,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I16x8Bitmask",mnemonic:"i16x8.bitmask",prefix:253,code:132,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8NarrowI32x4S",mnemonic:"i16x8.narrow_i32x4_s",prefix:253,code:133,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8NarrowI32x4U",mnemonic:"i16x8.narrow_i32x4_u",prefix:253,code:134,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I16x8ExtendLowI8x16S",mnemonic:"i16x8.extend_low_i8x16_s",prefix:253,code:135,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I16x8ExtendHighI8x16S",mnemonic:"i16x8.extend_high_i8x16_s",prefix:253,code:136,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I16x8ExtendLowI8x16U",mnemonic:"i16x8.extend_low_i8x16_u",prefix:253,code:137,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I16x8ExtendHighI8x16U",mnemonic:"i16x8.extend_high_i8x16_u",prefix:253,code:138,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8Shl",mnemonic:"i16x8.shl",prefix:253,code:139,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8ShrS",mnemonic:"i16x8.shr_s",prefix:253,code:140,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8ShrU",mnemonic:"i16x8.shr_u",prefix:253,code:141,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8Add",mnemonic:"i16x8.add",prefix:253,code:142,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8AddSatS",mnemonic:"i16x8.add_sat_s",prefix:253,code:143,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8AddSatU",mnemonic:"i16x8.add_sat_u",prefix:253,code:144,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8Sub",mnemonic:"i16x8.sub",prefix:253,code:145,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8SubSatS",mnemonic:"i16x8.sub_sat_s",prefix:253,code:146,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8SubSatU",mnemonic:"i16x8.sub_sat_u",prefix:253,code:147,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F64x2Nearest",mnemonic:"f64x2.nearest",prefix:253,code:148,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8Mul",mnemonic:"i16x8.mul",prefix:253,code:149,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8MinS",mnemonic:"i16x8.min_s",prefix:253,code:150,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8MinU",mnemonic:"i16x8.min_u",prefix:253,code:151,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8MaxS",mnemonic:"i16x8.max_s",prefix:253,code:152,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8MaxU",mnemonic:"i16x8.max_u",prefix:253,code:153,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8AvgrU",mnemonic:"i16x8.avgr_u",prefix:253,code:155,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8ExtMulLowI8x16S",mnemonic:"i16x8.extmul_low_i8x16_s",prefix:253,code:156,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8ExtMulHighI8x16S",mnemonic:"i16x8.extmul_high_i8x16_s",prefix:253,code:157,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8ExtMulLowI8x16U",mnemonic:"i16x8.extmul_low_i8x16_u",prefix:253,code:158,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8ExtMulHighI8x16U",mnemonic:"i16x8.extmul_high_i8x16_u",prefix:253,code:159,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32x4Abs",mnemonic:"i32x4.abs",prefix:253,code:160,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32x4Neg",mnemonic:"i32x4.neg",prefix:253,code:161,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32x4AllTrue",mnemonic:"i32x4.all_true",prefix:253,code:163,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32x4Bitmask",mnemonic:"i32x4.bitmask",prefix:253,code:164,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32x4ExtendLowI16x8S",mnemonic:"i32x4.extend_low_i16x8_s",prefix:253,code:167,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32x4ExtendHighI16x8S",mnemonic:"i32x4.extend_high_i16x8_s",prefix:253,code:168,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32x4ExtendLowI16x8U",mnemonic:"i32x4.extend_low_i16x8_u",prefix:253,code:169,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32x4ExtendHighI16x8U",mnemonic:"i32x4.extend_high_i16x8_u",prefix:253,code:170,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4Shl",mnemonic:"i32x4.shl",prefix:253,code:171,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4ShrS",mnemonic:"i32x4.shr_s",prefix:253,code:172,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4ShrU",mnemonic:"i32x4.shr_u",prefix:253,code:173,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4Add",mnemonic:"i32x4.add",prefix:253,code:174,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4Sub",mnemonic:"i32x4.sub",prefix:253,code:177,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4Mul",mnemonic:"i32x4.mul",prefix:253,code:181,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4MinS",mnemonic:"i32x4.min_s",prefix:253,code:182,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4MinU",mnemonic:"i32x4.min_u",prefix:253,code:183,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4MaxS",mnemonic:"i32x4.max_s",prefix:253,code:184,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4MaxU",mnemonic:"i32x4.max_u",prefix:253,code:185,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4DotI16x8S",mnemonic:"i32x4.dot_i16x8_s",prefix:253,code:186,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4ExtMulLowI16x8S",mnemonic:"i32x4.extmul_low_i16x8_s",prefix:253,code:188,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4ExtMulHighI16x8S",mnemonic:"i32x4.extmul_high_i16x8_s",prefix:253,code:189,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4ExtMulLowI16x8U",mnemonic:"i32x4.extmul_low_i16x8_u",prefix:253,code:190,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I32x4ExtMulHighI16x8U",mnemonic:"i32x4.extmul_high_i16x8_u",prefix:253,code:191,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64x2Abs",mnemonic:"i64x2.abs",prefix:253,code:192,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64x2Neg",mnemonic:"i64x2.neg",prefix:253,code:193,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64x2AllTrue",mnemonic:"i64x2.all_true",prefix:253,code:195,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64x2Bitmask",mnemonic:"i64x2.bitmask",prefix:253,code:196,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64x2ExtendLowI32x4S",mnemonic:"i64x2.extend_low_i32x4_s",prefix:253,code:199,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64x2ExtendHighI32x4S",mnemonic:"i64x2.extend_high_i32x4_s",prefix:253,code:200,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64x2ExtendLowI32x4U",mnemonic:"i64x2.extend_low_i32x4_u",prefix:253,code:201,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I64x2ExtendHighI32x4U",mnemonic:"i64x2.extend_high_i32x4_u",prefix:253,code:202,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64x2Shl",mnemonic:"i64x2.shl",prefix:253,code:203,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64x2ShrS",mnemonic:"i64x2.shr_s",prefix:253,code:204,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64x2ShrU",mnemonic:"i64x2.shr_u",prefix:253,code:205,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64x2Add",mnemonic:"i64x2.add",prefix:253,code:206,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64x2Sub",mnemonic:"i64x2.sub",prefix:253,code:209,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64x2Mul",mnemonic:"i64x2.mul",prefix:253,code:213,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64x2Eq",mnemonic:"i64x2.eq",prefix:253,code:214,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64x2Ne",mnemonic:"i64x2.ne",prefix:253,code:215,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64x2LtS",mnemonic:"i64x2.lt_s",prefix:253,code:216,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64x2GtS",mnemonic:"i64x2.gt_s",prefix:253,code:217,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64x2LeS",mnemonic:"i64x2.le_s",prefix:253,code:218,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64x2GeS",mnemonic:"i64x2.ge_s",prefix:253,code:219,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64x2ExtMulLowI32x4S",mnemonic:"i64x2.extmul_low_i32x4_s",prefix:253,code:220,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64x2ExtMulHighI32x4S",mnemonic:"i64x2.extmul_high_i32x4_s",prefix:253,code:221,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64x2ExtMulLowI32x4U",mnemonic:"i64x2.extmul_low_i32x4_u",prefix:253,code:222,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I64x2ExtMulHighI32x4U",mnemonic:"i64x2.extmul_high_i32x4_u",prefix:253,code:223,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F32x4Abs",mnemonic:"f32x4.abs",prefix:253,code:224,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F32x4Neg",mnemonic:"f32x4.neg",prefix:253,code:225,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F32x4Sqrt",mnemonic:"f32x4.sqrt",prefix:253,code:227,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32x4Add",mnemonic:"f32x4.add",prefix:253,code:228,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32x4Sub",mnemonic:"f32x4.sub",prefix:253,code:229,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32x4Mul",mnemonic:"f32x4.mul",prefix:253,code:230,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32x4Div",mnemonic:"f32x4.div",prefix:253,code:231,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32x4Min",mnemonic:"f32x4.min",prefix:253,code:232,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32x4Max",mnemonic:"f32x4.max",prefix:253,code:233,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32x4PMin",mnemonic:"f32x4.pmin",prefix:253,code:234,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32x4PMax",mnemonic:"f32x4.pmax",prefix:253,code:235,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F64x2Abs",mnemonic:"f64x2.abs",prefix:253,code:236,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F64x2Neg",mnemonic:"f64x2.neg",prefix:253,code:237,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F64x2Sqrt",mnemonic:"f64x2.sqrt",prefix:253,code:239,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64x2Add",mnemonic:"f64x2.add",prefix:253,code:240,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64x2Sub",mnemonic:"f64x2.sub",prefix:253,code:241,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64x2Mul",mnemonic:"f64x2.mul",prefix:253,code:242,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64x2Div",mnemonic:"f64x2.div",prefix:253,code:243,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64x2Min",mnemonic:"f64x2.min",prefix:253,code:244,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64x2Max",mnemonic:"f64x2.max",prefix:253,code:245,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64x2PMin",mnemonic:"f64x2.pmin",prefix:253,code:246,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64x2PMax",mnemonic:"f64x2.pmax",prefix:253,code:247,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32x4TruncSatF32x4S",mnemonic:"i32x4.trunc_sat_f32x4_s",prefix:253,code:248,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32x4TruncSatF32x4U",mnemonic:"i32x4.trunc_sat_f32x4_u",prefix:253,code:249,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F32x4ConvertI32x4S",mnemonic:"f32x4.convert_i32x4_s",prefix:253,code:250,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F32x4ConvertI32x4U",mnemonic:"f32x4.convert_i32x4_u",prefix:253,code:251,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32x4TruncSatF64x2SZero",mnemonic:"i32x4.trunc_sat_f64x2_s_zero",prefix:253,code:252,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32x4TruncSatF64x2UZero",mnemonic:"i32x4.trunc_sat_f64x2_u_zero",prefix:253,code:253,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F64x2ConvertLowI32x4S",mnemonic:"f64x2.convert_low_i32x4_s",prefix:253,code:254,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"F64x2ConvertLowI32x4U",mnemonic:"f64x2.convert_low_i32x4_u",prefix:253,code:255,feature:"simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I8x16RelaxedSwizzle",mnemonic:"i8x16.relaxed_swizzle",prefix:253,code:256,feature:"relaxed_simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32x4RelaxedTruncF32x4S",mnemonic:"i32x4.relaxed_trunc_f32x4_s",prefix:253,code:257,feature:"relaxed_simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32x4RelaxedTruncF32x4U",mnemonic:"i32x4.relaxed_trunc_f32x4_u",prefix:253,code:258,feature:"relaxed_simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32x4RelaxedTruncF64x2SZero",mnemonic:"i32x4.relaxed_trunc_f64x2_s_zero",prefix:253,code:259,feature:"relaxed_simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((1,1)),id:"I32x4RelaxedTruncF64x2UZero",mnemonic:"i32x4.relaxed_trunc_f64x2_u_zero",prefix:253,code:260,feature:"relaxed_simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((3,1)),id:"F32x4RelaxedMadd",mnemonic:"f32x4.relaxed_madd",prefix:253,code:261,feature:"relaxed_simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((3,1)),id:"F32x4RelaxedNmadd",mnemonic:"f32x4.relaxed_nmadd",prefix:253,code:262,feature:"relaxed_simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((3,1)),id:"F64x2RelaxedMadd",mnemonic:"f64x2.relaxed_madd",prefix:253,code:263,feature:"relaxed_simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((3,1)),id:"F64x2RelaxedNmadd",mnemonic:"f64x2.relaxed_nmadd",prefix:253,code:264,feature:"relaxed_simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((3,1)),id:"I8x16RelaxedLaneselect",mnemonic:"i8x16.relaxed_laneselect",prefix:253,code:265,feature:"relaxed_simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((3,1)),id:"I16x8RelaxedLaneselect",mnemonic:"i16x8.relaxed_laneselect",prefix:253,code:266,feature:"relaxed_simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((3,1)),id:"I32x4RelaxedLaneselect",mnemonic:"i32x4.relaxed_laneselect",prefix:253,code:267,feature:"relaxed_simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((3,1)),id:"I64x2RelaxedLaneselect",mnemonic:"i64x2.relaxed_laneselect",prefix:253,code:268,feature:"relaxed_simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32x4RelaxedMin",mnemonic:"f32x4.relaxed_min",prefix:253,code:269,feature:"relaxed_simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F32x4RelaxedMax",mnemonic:"f32x4.relaxed_max",prefix:253,code:270,feature:"relaxed_simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64x2RelaxedMin",mnemonic:"f64x2.relaxed_min",prefix:253,code:271,feature:"relaxed_simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"F64x2RelaxedMax",mnemonic:"f64x2.relaxed_max",prefix:253,code:272,feature:"relaxed_simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8RelaxedQ15mulrS",mnemonic:"i16x8.relaxed_q15mulr_s",prefix:253,code:273,feature:"relaxed_simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"I16x8RelaxedDotI8x16I7x16S",mnemonic:"i16x8.relaxed_dot_i8x16_i7x16_s",prefix:253,code:274,feature:"relaxed_simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((3,1)),id:"I32x4RelaxedDotI8x16I7x16AddS",mnemonic:"i32x4.relaxed_dot_i8x16_i7x16_add_s",prefix:253,code:275,feature:"relaxed_simd",nullable:None,natural_align:None,fields:&[]},
+Opcode{stack_arity:Some((2,1)),id:"MemoryAtomicNotify",mnemonic:"memory.atomic.notify",prefix:254,code:0,feature:"threads",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((3,1)),id:"MemoryAtomicWait32",mnemonic:"memory.atomic.wait32",prefix:254,code:1,feature:"threads",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((3,1)),id:"MemoryAtomicWait64",mnemonic:"memory.atomic.wait64",prefix:254,code:2,feature:"threads",nullable:None,natural_align:Some(3),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((0,0)),id:"AtomicFence",mnemonic:"atomic.fence",prefix:254,code:3,feature:"threads",nullable:None,natural_align:None,fields:&[Field{name:"reserved",kind:"zero"},]},
+Opcode{stack_arity:Some((1,1)),id:"I32AtomicLoad",mnemonic:"i32.atomic.load",prefix:254,code:16,feature:"threads",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"I64AtomicLoad",mnemonic:"i64.atomic.load",prefix:254,code:17,feature:"threads",nullable:None,natural_align:Some(3),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"I32AtomicLoad8U",mnemonic:"i32.atomic.load8_u",prefix:254,code:18,feature:"threads",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"I32AtomicLoad16U",mnemonic:"i32.atomic.load16_u",prefix:254,code:19,feature:"threads",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"I64AtomicLoad8U",mnemonic:"i64.atomic.load8_u",prefix:254,code:20,feature:"threads",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"I64AtomicLoad16U",mnemonic:"i64.atomic.load16_u",prefix:254,code:21,feature:"threads",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((1,1)),id:"I64AtomicLoad32U",mnemonic:"i64.atomic.load32_u",prefix:254,code:22,feature:"threads",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,0)),id:"I32AtomicStore",mnemonic:"i32.atomic.store",prefix:254,code:23,feature:"threads",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,0)),id:"I64AtomicStore",mnemonic:"i64.atomic.store",prefix:254,code:24,feature:"threads",nullable:None,natural_align:Some(3),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,0)),id:"I32AtomicStore8",mnemonic:"i32.atomic.store8",prefix:254,code:25,feature:"threads",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,0)),id:"I32AtomicStore16",mnemonic:"i32.atomic.store16",prefix:254,code:26,feature:"threads",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,0)),id:"I64AtomicStore8",mnemonic:"i64.atomic.store8",prefix:254,code:27,feature:"threads",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,0)),id:"I64AtomicStore16",mnemonic:"i64.atomic.store16",prefix:254,code:28,feature:"threads",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,0)),id:"I64AtomicStore32",mnemonic:"i64.atomic.store32",prefix:254,code:29,feature:"threads",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmwAdd",mnemonic:"i32.atomic.rmw.add",prefix:254,code:30,feature:"threads",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmwAdd",mnemonic:"i64.atomic.rmw.add",prefix:254,code:31,feature:"threads",nullable:None,natural_align:Some(3),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmw8AddU",mnemonic:"i32.atomic.rmw8.add_u",prefix:254,code:32,feature:"threads",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmw16AddU",mnemonic:"i32.atomic.rmw16.add_u",prefix:254,code:33,feature:"threads",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw8AddU",mnemonic:"i64.atomic.rmw8.add_u",prefix:254,code:34,feature:"threads",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw16AddU",mnemonic:"i64.atomic.rmw16.add_u",prefix:254,code:35,feature:"threads",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw32AddU",mnemonic:"i64.atomic.rmw32.add_u",prefix:254,code:36,feature:"threads",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmwSub",mnemonic:"i32.atomic.rmw.sub",prefix:254,code:37,feature:"threads",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmwSub",mnemonic:"i64.atomic.rmw.sub",prefix:254,code:38,feature:"threads",nullable:None,natural_align:Some(3),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmw8SubU",mnemonic:"i32.atomic.rmw8.sub_u",prefix:254,code:39,feature:"threads",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmw16SubU",mnemonic:"i32.atomic.rmw16.sub_u",prefix:254,code:40,feature:"threads",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw8SubU",mnemonic:"i64.atomic.rmw8.sub_u",prefix:254,code:41,feature:"threads",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw16SubU",mnemonic:"i64.atomic.rmw16.sub_u",prefix:254,code:42,feature:"threads",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw32SubU",mnemonic:"i64.atomic.rmw32.sub_u",prefix:254,code:43,feature:"threads",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmwAnd",mnemonic:"i32.atomic.rmw.and",prefix:254,code:44,feature:"threads",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmwAnd",mnemonic:"i64.atomic.rmw.and",prefix:254,code:45,feature:"threads",nullable:None,natural_align:Some(3),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmw8AndU",mnemonic:"i32.atomic.rmw8.and_u",prefix:254,code:46,feature:"threads",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmw16AndU",mnemonic:"i32.atomic.rmw16.and_u",prefix:254,code:47,feature:"threads",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw8AndU",mnemonic:"i64.atomic.rmw8.and_u",prefix:254,code:48,feature:"threads",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw16AndU",mnemonic:"i64.atomic.rmw16.and_u",prefix:254,code:49,feature:"threads",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw32AndU",mnemonic:"i64.atomic.rmw32.and_u",prefix:254,code:50,feature:"threads",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmwOr",mnemonic:"i32.atomic.rmw.or",prefix:254,code:51,feature:"threads",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmwOr",mnemonic:"i64.atomic.rmw.or",prefix:254,code:52,feature:"threads",nullable:None,natural_align:Some(3),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmw8OrU",mnemonic:"i32.atomic.rmw8.or_u",prefix:254,code:53,feature:"threads",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmw16OrU",mnemonic:"i32.atomic.rmw16.or_u",prefix:254,code:54,feature:"threads",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw8OrU",mnemonic:"i64.atomic.rmw8.or_u",prefix:254,code:55,feature:"threads",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw16OrU",mnemonic:"i64.atomic.rmw16.or_u",prefix:254,code:56,feature:"threads",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw32OrU",mnemonic:"i64.atomic.rmw32.or_u",prefix:254,code:57,feature:"threads",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmwXor",mnemonic:"i32.atomic.rmw.xor",prefix:254,code:58,feature:"threads",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmwXor",mnemonic:"i64.atomic.rmw.xor",prefix:254,code:59,feature:"threads",nullable:None,natural_align:Some(3),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmw8XorU",mnemonic:"i32.atomic.rmw8.xor_u",prefix:254,code:60,feature:"threads",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmw16XorU",mnemonic:"i32.atomic.rmw16.xor_u",prefix:254,code:61,feature:"threads",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw8XorU",mnemonic:"i64.atomic.rmw8.xor_u",prefix:254,code:62,feature:"threads",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw16XorU",mnemonic:"i64.atomic.rmw16.xor_u",prefix:254,code:63,feature:"threads",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw32XorU",mnemonic:"i64.atomic.rmw32.xor_u",prefix:254,code:64,feature:"threads",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmwXchg",mnemonic:"i32.atomic.rmw.xchg",prefix:254,code:65,feature:"threads",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmwXchg",mnemonic:"i64.atomic.rmw.xchg",prefix:254,code:66,feature:"threads",nullable:None,natural_align:Some(3),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmw8XchgU",mnemonic:"i32.atomic.rmw8.xchg_u",prefix:254,code:67,feature:"threads",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I32AtomicRmw16XchgU",mnemonic:"i32.atomic.rmw16.xchg_u",prefix:254,code:68,feature:"threads",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw8XchgU",mnemonic:"i64.atomic.rmw8.xchg_u",prefix:254,code:69,feature:"threads",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw16XchgU",mnemonic:"i64.atomic.rmw16.xchg_u",prefix:254,code:70,feature:"threads",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((2,1)),id:"I64AtomicRmw32XchgU",mnemonic:"i64.atomic.rmw32.xchg_u",prefix:254,code:71,feature:"threads",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((3,1)),id:"I32AtomicRmwCmpxchg",mnemonic:"i32.atomic.rmw.cmpxchg",prefix:254,code:72,feature:"threads",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((3,1)),id:"I64AtomicRmwCmpxchg",mnemonic:"i64.atomic.rmw.cmpxchg",prefix:254,code:73,feature:"threads",nullable:None,natural_align:Some(3),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((3,1)),id:"I32AtomicRmw8CmpxchgU",mnemonic:"i32.atomic.rmw8.cmpxchg_u",prefix:254,code:74,feature:"threads",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((3,1)),id:"I32AtomicRmw16CmpxchgU",mnemonic:"i32.atomic.rmw16.cmpxchg_u",prefix:254,code:75,feature:"threads",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((3,1)),id:"I64AtomicRmw8CmpxchgU",mnemonic:"i64.atomic.rmw8.cmpxchg_u",prefix:254,code:76,feature:"threads",nullable:None,natural_align:Some(0),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((3,1)),id:"I64AtomicRmw16CmpxchgU",mnemonic:"i64.atomic.rmw16.cmpxchg_u",prefix:254,code:77,feature:"threads",nullable:None,natural_align:Some(1),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((3,1)),id:"I64AtomicRmw32CmpxchgU",mnemonic:"i64.atomic.rmw32.cmpxchg_u",prefix:254,code:78,feature:"threads",nullable:None,natural_align:Some(2),fields:&[Field{name:"memarg",kind:"memarg"},]},
+Opcode{stack_arity:Some((0,1)),id:"GlobalAtomicGet",mnemonic:"global.atomic.get",prefix:254,code:79,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"global_index",kind:"u32"},]},
+Opcode{stack_arity:Some((1,0)),id:"GlobalAtomicSet",mnemonic:"global.atomic.set",prefix:254,code:80,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"global_index",kind:"u32"},]},
+Opcode{stack_arity:Some((1,1)),id:"GlobalAtomicRmwAdd",mnemonic:"global.atomic.rmw.add",prefix:254,code:81,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"global_index",kind:"u32"},]},
+Opcode{stack_arity:Some((1,1)),id:"GlobalAtomicRmwSub",mnemonic:"global.atomic.rmw.sub",prefix:254,code:82,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"global_index",kind:"u32"},]},
+Opcode{stack_arity:Some((1,1)),id:"GlobalAtomicRmwAnd",mnemonic:"global.atomic.rmw.and",prefix:254,code:83,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"global_index",kind:"u32"},]},
+Opcode{stack_arity:Some((1,1)),id:"GlobalAtomicRmwOr",mnemonic:"global.atomic.rmw.or",prefix:254,code:84,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"global_index",kind:"u32"},]},
+Opcode{stack_arity:Some((1,1)),id:"GlobalAtomicRmwXor",mnemonic:"global.atomic.rmw.xor",prefix:254,code:85,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"global_index",kind:"u32"},]},
+Opcode{stack_arity:Some((1,1)),id:"GlobalAtomicRmwXchg",mnemonic:"global.atomic.rmw.xchg",prefix:254,code:86,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"global_index",kind:"u32"},]},
+Opcode{stack_arity:Some((2,1)),id:"GlobalAtomicRmwCmpxchg",mnemonic:"global.atomic.rmw.cmpxchg",prefix:254,code:87,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"global_index",kind:"u32"},]},
+Opcode{stack_arity:Some((1,1)),id:"TableAtomicGet",mnemonic:"table.atomic.get",prefix:254,code:88,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"table_index",kind:"u32"},]},
+Opcode{stack_arity:Some((2,0)),id:"TableAtomicSet",mnemonic:"table.atomic.set",prefix:254,code:89,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"table_index",kind:"u32"},]},
+Opcode{stack_arity:Some((2,1)),id:"TableAtomicRmwXchg",mnemonic:"table.atomic.rmw.xchg",prefix:254,code:90,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"table_index",kind:"u32"},]},
+Opcode{stack_arity:Some((3,1)),id:"TableAtomicRmwCmpxchg",mnemonic:"table.atomic.rmw.cmpxchg",prefix:254,code:91,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"table_index",kind:"u32"},]},
+Opcode{stack_arity:Some((1,1)),id:"StructAtomicGet",mnemonic:"struct.atomic.get",prefix:254,code:92,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
+Opcode{stack_arity:Some((1,1)),id:"StructAtomicGetS",mnemonic:"struct.atomic.get_s",prefix:254,code:93,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
+Opcode{stack_arity:Some((1,1)),id:"StructAtomicGetU",mnemonic:"struct.atomic.get_u",prefix:254,code:94,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
+Opcode{stack_arity:Some((2,0)),id:"StructAtomicSet",mnemonic:"struct.atomic.set",prefix:254,code:95,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
+Opcode{stack_arity:Some((2,1)),id:"StructAtomicRmwAdd",mnemonic:"struct.atomic.rmw.add",prefix:254,code:96,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
+Opcode{stack_arity:Some((2,1)),id:"StructAtomicRmwSub",mnemonic:"struct.atomic.rmw.sub",prefix:254,code:97,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
+Opcode{stack_arity:Some((2,1)),id:"StructAtomicRmwAnd",mnemonic:"struct.atomic.rmw.and",prefix:254,code:98,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
+Opcode{stack_arity:Some((2,1)),id:"StructAtomicRmwOr",mnemonic:"struct.atomic.rmw.or",prefix:254,code:99,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
+Opcode{stack_arity:Some((2,1)),id:"StructAtomicRmwXor",mnemonic:"struct.atomic.rmw.xor",prefix:254,code:100,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
+Opcode{stack_arity:Some((2,1)),id:"StructAtomicRmwXchg",mnemonic:"struct.atomic.rmw.xchg",prefix:254,code:101,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
+Opcode{stack_arity:Some((3,1)),id:"StructAtomicRmwCmpxchg",mnemonic:"struct.atomic.rmw.cmpxchg",prefix:254,code:102,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"struct_type_index",kind:"u32"},Field{name:"field_index",kind:"u32"},]},
+Opcode{stack_arity:Some((2,1)),id:"ArrayAtomicGet",mnemonic:"array.atomic.get",prefix:254,code:103,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"array_type_index",kind:"u32"},]},
+Opcode{stack_arity:Some((2,1)),id:"ArrayAtomicGetS",mnemonic:"array.atomic.get_s",prefix:254,code:104,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"array_type_index",kind:"u32"},]},
+Opcode{stack_arity:Some((2,1)),id:"ArrayAtomicGetU",mnemonic:"array.atomic.get_u",prefix:254,code:105,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"array_type_index",kind:"u32"},]},
+Opcode{stack_arity:Some((3,0)),id:"ArrayAtomicSet",mnemonic:"array.atomic.set",prefix:254,code:106,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"array_type_index",kind:"u32"},]},
+Opcode{stack_arity:Some((3,1)),id:"ArrayAtomicRmwAdd",mnemonic:"array.atomic.rmw.add",prefix:254,code:107,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"array_type_index",kind:"u32"},]},
+Opcode{stack_arity:Some((3,1)),id:"ArrayAtomicRmwSub",mnemonic:"array.atomic.rmw.sub",prefix:254,code:108,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"array_type_index",kind:"u32"},]},
+Opcode{stack_arity:Some((3,1)),id:"ArrayAtomicRmwAnd",mnemonic:"array.atomic.rmw.and",prefix:254,code:109,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"array_type_index",kind:"u32"},]},
+Opcode{stack_arity:Some((3,1)),id:"ArrayAtomicRmwOr",mnemonic:"array.atomic.rmw.or",prefix:254,code:110,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"array_type_index",kind:"u32"},]},
+Opcode{stack_arity:Some((3,1)),id:"ArrayAtomicRmwXor",mnemonic:"array.atomic.rmw.xor",prefix:254,code:111,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"array_type_index",kind:"u32"},]},
+Opcode{stack_arity:Some((3,1)),id:"ArrayAtomicRmwXchg",mnemonic:"array.atomic.rmw.xchg",prefix:254,code:112,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"array_type_index",kind:"u32"},]},
+Opcode{stack_arity:Some((4,1)),id:"ArrayAtomicRmwCmpxchg",mnemonic:"array.atomic.rmw.cmpxchg",prefix:254,code:113,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[Field{name:"ordering",kind:"ordering"},Field{name:"array_type_index",kind:"u32"},]},
+Opcode{stack_arity:Some((1,1)),id:"RefI31Shared",mnemonic:"ref.i31_shared",prefix:254,code:114,feature:"shared_everything_threads",nullable:None,natural_align:None,fields:&[]},
 ];
 /// One constructor per opcode ID, including forms sharing a mnemonic.
 #[allow(non_snake_case)] pub mod build { use super::{Opcode,Value,OPCODES};
@@ -3314,7 +4134,7 @@ static OPCODE_INDEX:&[u16]=&[206,207,208,209,210,211,212,213,214,215,216,217,218
 ("ArrayAtomicRmwXchg",&[254,112,1,3,],"array.atomic.rmw.xchg [1,3]"),
 ("ArrayAtomicRmwCmpxchg",&[254,113,1,3,],"array.atomic.rmw.cmpxchg [1,3]"),
 ("RefI31Shared",&[254,114,],"ref.i31_shared"),
-];for &(id,bytes,text)in cases{let i=decode(bytes).unwrap();assert_eq!(i.opcode.id,id);assert_eq!(i.length,bytes.len());assert_eq!(encode(i.opcode.id,&i.operands).unwrap(),bytes);let a=i.describe();assert_eq!(a.text,i.to_string());assert_eq!(a.operands.len(),i.operands.len());for span in &a.operands{assert!(!a.text[span.start..span.end].is_empty());}let mut template=InstructionTemplate::new(i.opcode.id).unwrap();assert_eq!(template.holes().len(),i.opcode.fields.len());assert!(template.could_match(bytes));assert!(template.match_instruction(bytes).is_some());for(field,value)in i.opcode.fields.iter().zip(&i.operands){template.set(field.name,value.clone()).unwrap();}assert!(template.match_instruction(bytes).is_some());assert!(template.holes().is_empty());assert_eq!(template.encode().unwrap(),bytes);assert_eq!(assemble(text).unwrap(),bytes);assert_eq!(assemble(&i.to_string()).unwrap(),bytes);for n in 0..bytes.len(){assert!(decode(&bytes[..n]).is_err());}}
+];for &(id,bytes,text)in cases{let i=decode(bytes).unwrap();assert_eq!(i.opcode.id,id);assert_eq!(i.length,bytes.len());assert_eq!(encode(i.opcode.id,&i.operands).unwrap(),bytes);let a=i.describe();assert_eq!(a.text,i.to_string());assert_eq!(a.operands.len(),i.operands.len());for span in &a.operands{assert!(!a.text[span.start..span.end].is_empty());}let mut template=InstructionTemplate::new(i.opcode.id).unwrap();assert_eq!(template.holes().len(),i.opcode.fields.len());assert!(template.could_match(bytes));assert!(template.match_instruction(bytes).is_some());for(field,value)in i.opcode.fields.iter().zip(&i.operands){template.set(field.name,value.clone()).unwrap();}assert!(template.match_instruction(bytes).is_some());assert!(template.holes().is_empty());assert_eq!(template.encode().unwrap(),bytes);assert_eq!(assemble(text).unwrap(),bytes);assert_eq!(assemble(&i.to_string()).unwrap(),bytes);assert_eq!(assemble(&i.format_wat()).unwrap(),bytes);for n in 0..bytes.len(){assert!(decode(&bytes[..n]).is_err());}}
 }
 #[test] fn template_and_malformed(){let mut t=InstructionTemplate::new("I32Const").unwrap();assert!(t.encode().is_err());t.set("value",Value::I(-1)).unwrap();assert_eq!(t.encode().unwrap(),[0x41,0x7f]);assert!(t.match_instruction(&[0x41,0]).is_none());let mut call=InstructionTemplate::new("Call").unwrap();call.set("function_index",Value::I(1)).unwrap();assert!(call.match_instruction(&[0x10,1]).is_some());assert!(decode(&[0x41,0x80,0x80,0x80,0x80,0x08]).is_err());}
 }

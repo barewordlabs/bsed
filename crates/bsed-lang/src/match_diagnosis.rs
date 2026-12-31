@@ -551,6 +551,26 @@ pub(crate) fn diagnose_match_none_with_target(
         region_end: end,
         limits,
         charge: super::BsedWorkCharge::default(),
+        boundary_branches: 0,
+        boundary_branch_limit: crate::pattern_library::DEFAULT_BOUNDARY_BRANCH_LIMIT
+            .min(limits.matcher_steps),
+        cumulative_backtrack: 0,
+        cumulative_backtrack_limit: crate::pattern_library::DEFAULT_CUMULATIVE_BACKTRACK_LIMIT
+            .min(limits.matcher_steps),
+        repeat_depth: 0,
+        active_range_depth: 0,
+        in_assertion: 0,
+        range_splits: 0,
+        boundary_alt_overlaps: 0,
+        scan_step_rem: 0,
+        scan_split_rem: 0,
+        monotonic_scan_bytes: 0,
+        monotonic_scan_allowance: ((end.saturating_sub(start)) as u64)
+            .max(65_536)
+            .saturating_mul(4),
+        run_cache: Default::default(),
+        search_cache: Default::default(),
+        follow_cache: Default::default(),
         target,
         schema,
     };
@@ -564,6 +584,8 @@ pub(crate) fn diagnose_match_none_with_target(
         // analysis' single shared allowance.
         runtime.charge.items = 0;
         runtime.charge.capture_bytes = 0;
+        runtime.boundary_branches = 0;
+        runtime.boundary_alt_overlaps = 0;
         match diagnose_boundary(
             rule,
             &runs,
@@ -895,7 +917,7 @@ fn diagnose_boundary(
     let Some(predicate) = &rule.predicate else {
         return Ok(best);
     };
-    let Value::Bool(false) = evaluate(
+    if crate::expression_parser::evaluate_where(
         predicate,
         &selected.captures,
         bindings,
@@ -903,17 +925,17 @@ fn diagnose_boundary(
         runtime.target,
         runtime.schema,
         runtime.expressions,
-    )?
-    else {
+        "where expression is not Bool",
+    )? {
         return Ok(best);
-    };
+    }
     let total = rule
         .pattern
         .alternatives
         .get(
             selected
                 .alternation_priority
-                .tail
+                .as_slice()
                 .first()
                 .copied()
                 .unwrap_or_default() as usize,
@@ -989,16 +1011,10 @@ fn walk_sequence<'r>(
     for (index, term) in sequence.iter().enumerate() {
         let mut next = Vec::new();
         for state in &states {
+            let mut stack = crate::pattern_library::NameStack::default();
             next.extend(
-                match_term(
-                    term,
-                    state.clone(),
-                    runtime,
-                    bindings,
-                    prefix,
-                    &mut Vec::new(),
-                )?
-                .snapshot_states(),
+                match_term(term, state.clone(), runtime, bindings, prefix, &mut stack)?
+                    .snapshot_states(),
             );
         }
         if next.is_empty() {

@@ -79,36 +79,6 @@ pub(crate) fn parse_value(class: &str, text: &str) -> Option<i128> {
     codec::OperandClass::from_name(class)?.parse_value(text)
 }
 
-pub(crate) fn target(position: TemplatePosition, address: u64, value: i128) -> Option<u64> {
-    let pos = match position {
-        TemplatePosition::Fixed => codec::Position::Fixed,
-        TemplatePosition::InstructionRelative => codec::Position::InstructionRelative,
-        TemplatePosition::WrappingInstructionRelative { bits } => {
-            codec::Position::WrappingInstructionRelative { bits }
-        }
-        TemplatePosition::PageRelative { shift } => codec::Position::PageRelative { shift },
-        TemplatePosition::Relative { .. } => return None,
-    };
-    pos.target(address, value)
-}
-
-pub(crate) fn value_for_target(
-    position: TemplatePosition,
-    address: u64,
-    target_addr: u64,
-) -> Option<i128> {
-    let pos = match position {
-        TemplatePosition::Fixed => codec::Position::Fixed,
-        TemplatePosition::InstructionRelative => codec::Position::InstructionRelative,
-        TemplatePosition::WrappingInstructionRelative { bits } => {
-            codec::Position::WrappingInstructionRelative { bits }
-        }
-        TemplatePosition::PageRelative { shift } => codec::Position::PageRelative { shift },
-        TemplatePosition::Relative { .. } => return None,
-    };
-    pos.value_for_target(address, target_addr)
-}
-
 pub(crate) fn parse_template_at(
     arch_key: &'static str,
     text: &str,
@@ -148,19 +118,30 @@ pub(crate) fn instruction_len(arch_key: &str, bytes: &[u8]) -> InstructionDecode
     let Some(exec_mode) = mode(arch_key) else {
         return InstructionDecodeOutcome::Unsupported;
     };
-    match codec::decode(bytes, exec_mode) {
-        Ok(decoded) => InstructionDecodeOutcome::Decoded(decoded.length as u64),
+    match codec::decode_len(bytes, exec_mode) {
+        Ok(length) => InstructionDecodeOutcome::Decoded(length as u64),
         Err(codec::DecodeError::Truncated) => InstructionDecodeOutcome::Truncated,
         Err(other) => InstructionDecodeOutcome::Unknown(format!("{other:?}")),
     }
 }
 
-pub(crate) fn describe(arch_key: &str, bytes: &[u8]) -> Option<DescribedInstruction> {
-    let described = codec::describe_in_mode(bytes, mode(arch_key)?)?;
-    Some(DescribedInstruction {
-        text: described.text,
-        len: described.len,
-    })
+pub(crate) fn describe_at(
+    arch_key: &str,
+    bytes: &[u8],
+    address: u64,
+) -> Option<DescribedInstruction> {
+    let mut text = String::new();
+    let len = describe_at_into(arch_key, bytes, address, &mut text)?;
+    Some(DescribedInstruction { text, len })
+}
+
+pub(crate) fn describe_at_into(
+    arch_key: &str,
+    bytes: &[u8],
+    address: u64,
+    out: &mut String,
+) -> Option<usize> {
+    codec::format_in_mode_at_into(bytes, mode(arch_key)?, address, out)
 }
 
 pub(crate) fn encode_nop(count: usize) -> Result<Vec<u8>, String> {
@@ -198,13 +179,36 @@ impl CompiledTemplate for X86Template {
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(self
-            .template
-            .encode(&mapped)
-            .map_err(map_error)?
+        let encoded = self.template.encode(&mapped).map_err(map_error)?;
+        Ok(encoded
             .iter()
             .map(|encoded| encoded.bytes().to_vec())
             .collect())
+    }
+
+    fn encode_first_into(
+        &self,
+        values: &[EncodeOperand],
+        out: &mut Vec<u8>,
+    ) -> Result<bool, BackendTemplateError> {
+        SCRATCH.with_borrow_mut(|scratch| {
+            scratch.clear();
+            for value in values {
+                let class = codec::OperandClass::from_name(value.class).ok_or_else(|| {
+                    BackendTemplateError {
+                        message: format!(
+                            "`{}` is not a {} operand class",
+                            value.class, self.arch_key
+                        ),
+                        nearest_mnemonics: Vec::new(),
+                    }
+                })?;
+                scratch.push(codec::OperandValue::new(class, value.value));
+            }
+            let encoded = self.template.encode_min_bytes(scratch).map_err(map_error)?;
+            out.extend_from_slice(encoded.bytes());
+            Ok(true)
+        })
     }
 
     fn matches(&self, input: &[u8], out: &mut Vec<MatchedOperand>) -> Option<usize> {

@@ -1,13 +1,16 @@
 //! Intel-like A64 formatter generated from ARM's XML assembly templates.
 
 #![allow(dead_code)]
+#![cfg_attr(rustfmt, rustfmt::skip)]
 
 use crate::decoders::Decoded;
 use std::fmt::Write as _;
 
 /// The text assembler reads this module's tables; see `assembler.rs`.
+#[rustfmt::skip]
 #[path = "assembler.rs"]
 pub mod assembler;
+#[rustfmt::skip]
 #[path = "analysis.rs"]
 pub mod analysis;
 
@@ -358,8 +361,32 @@ fn render_form_into(form: &Form, word: u32, output: &mut String) -> Option<()> {
         if let Some(operand) = part.operand { render_operand_into(operand, word, output)?; }
         else { output.push_str(part.literal); }
     }
-    *output = canonical_alternatives(collapse_space(std::mem::take(output)));
-    output.truncate(output.trim_end().len());
+    let bytes = output.as_bytes();
+    let mut needs_collapse = false;
+    let mut prev_space = true;
+    for &b in bytes {
+        if b == b' ' {
+            if prev_space {
+                needs_collapse = true;
+                break;
+            }
+            prev_space = true;
+        } else if b < 0x20 || b >= 0x80 {
+            needs_collapse = true;
+            break;
+        } else {
+            prev_space = false;
+        }
+    }
+    if needs_collapse {
+        *output = collapse_space(std::mem::take(output));
+    } else if prev_space && !output.is_empty() {
+        output.pop();
+    }
+    if output.as_bytes().contains(&b'|') {
+        *output = canonical_alternatives(std::mem::take(output));
+        output.truncate(output.trim_end().len());
+    }
     Some(())
 }
 

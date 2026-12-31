@@ -156,12 +156,13 @@ bsed --literal VERSION --byte-regex 'build-[0-9]+' assets/ --json
 | Old one-liner soup | With `bsed` |
 | --- | --- |
 | `grep -abo` / `xxd \| grep` across trees | `bsed 'ab ?? c? ?4' firmware/ -C 8` (parallel, gitignore-aware, nibble masks, NUL-safe) |
-| `objdump -d` / Keystone Python script | `bsed disasm --section .text app` / `bsed asm 'add x1, x1, #1; ret'` |
-| `objdump \| grep` + binary patch script | `bsed patch app.bin --asm --find 'add $r:gpr32, 1' --replace 'add $r, 2'` |
+| `readelf -S` / `otool -l` / `nm` / `strings` | `bsed info app --symbols` / `bsed strings firmware.bin --vma` (ASCII + UTF-16LE in one pass) |
+| `objdump -d` / Keystone Python script | `bsed disasm --symbol main app` / `bsed asm --classes --arch arm64` |
+| `objdump \| grep` + binary patch script | `bsed patch app.bin --asm --find 'add $r:gpr32, 1' --replace 'add $r, 2' --disasm` |
 | `python3 -c 'struct.unpack(...)'` throwaways | `bsed extract '<52 43> n=u8 payload=??#{n.value}' records.bin --select payload` |
-| `xxd` + `xxd -r` | `bsed dump -s 0x20 -l 64 img.bin` / `bsed undump` (hex + addressed bits) |
-| `dd conv=notrunc` (hope you got the offset right) | `bsed patch img.bin --asm --at 0x20 --expect-bytes 21040091 --replace 'add x1, x1, #2' -o out.bin` |
-| `bsdiff` / ad-hoc binary patchers | `bsed diff old.bin new.bin --patch \| bsed apply old.bin --checked -o copy.bin` (SHA-256 checked, reversible with `--reverse`) |
+| `xxd` + `xxd -r` | `bsed dump --vma 0x402000 -l 64 img.bin` / `bsed undump` (hex + addressed bits) |
+| `dd conv=notrunc` (hope you got the offset right) | `bsed patch img.bin --asm --at 0x20 --expect-bytes 21040091 --nop -o out.bin` |
+| `objdump \| diff -u` / `bsdiff` | `bsed diff old.bin new.bin --section .text --disasm` / `--patch` (SHA-256 checked, reversible with `--reverse`) |
 
 Every write command **previews by default**, validates `--expect-bytes` and match counts before touching disk, streams in bounded memory on multi-GB images, and publishes atomically while preserving file permissions.
 
@@ -180,7 +181,7 @@ Prebuilt releases and crates.io include the **8 mainstream processor families** 
 
 When an instruction sequence is valid in more than one ISA (e.g., `nop`), `bsed` automatically inspects **ELF, Mach-O (including universal/fat binaries), PE/COFF, UEFI TE, and WebAssembly** headers to break the tie.
 
-See the complete target, alias, alignment, and syntax table in [**docs/assembly.md**](docs/assembly.md), or run `bsed asm --list` and `bsed cheatsheet asm` / `bsed cheatsheet tips` in your terminal.
+See the complete target, alias, alignment, and syntax table in [**docs/assembly.md**](docs/assembly.md), codec provenance and local LLVM oracle verification in [**docs/verification.md**](docs/verification.md), or run `bsed asm --list` and `bsed cheatsheet asm` / `bsed cheatsheet tips` in your terminal.
 
 ---
 
@@ -188,10 +189,11 @@ See the complete target, alias, alignment, and syntax table in [**docs/assembly.
 
 | Guide | What it covers |
 | --- | --- |
-| [**CLI Reference**](docs/cli.md) | Every subcommand (`search`, `extract`, `asm`, `disasm`, `dump`, `undump`, `diff`, `apply`, `patch`, `run`, `check`, `fmt`, `cheatsheet`, `completions`), `--section`, `--disasm`, ANSI colors, traversal flags, JSON schemas, and exit codes |
+| [**CLI Reference**](docs/cli.md) | Every subcommand (`search`, `extract`, `info`, `strings`, `asm`, `disasm`, `dump`, `undump`, `diff`, `apply`, `patch`, `run`, `check`, `fmt`, `cheatsheet`, `completions`), `--section`, `--vma`, `--symbol`, `--disasm`, `--nop`, ANSI colors, traversal flags, JSON schemas, and exit codes |
 | [**Multi-ISA Assembly Guide**](docs/assembly.md) | `--asm` templates, `$name:class` captures, wildcards, header tie-breaking, and all 8 built-in + 17 opt-in processor families |
 | [**Pattern & Rewrite Language**](docs/language.md) | Hex/nibble masks, typed integers (`u8`..`u64le/be`), dynamic repeats (`??#{n.value}`), `where` guards, `.bsed` scripts, libraries, and Rust embedding |
 | [**Patching, Diffs & Safety**](docs/patching-and-safety.md) | Preview-by-default, `--expect-bytes`, match-count guards, atomic staging, reversible JSON diffs, and bounded-memory streaming |
+| [**Codec Provenance & Verification**](docs/verification.md) | Upstream spec sources (Arm XML, opcodesDB/XED, LLVM TableGen, `wasm-tools`), offline oracle suite, and local `llvm-objdump` / `llvm-mc` cross-checking (`scripts/verify-oracle.py`) |
 
 ---
 

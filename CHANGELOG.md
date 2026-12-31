@@ -2,6 +2,27 @@
 
 All notable changes to Bsed are documented in this file.
 
+## [1.3.0] - 2026-12-30
+
+### Added
+- **Binary workbench subcommands**:
+  - `bsed info`: inspect ELF, Mach-O (including universal/fat archives), PE/COFF, and WebAssembly headers, segments/sections, entry points, imports, exports, and symbols with human and `--json` output.
+  - `bsed strings`: stream-extract ASCII, UTF-8, and UTF-16LE/BE strings with file offsets, container VMA mapping (`--vma`), `--section` scoping, `--json` output, and parallel directory walking.
+- **VMA & symbol addressing across commands**: `--vma` and `--symbol` resolution across `bsed dump`, `bsed disasm`, `bsed search`, `bsed patch`, and `bsed run`, plus assembly-aware section diffing (`bsed diff --section ... --disasm`) with instruction-boundary snapping and checked forward/reverse patching.
+- **Offline oracle corpus & local verifier**: added `bsed-isa`'s `oracle_corpus` integration suite covering all 8 mainstream ISA families, [`docs/verification.md`](docs/verification.md), and [`scripts/verify-oracle.py`](scripts/verify-oracle.py) for local `llvm-objdump` / `llvm-mc` cross-checking.
+
+### Fixed
+- **Container & binary hardening**: fail closed on malformed Mach-O `sizeofcmds`, truncated WebAssembly sections, universal Mach-O missing slices, and single-arch container mismatches; resolve Mach-O `LC_MAIN` entry points and `LC_DATA_IN_CODE` jump tables cleanly during disassembly; eliminate duplicated path prefixes in `ENOENT`/`EACCES` diagnostics.
+- **Release pipeline integrity**: hardened `.github/workflows/release.yml` to fail closed if package-manager publication tokens are missing (unless `ALLOW_INCOMPLETE_RELEASE=true`), and gated `bsed-lang`'s `test-instrumentation` behind an opt-in feature rather than default builds.
+
+### Performance
+- **Zero-allocation streaming hot paths**: introduced inline small-buffer `CaptureMap`, streaming `visit_matches` / `visit_match_spans`, reusable scratch buffers, and zero-allocation encoders across `bsed-lang`, `bsed-isa`, and `bsed-cli`, achieving `+0` streaming heap allocations across `dump`, `strings`, `disasm`, `search`, `patch`, and `run`.
+- **Hardware-floor startup, RSS, and throughput**:
+  - Packed static pointer tables in `bsed-isa-x86`, `bsed-isa-riscv`, `bsed-isa-powerpc`, `bsed-isa-mips`, `bsed-isa-arm64`, and `bsed-isa-arm` into pure `__TEXT.__const` binary `.tbl`/`.utf8` blobs, cutting Mach-O dyld rebase fixups by **94.4%** (`512,683 → 28,870`), `__DATA_CONST` by **95.6%** (`13.06 MiB → 0.58 MiB`), startup instructions by **3.9×** (`92.6M → 23.7M`), and startup RSS by **5.7×** (`16.5 MiB → 2.9 MiB`), with a ~**21 MiB** release binary.
+  - Made the `bsed-isa-x86` assembler catalog lazy per opcode group (>2× lower first-query latency and footprint) and added direct `decode_len` / `decode_first_into` paths (`3.2×` faster x86-64 disassembly).
+  - Added 8-byte SWAR scanning and direct 64 KiB chunked formatters in `bsed dump` (**10.3×** fewer instructions) and `bsed strings` (**7.9×** fewer instructions for ASCII, **3.8×** for default ASCII+UTF-16LE).
+  - Added precompiled `FastCand` constant-time ARM64 bitfield match/encode, stack-slice matching, and direct asm-to-asm rewrite emission in `FileRewrite`, delivering **11.4×** faster ARM64 assembly search (`-c`) and **4.6×** faster ARM64 assembly rewriting (`run --all`).
+
 ## [1.2.0] - 2026-12-07
 
 ### Added
@@ -23,7 +44,7 @@ All notable changes to Bsed are documented in this file.
 - **Release packaging & license metadata**: included `bsed-isa-arm` in `THIRD-PARTY-LICENSES` release archives, parenthesized `MIT AND (Apache-2.0 WITH LLVM-exception)` SPDX metadata in `bsed-isa-amdgpu`, and scrubbed internal generator references from `NOTICE`, `CONTRIBUTING.md`, docs, and crate manifests.
 
 ### Performance
-- **Zero-copy packed ISA tables & deduplicated operand slices**: eliminated `LazyLock`/`Box::leak` heap materialization in `bsed-isa-arm64`, `bsed-isa-arm`, `bsed-isa-arc32*`, and `bsed-isa-amdgpu`, shrinking the release binary by ~6.9 MiB (`33.8 MiB → 26.9 MiB`) and cutting ARM64 cold-start memory delta by ~86% (`+24.4 MiB → +3.3 MiB`) and latency by ~65% (`32.4 ms → 11.3 ms`).
+- **Packed binary ISA tables & deduplicated operand slices**: moved generated decoders and encoders in `bsed-isa-arm64` and `bsed-isa-arm` to zero-copy `include_bytes!`/`include_str!` views and packed large nested syntax tables (`FORMS`, `OPERANDS_POOL`, `MNEMONICS`) in `bsed-isa-arm64`, `bsed-isa-arm`, `bsed-isa-arc32*`, and `bsed-isa-amdgpu` into deduplicated binary `.tbl` pools, shrinking the release binary by ~6.9 MiB (`33.8 MiB → 26.9 MiB`) and cutting ARM64 cold-start memory delta by ~86% (`+24.4 MiB → +3.3 MiB`) and latency by ~65% (`32.4 ms → 11.3 ms`).
 
 ## [1.1.0] - 2026-12-02
 

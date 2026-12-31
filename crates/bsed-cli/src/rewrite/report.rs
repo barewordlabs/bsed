@@ -12,7 +12,7 @@ use anyhow::Result;
 use bsed_lang::RewriteBatch;
 
 use super::{
-    Precondition,
+    Precondition, PreviewDisasm,
     source::{BLOCK, Source},
 };
 
@@ -143,15 +143,33 @@ impl<'a> Window<'a> {
         }
         Ok(())
     }
+    fn read_small_into(&mut self, span: Range<u64>, out: &mut Vec<u8>) -> io::Result<bool> {
+        out.clear();
+        let len = span.end.saturating_sub(span.start);
+        if len == 0 || len > 4096 {
+            return Ok(false);
+        }
+        let mut cur = span.start;
+        while cur < span.end {
+            let b = self.chunk(cur..span.end)?;
+            out.extend_from_slice(b);
+            cur += b.len() as u64;
+        }
+        Ok(true)
+    }
 }
 
 struct Edits<'a> {
     before: Window<'a>,
     after: Window<'a>,
     encoded: Vec<u8>,
+    before_buf: Vec<u8>,
+    after_buf: Vec<u8>,
+    disasm_buf: String,
     count: u64,
     json: bool,
     palette: Palette,
+    disasm: Option<&'a PreviewDisasm>,
 }
 
 impl Edits<'_> {
@@ -196,6 +214,23 @@ impl Edits<'_> {
             if b.count > 1 && input_width == output_width && self.equal(&before, &after)? {
                 continue;
             }
+            let has_disasm = if let Some(d) = self.disasm {
+                let has_b = self
+                    .before
+                    .read_small_into(before.clone(), &mut self.before_buf)?;
+                let has_a = self
+                    .after
+                    .read_small_into(after.clone(), &mut self.after_buf)?;
+                let b_info = has_b
+                    .then(|| d.resolve_arch_vma(at, &self.before_buf))
+                    .flatten();
+                let a_info = has_a
+                    .then(|| d.resolve_arch_vma(at, &self.after_buf))
+                    .flatten();
+                Some((b_info, a_info))
+            } else {
+                None
+            };
             if self.json {
                 if self.count != 0 {
                     out.write_all(b",")?;
@@ -207,6 +242,30 @@ impl Edits<'_> {
                 out.write_all(b"\"")?;
                 if let Some(arm) = b.arm {
                     write!(out, ",\"arm\":{arm}")?;
+                }
+                if let Some((b_info, a_info)) = has_disasm {
+                    if let Some((arch, vma)) = b_info {
+                        out.write_all(b",\"before_disasm\":")?;
+                        crate::asm::write_disasm_slice(
+                            arch,
+                            &self.before_buf,
+                            vma,
+                            true,
+                            &mut self.disasm_buf,
+                            out,
+                        )?;
+                    }
+                    if let Some((arch, vma)) = a_info {
+                        out.write_all(b",\"after_disasm\":")?;
+                        crate::asm::write_disasm_slice(
+                            arch,
+                            &self.after_buf,
+                            vma,
+                            true,
+                            &mut self.disasm_buf,
+                            out,
+                        )?;
+                    }
                 }
                 out.write_all(b"}")?;
             } else {
@@ -231,6 +290,32 @@ impl Edits<'_> {
                 )?;
                 self.after.hex(after, &mut self.encoded, out)?;
                 writeln!(out, "{}", p.reset())?;
+                if let Some((b_info, a_info)) = has_disasm {
+                    if let Some((arch, vma)) = b_info {
+                        write!(out, "  {}- ", p.red())?;
+                        crate::asm::write_disasm_slice(
+                            arch,
+                            &self.before_buf,
+                            vma,
+                            false,
+                            &mut self.disasm_buf,
+                            out,
+                        )?;
+                        writeln!(out, "{}", p.reset())?;
+                    }
+                    if let Some((arch, vma)) = a_info {
+                        write!(out, "  {}+ ", p.green())?;
+                        crate::asm::write_disasm_slice(
+                            arch,
+                            &self.after_buf,
+                            vma,
+                            false,
+                            &mut self.disasm_buf,
+                            out,
+                        )?;
+                        writeln!(out, "{}", p.reset())?;
+                    }
+                }
             }
             self.count += 1;
         }
@@ -262,14 +347,19 @@ impl Reports {
         input: &Source,
         output: &Source,
         precondition: Option<&Precondition>,
+        disasm: Option<&PreviewDisasm>,
     ) -> Result<()> {
         let mut edits = Edits {
             before: Window::new(input),
             after: Window::new(output),
             encoded: vec![0; 2 * BLOCK],
+            before_buf: Vec::new(),
+            after_buf: Vec::new(),
+            disasm_buf: String::new(),
             count: 0,
             json: self.json,
             palette: self.palette,
+            disasm,
         };
         if self.json {
             write!(self.file, "{{\"step\":{step},\"source\":")?;

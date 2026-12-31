@@ -2,6 +2,60 @@
 
 use super::*;
 
+/// Decode only the instruction byte length (stops at the first matching form).
+pub fn decode_len(src: &[u8], mode: Mode) -> Result<usize, DecodeError> {
+    let head = parse_head(src, mode)?;
+    let bucket = BUCKETS[dispatch_index(head.kind, head.map, head.opcode)];
+    if bucket.count == 0 {
+        return Err(DecodeError::Unknown);
+    }
+    let mut saw_short = false;
+    for offset in 0..bucket.count as usize {
+        let index = CANDIDATES[bucket.start as usize + offset];
+        match match_encoding(src, mode, head, &ENCODINGS[index as usize]) {
+            Match::Yes(length) => return Ok(length),
+            Match::Short => saw_short = true,
+            Match::No => {}
+        }
+    }
+    if saw_short {
+        Err(DecodeError::Truncated)
+    } else {
+        Err(DecodeError::Unknown)
+    }
+}
+
+/// Decode the first matching form directly into `out`, touching only the active
+/// operand slots and skipping the `alternatives` count scan.
+pub(crate) fn decode_first_into(
+    src: &[u8],
+    mode: Mode,
+    out: &mut Decoded,
+) -> Result<(), DecodeError> {
+    let head = parse_head(src, mode)?;
+    let bucket = BUCKETS[dispatch_index(head.kind, head.map, head.opcode)];
+    if bucket.count == 0 {
+        return Err(DecodeError::Unknown);
+    }
+    let mut saw_short = false;
+    for offset in 0..bucket.count as usize {
+        let index = CANDIDATES[bucket.start as usize + offset];
+        match match_encoding(src, mode, head, &ENCODINGS[index as usize]) {
+            Match::Yes(length) => {
+                decoded_details_into(src, mode, head, index, length, 0, out);
+                return Ok(());
+            }
+            Match::Short => saw_short = true,
+            Match::No => {}
+        }
+    }
+    if saw_short {
+        Err(DecodeError::Truncated)
+    } else {
+        Err(DecodeError::Unknown)
+    }
+}
+
 pub fn decode(src: &[u8], mode: Mode) -> Result<Decoded, DecodeError> {
     let head = parse_head(src, mode)?;
     let bucket = BUCKETS[dispatch_index(head.kind, head.map, head.opcode)];
@@ -448,6 +502,20 @@ pub(super) fn decoded_details(
     length: usize,
     alternatives: u16,
 ) -> Decoded {
+    let mut out = EMPTY_DECODED;
+    decoded_details_into(src, mode, head, form_index, length, alternatives, &mut out);
+    out
+}
+
+pub(super) fn decoded_details_into(
+    src: &[u8],
+    mode: Mode,
+    head: Head,
+    form_index: u32,
+    length: usize,
+    alternatives: u16,
+    out: &mut Decoded,
+) {
     let encoding = &ENCODINGS[form_index as usize];
     let mvex = encoding.mvex();
     let operand_size = effective_operand_bits(mode, head.operand_override, head.w != 0) as u8;
@@ -614,7 +682,6 @@ pub(super) fn decoded_details(
         tail_offset += width;
     }
 
-    let mut operands = [EMPTY_OPERAND; 12];
     let mut operand_count = 0usize;
     let mut tail_index = 0usize;
     let has_is4 = (0..encoding.operand_len as usize)
@@ -631,21 +698,26 @@ pub(super) fn decoded_details(
             length,
             &mut tail_index,
         ) {
-            operands[operand_count] = operand;
+            out.operands[operand_count] = operand;
             operand_count += 1;
         }
     }
-    normalize_operand_views(&mut operands[..operand_count], encoding.mnemonic, &physical);
-    normalize_signed_immediates(&mut operands[..operand_count], encoding.mnemonic, &physical);
-    Decoded {
-        form_index,
-        length: length as u8,
-        alternatives,
-        physical,
-        operands,
-        operand_count: operand_count as u8,
-        segment_override: memory.segment,
-    }
+    normalize_operand_views(
+        &mut out.operands[..operand_count],
+        encoding.mnemonic,
+        &physical,
+    );
+    normalize_signed_immediates(
+        &mut out.operands[..operand_count],
+        encoding.mnemonic,
+        &physical,
+    );
+    out.form_index = form_index;
+    out.length = length as u8;
+    out.alternatives = alternatives;
+    out.physical = physical;
+    out.operand_count = operand_count as u8;
+    out.segment_override = memory.segment;
 }
 
 pub(super) fn normalize_operand_views(

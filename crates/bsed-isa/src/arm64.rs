@@ -65,30 +65,6 @@ pub(crate) fn parse_value(class: &str, text: &str) -> Option<i128> {
     codec::OperandClass::from_name(class)?.parse_value(text)
 }
 
-pub(crate) fn target(position: TemplatePosition, address: u64, value: i128) -> Option<u64> {
-    let pos = match position {
-        TemplatePosition::Fixed => codec::Position::Fixed,
-        TemplatePosition::InstructionRelative => codec::Position::InstructionRelative,
-        TemplatePosition::PageRelative { shift } => codec::Position::PageRelative { shift },
-        _ => return None,
-    };
-    pos.target(address, value)
-}
-
-pub(crate) fn value_for_target(
-    position: TemplatePosition,
-    address: u64,
-    target_addr: u64,
-) -> Option<i128> {
-    let pos = match position {
-        TemplatePosition::Fixed => codec::Position::Fixed,
-        TemplatePosition::InstructionRelative => codec::Position::InstructionRelative,
-        TemplatePosition::PageRelative { shift } => codec::Position::PageRelative { shift },
-        _ => return None,
-    };
-    pos.value_for_target(address, target_addr)
-}
-
 pub(crate) fn parse_template_at(
     arch_key: &'static str,
     text: &str,
@@ -130,13 +106,96 @@ pub(crate) fn instruction_len(bytes: &[u8]) -> InstructionDecodeOutcome {
     }
 }
 
-pub(crate) fn describe(bytes: &[u8]) -> Option<DescribedInstruction> {
+pub(crate) fn describe_at(bytes: &[u8], address: u64) -> Option<DescribedInstruction> {
+    let mut text = String::new();
+    let len = describe_at_into(bytes, address, &mut text)?;
+    Some(DescribedInstruction { text, len })
+}
+
+#[inline]
+fn lowercase_leading_mnemonic(text: &mut str) {
+    let bytes = text.as_bytes();
+    let mut mnem_end = 0;
+    while mnem_end < bytes.len() && !matches!(bytes[mnem_end], b' ' | b'\t') {
+        mnem_end += 1;
+    }
+    text[..mnem_end].make_ascii_lowercase();
+}
+
+/// Resolve any PC-relative `.+<n>` / `.-<n>` label emitted by `codec::format_into`
+/// in place into an absolute `0x<hex>` target without heap allocations.
+fn resolve_label_in_place(out: &mut String, address: u64) {
+    let bytes = out.as_bytes();
+    let mut pos = None;
+    for i in (0..bytes.len().saturating_sub(2)).rev() {
+        if bytes[i] == b'.'
+            && matches!(bytes[i + 1], b'+' | b'-')
+            && bytes[i + 2].is_ascii_digit()
+            && (i == 0 || matches!(bytes[i - 1], b' ' | b',' | b'\t'))
+        {
+            pos = Some(i);
+            break;
+        }
+    }
+    let Some(start) = pos else {
+        return;
+    };
+    let mut end = start + 2;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    let Ok(mag) = out[start + 2..end].parse::<u64>() else {
+        return;
+    };
+    let offset = if bytes[start + 1] == b'-' {
+        -i128::from(mag)
+    } else {
+        i128::from(mag)
+    };
+    let base = if out.starts_with("adrp ") {
+        address & !0xfff
+    } else {
+        address
+    };
+    let Ok(target) = i128::from(base)
+        .checked_add(offset)
+        .and_then(|v| u64::try_from(v).ok())
+        .ok_or(())
+    else {
+        return;
+    };
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 18];
+    let mut cursor = buf.len();
+    let mut val = target;
+    loop {
+        cursor -= 1;
+        buf[cursor] = HEX[(val & 0xf) as usize];
+        val >>= 4;
+        if val == 0 {
+            break;
+        }
+    }
+    cursor -= 2;
+    buf[cursor] = b'0';
+    buf[cursor + 1] = b'x';
+    if let Ok(hex_str) = std::str::from_utf8(&buf[cursor..]) {
+        out.replace_range(start..end, hex_str);
+    }
+}
+
+pub(crate) fn describe_at_into(bytes: &[u8], address: u64, out: &mut String) -> Option<usize> {
+    out.clear();
     let word = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
-    let described = codec::describe(word)?;
-    Some(DescribedInstruction {
-        text: described.text,
-        len: 4,
-    })
+    if codec::format_into(word, address, out).is_ok() {
+        lowercase_leading_mnemonic(out);
+        resolve_label_in_place(out, address);
+        return Some(4);
+    }
+    let mut described = codec::describe_at(word, address)?;
+    lowercase_leading_mnemonic(&mut described.text);
+    out.push_str(&described.text);
+    Some(4)
 }
 
 pub(crate) fn encode_nop(count: usize) -> Result<Vec<u8>, String> {
@@ -192,8 +251,67 @@ impl CompiledTemplate for Arm64Template {
             .collect())
     }
 
+    fn encode_first_into(
+        &self,
+        values: &[EncodeOperand],
+        out: &mut Vec<u8>,
+    ) -> Result<bool, BackendTemplateError> {
+        if values.len() <= 8 {
+            let mut stack = [codec::OperandValue::new(codec::OperandClass::Imm, 0); 8];
+            for (i, value) in values.iter().enumerate() {
+                let class = codec::OperandClass::from_name(value.class).ok_or_else(|| {
+                    BackendTemplateError {
+                        message: format!(
+                            "`{}` is not a {} operand class",
+                            value.class, self.arch_key
+                        ),
+                        nearest_mnemonics: Vec::new(),
+                    }
+                })?;
+                stack[i] = codec::OperandValue::new(class, value.value);
+            }
+            let word = self
+                .template
+                .encode_min_le(&stack[..values.len()])
+                .map_err(map_error)?;
+            out.extend_from_slice(&word.to_le_bytes());
+            return Ok(true);
+        }
+        SCRATCH.with_borrow_mut(|scratch| {
+            scratch.clear();
+            for value in values {
+                let class = codec::OperandClass::from_name(value.class).ok_or_else(|| {
+                    BackendTemplateError {
+                        message: format!(
+                            "`{}` is not a {} operand class",
+                            value.class, self.arch_key
+                        ),
+                        nearest_mnemonics: Vec::new(),
+                    }
+                })?;
+                scratch.push(codec::OperandValue::new(class, value.value));
+            }
+            let word = self.template.encode_min_le(scratch).map_err(map_error)?;
+            out.extend_from_slice(&word.to_le_bytes());
+            Ok(true)
+        })
+    }
+
     fn matches(&self, input: &[u8], out: &mut Vec<MatchedOperand>) -> Option<usize> {
         let word = u32::from_le_bytes(input.get(..4)?.try_into().ok()?);
+        let mut stack = [codec::OperandValue::new(codec::OperandClass::Imm, 0); 8];
+        if let Some(matched) = self.template.matches_fast_slice(word, &mut stack) {
+            let count = matched?;
+            out.clear();
+            for value in &stack[..count] {
+                out.push(MatchedOperand {
+                    class: value.class.name(),
+                    value: value.value,
+                    position: map_position(value.position),
+                });
+            }
+            return Some(4);
+        }
         SCRATCH.with_borrow_mut(|scratch| {
             if !self.template.matches(word, scratch) {
                 return None;
@@ -206,6 +324,11 @@ impl CompiledTemplate for Arm64Template {
             }));
             Some(4)
         })
+    }
+
+    fn matches_only(&self, input: &[u8]) -> Option<usize> {
+        let word = u32::from_le_bytes(input.get(..4)?.try_into().ok()?);
+        self.template.matches_only(word).then_some(4)
     }
 
     fn could_match(&self, bytes: &[u8]) -> bool {
@@ -222,12 +345,16 @@ impl CompiledTemplate for Arm64Template {
                 .template
                 .word_filters()
                 .iter()
-                .any(|&(mask, value)| byte & mask & 0xff == value & 0xff)
+                .any(|&(mask, value)| byte & (mask & 0xff) == (value & 0xff))
             {
                 set[byte as usize / 64] |= 1 << (byte % 64);
             }
         }
         set
+    }
+
+    fn start_byte_filter(&self) -> (usize, [u64; 4], usize) {
+        self.template.start_byte_filter()
     }
 
     fn wasm_address_width_independent(&self) -> bool {

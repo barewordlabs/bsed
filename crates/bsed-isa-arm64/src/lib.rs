@@ -42,9 +42,13 @@
 
 #![forbid(unsafe_code)]
 #![allow(non_snake_case, dead_code, unused_imports, clippy::all, clippy::pedantic)]
+#![cfg_attr(rustfmt, rustfmt::skip)]
 
+#[rustfmt::skip]
 pub mod decoders;
+#[rustfmt::skip]
 pub mod encoders;
+#[rustfmt::skip]
 pub mod formatters;
 
 pub use decoders::{decode, Decoded, DecodeError};
@@ -52,7 +56,7 @@ pub use encoders::{encode_fixed, encode_with_fields, EncodeError};
 pub use formatters::{format, format_into, FormatError};
 pub use formatters::assembler;
 pub use formatters::assembler::{
-    assemble, assemble_at, describe, parse_register, AssembleError, ClassDomain, Described, Domain, Hole, Mismatch, OperandClass, OperandSpan,
+    assemble, assemble_at, describe, describe_at, parse_register, AssembleError, ClassDomain, Described, Domain, Hole, Mismatch, OperandClass, OperandSpan,
     OperandValue, Position, Template,
 };
 

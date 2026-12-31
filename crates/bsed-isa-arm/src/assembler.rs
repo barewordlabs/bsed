@@ -3,6 +3,7 @@
 //! This module inverts the crate's own `FORMS` table, decoders (`a32`, `t16`,
 //! `t32`), and `encoders` field layouts so every assembled instruction is
 //! decode-verified against the architectural specification.
+#![cfg_attr(rustfmt, rustfmt::skip)]
 
 use super::*;
 use std::collections::HashMap;
@@ -126,8 +127,16 @@ impl OperandClass {
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        let lower = name.trim().to_ascii_lowercase();
-        match lower.as_str() {
+        let name = name.trim();
+        let mut buf = [0u8; 16];
+        if name.len() > buf.len() {
+            return None;
+        }
+        for (d, s) in buf.iter_mut().zip(name.bytes()) {
+            *d = s.to_ascii_lowercase();
+        }
+        let lower = std::str::from_utf8(&buf[..name.len()]).ok()?;
+        match lower {
             "gpr" | "reg" | "r" => Some(Self::Gpr),
             "sreg" | "s" => Some(Self::SReg),
             "dreg" | "d" => Some(Self::DReg),
@@ -399,6 +408,25 @@ pub fn describe_at(bytes: &[u8], mode: Mode, endian: Endian, address: u64) -> Op
     })
 }
 
+/// Disassemble one instruction at `address`, reusing `out`'s allocation.
+pub fn describe_at_into(
+    bytes: &[u8],
+    mode: Mode,
+    endian: Endian,
+    address: u64,
+    out: &mut String,
+) -> Option<usize> {
+    let decoded = decode(bytes, mode, endian).ok()?;
+    decoded.format_into(address, out).ok()?;
+    let trimmed_end = out.trim_end().len();
+    out.truncate(trimmed_end);
+    let trimmed_start = out.len() - out.trim_start().len();
+    if trimmed_start > 0 {
+        out.drain(..trimmed_start);
+    }
+    Some(decoded.length)
+}
+
 /// Assemble one concrete instruction at address 0.
 pub fn assemble(text: &str, mode: Mode, endian: Endian) -> Result<Vec<Vec<u8>>, AssembleError> {
     assemble_at(text, mode, endian, 0)
@@ -547,29 +575,32 @@ fn lex_template(source: &str) -> Result<LexedInput, AssembleError> {
 }
 
 fn parse_gpr(s: &str) -> Option<u32> {
-    let lower = s.trim().to_ascii_lowercase();
-    match lower.as_str() {
-        "sp" => Some(13),
-        "lr" => Some(14),
-        "pc" => Some(15),
-        "ip" => Some(12),
-        "fp" => Some(11),
-        "sl" => Some(10),
-        "sb" => Some(9),
-        "a1" => Some(0),
-        "a2" => Some(1),
-        "a3" => Some(2),
-        "a4" => Some(3),
-        "v1" => Some(4),
-        "v2" => Some(5),
-        "v3" => Some(6),
-        "v4" => Some(7),
-        "v5" => Some(8),
-        "v6" => Some(9),
-        "v7" => Some(10),
-        "v8" => Some(11),
-        _ => parse_prefixed_reg(&lower, 'r', 16),
+    let b = s.trim().as_bytes();
+    if b.len() == 2 {
+        match [b[0].to_ascii_lowercase(), b[1].to_ascii_lowercase()] {
+            [b's', b'p'] => return Some(13),
+            [b'l', b'r'] => return Some(14),
+            [b'p', b'c'] => return Some(15),
+            [b'i', b'p'] => return Some(12),
+            [b'f', b'p'] => return Some(11),
+            [b's', b'l'] => return Some(10),
+            [b's', b'b'] => return Some(9),
+            [b'a', b'1'] => return Some(0),
+            [b'a', b'2'] => return Some(1),
+            [b'a', b'3'] => return Some(2),
+            [b'a', b'4'] => return Some(3),
+            [b'v', b'1'] => return Some(4),
+            [b'v', b'2'] => return Some(5),
+            [b'v', b'3'] => return Some(6),
+            [b'v', b'4'] => return Some(7),
+            [b'v', b'5'] => return Some(8),
+            [b'v', b'6'] => return Some(9),
+            [b'v', b'7'] => return Some(10),
+            [b'v', b'8'] => return Some(11),
+            _ => {}
+        }
     }
+    parse_prefixed_reg(s.trim(), 'r', 16)
 }
 
 fn parse_prefixed_reg(s: &str, prefix: char, limit: u32) -> Option<u32> {
@@ -587,33 +618,45 @@ fn parse_prefixed_reg(s: &str, prefix: char, limit: u32) -> Option<u32> {
 }
 
 fn parse_cond(s: &str) -> Option<u32> {
-    match s.to_ascii_lowercase().as_str() {
-        "eq" => Some(0),
-        "ne" => Some(1),
-        "cs" | "hs" => Some(2),
-        "cc" | "lo" => Some(3),
-        "mi" => Some(4),
-        "pl" => Some(5),
-        "vs" => Some(6),
-        "vc" => Some(7),
-        "hi" => Some(8),
-        "ls" => Some(9),
-        "ge" => Some(10),
-        "lt" => Some(11),
-        "gt" => Some(12),
-        "le" => Some(13),
-        "al" => Some(14),
+    let b = s.as_bytes();
+    if b.len() != 2 {
+        return None;
+    }
+    match [b[0].to_ascii_lowercase(), b[1].to_ascii_lowercase()] {
+        [b'e', b'q'] => Some(0),
+        [b'n', b'e'] => Some(1),
+        [b'c', b's'] | [b'h', b's'] => Some(2),
+        [b'c', b'c'] | [b'l', b'o'] => Some(3),
+        [b'm', b'i'] => Some(4),
+        [b'p', b'l'] => Some(5),
+        [b'v', b's'] => Some(6),
+        [b'v', b'c'] => Some(7),
+        [b'h', b'i'] => Some(8),
+        [b'l', b's'] => Some(9),
+        [b'g', b'e'] => Some(10),
+        [b'l', b't'] => Some(11),
+        [b'g', b't'] => Some(12),
+        [b'l', b'e'] => Some(13),
+        [b'a', b'l'] => Some(14),
         _ => None,
     }
 }
 
 fn parse_shift(s: &str) -> Option<u32> {
-    match s.to_ascii_lowercase().as_str() {
-        "lsl" => Some(0),
-        "lsr" => Some(1),
-        "asr" => Some(2),
-        "ror" => Some(3),
-        "rrx" => Some(4),
+    let b = s.as_bytes();
+    if b.len() != 3 {
+        return None;
+    }
+    match [
+        b[0].to_ascii_lowercase(),
+        b[1].to_ascii_lowercase(),
+        b[2].to_ascii_lowercase(),
+    ] {
+        [b'l', b's', b'l'] => Some(0),
+        [b'l', b's', b'r'] => Some(1),
+        [b'a', b's', b'r'] => Some(2),
+        [b'r', b'o', b'r'] => Some(3),
+        [b'r', b'r', b'x'] => Some(4),
         _ => None,
     }
 }
@@ -834,22 +877,24 @@ fn needs_default_a32_cond(form: &Form) -> bool {
             .any(|p| matches!(p.symbol, "<c>" | "<cond>"))
 }
 
-fn serialize_word(word: u32, form: &Form, endian: Endian) -> Vec<u8> {
+fn serialize_word_stack(word: u32, form: &Form, endian: Endian) -> ([u8; 4], usize) {
     let half = |v: u16| match endian {
         Endian::Little => v.to_le_bytes(),
         Endian::Big => v.to_be_bytes(),
     };
     if form.width == 16 {
-        half(word as u16).to_vec()
+        let h = half(word as u16);
+        ([h[0], h[1], 0, 0], 2)
     } else if form.thumb {
         let h1 = half((word >> 16) as u16);
         let h2 = half(word as u16);
-        vec![h1[0], h1[1], h2[0], h2[1]]
+        ([h1[0], h1[1], h2[0], h2[1]], 4)
     } else {
-        match endian {
-            Endian::Little => word.to_le_bytes().to_vec(),
-            Endian::Big => word.to_be_bytes().to_vec(),
-        }
+        let b = match endian {
+            Endian::Little => word.to_le_bytes(),
+            Endian::Big => word.to_be_bytes(),
+        };
+        (b, 4)
     }
 }
 
@@ -898,12 +943,70 @@ struct PreparedForm {
     alt_items: Option<Vec<FormItem>>,
 }
 
+#[derive(Clone, Copy)]
+struct LowerStr(&'static str);
+
+impl LowerStr {
+    #[inline]
+    fn cmp_str(self, other: &str) -> std::cmp::Ordering {
+        let mut a = self.0.bytes().map(|b| b.to_ascii_lowercase());
+        let mut b = other.bytes().map(|b| b.to_ascii_lowercase());
+        loop {
+            match (a.next(), b.next()) {
+                (Some(x), Some(y)) if x != y => return x.cmp(&y),
+                (Some(_), Some(_)) => {}
+                (Some(_), None) => return std::cmp::Ordering::Greater,
+                (None, Some(_)) => return std::cmp::Ordering::Less,
+                (None, None) => return std::cmp::Ordering::Equal,
+            }
+        }
+    }
+}
+
+impl PartialEq for LowerStr {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(other.0)
+    }
+}
+impl Eq for LowerStr {}
+impl PartialOrd for LowerStr {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for LowerStr {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.cmp_str(other.0)
+    }
+}
+
 struct FormIndex {
-    arm_by_stem: HashMap<String, Vec<usize>>,
-    thumb_by_stem: HashMap<String, Vec<usize>>,
+    arm_by_stem: Vec<(LowerStr, u16)>,
+    thumb_by_stem: Vec<(LowerStr, u16)>,
     arm_stems: Vec<&'static str>,
     thumb_stems: Vec<&'static str>,
-    prepared: Vec<PreparedForm>,
+    prepared: Vec<OnceLock<PreparedForm>>,
+}
+
+impl FormIndex {
+    fn prepared(&self, form_idx: usize) -> &PreparedForm {
+        self.prepared[form_idx].get_or_init(|| build_prepared(form_idx))
+    }
+}
+
+fn build_prepared(idx: usize) -> PreparedForm {
+    let form = &FORMS[idx];
+    let alt = match form.id {
+        "MOV_i_A2" | "MOV_i_T3" => Some(flatten_form(form, Some(("MOV", "MOVW")))),
+        "ADD_i_T4" | "ADD_SP_i_T4" => Some(flatten_form(form, Some(("ADD", "ADDW")))),
+        "SUB_i_T4" | "SUB_SP_i_T3" => Some(flatten_form(form, Some(("SUB", "SUBW")))),
+        _ => None,
+    };
+    PreparedForm {
+        form_idx: idx,
+        items: flatten_form(form, None),
+        alt_items: alt,
+    }
 }
 
 fn flatten_form(form: &Form, override_prefix: Option<(&str, &str)>) -> Vec<FormItem> {
@@ -987,7 +1090,7 @@ fn flatten_form(form: &Form, override_prefix: Option<(&str, &str)>) -> Vec<FormI
     items
 }
 
-fn form_base_stem(form: &Form) -> String {
+fn form_base_stem(form: &Form) -> &'static str {
     let raw = form
         .parts
         .first()
@@ -997,83 +1100,61 @@ fn form_base_stem(form: &Form) -> String {
     let end = raw
         .find(|c: char| !c.is_ascii_alphanumeric())
         .unwrap_or(raw.len());
-    raw[..end].to_ascii_lowercase()
+    &raw[..end]
 }
 
 fn form_index() -> &'static FormIndex {
     static INDEX: OnceLock<FormIndex> = OnceLock::new();
     INDEX.get_or_init(|| {
-        let mut arm_by_stem: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut thumb_by_stem: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut prepared = Vec::with_capacity(FORMS.len());
+        let mut arm_by_stem: Vec<(LowerStr, u16)> = Vec::with_capacity(FORMS.len());
+        let mut thumb_by_stem: Vec<(LowerStr, u16)> = Vec::with_capacity(FORMS.len());
 
         for (idx, form) in FORMS.iter().enumerate() {
+            let idx_u16 = idx as u16;
             let stem = form_base_stem(form);
-            let map = if form.thumb {
+            let list = if form.thumb {
                 &mut thumb_by_stem
             } else {
                 &mut arm_by_stem
             };
             if !stem.is_empty() {
-                map.entry(stem.clone()).or_default().push(idx);
+                list.push((LowerStr(stem), idx_u16));
             }
-            let alt = match form.id {
-                "MOV_i_A2" | "MOV_i_T3" => {
-                    map.entry("movw".into()).or_default().push(idx);
-                    Some(flatten_form(form, Some(("MOV", "MOVW"))))
-                }
-                "ADD_i_T4" | "ADD_SP_i_T4" => {
-                    map.entry("addw".into()).or_default().push(idx);
-                    Some(flatten_form(form, Some(("ADD", "ADDW"))))
-                }
-                "SUB_i_T4" | "SUB_SP_i_T3" => {
-                    map.entry("subw".into()).or_default().push(idx);
-                    Some(flatten_form(form, Some(("SUB", "SUBW"))))
-                }
+            match form.id {
+                "MOV_i_A2" | "MOV_i_T3" => list.push((LowerStr("movw"), idx_u16)),
+                "ADD_i_T4" | "ADD_SP_i_T4" => list.push((LowerStr("addw"), idx_u16)),
+                "SUB_i_T4" | "SUB_SP_i_T3" => list.push((LowerStr("subw"), idx_u16)),
                 "LDM_A1" | "LDM_T1" | "LDM_T2" => {
-                    map.entry("ldmia".into()).or_default().push(idx);
-                    map.entry("ldmfd".into()).or_default().push(idx);
-                    None
+                    list.push((LowerStr("ldmia"), idx_u16));
+                    list.push((LowerStr("ldmfd"), idx_u16));
                 }
                 "STM_A1" | "STM_T1" | "STM_T2" => {
-                    map.entry("stmia".into()).or_default().push(idx);
-                    map.entry("stmea".into()).or_default().push(idx);
-                    None
+                    list.push((LowerStr("stmia"), idx_u16));
+                    list.push((LowerStr("stmea"), idx_u16));
                 }
-                "STMDB_A1" | "STMDB_T1" => {
-                    map.entry("stmfd".into()).or_default().push(idx);
-                    None
-                }
-                "LDMDB_A1" | "LDMDB_T1" => {
-                    map.entry("ldmea".into()).or_default().push(idx);
-                    None
-                }
-                _ => None,
-            };
-            prepared.push(PreparedForm {
-                form_idx: idx,
-                items: flatten_form(form, None),
-                alt_items: alt,
-            });
+                "STMDB_A1" | "STMDB_T1" => list.push((LowerStr("stmfd"), idx_u16)),
+                "LDMDB_A1" | "LDMDB_T1" => list.push((LowerStr("ldmea"), idx_u16)),
+                _ => {}
+            }
         }
 
         // Order Thumb candidates so narrow 16-bit forms precede wide 32-bit forms.
-        for list in thumb_by_stem.values_mut() {
-            list.sort_by_key(|&i| (FORMS[i].width, FORMS[i].id));
-        }
-        for list in arm_by_stem.values_mut() {
-            list.sort_by_key(|&i| FORMS[i].id);
-        }
+        thumb_by_stem.sort_unstable_by(|&(ka, ia), &(kb, ib)| {
+            ka.cmp(&kb)
+                .then_with(|| FORMS[ia as usize].width.cmp(&FORMS[ib as usize].width))
+                .then_with(|| FORMS[ia as usize].id.cmp(FORMS[ib as usize].id))
+        });
+        arm_by_stem.sort_unstable_by(|&(ka, ia), &(kb, ib)| {
+            ka.cmp(&kb)
+                .then_with(|| FORMS[ia as usize].id.cmp(FORMS[ib as usize].id))
+        });
 
         let mut arm_stems: Vec<&'static str> = FORMS
             .iter()
             .filter(|f| !f.thumb)
             .filter_map(|f| {
-                let raw = f.parts.first().map(|p| p.prefix).unwrap_or(f.suffix);
-                let end = raw
-                    .find(|c: char| !c.is_ascii_alphanumeric())
-                    .unwrap_or(raw.len());
-                (end > 0).then_some(&raw[..end])
+                let s = form_base_stem(f);
+                (!s.is_empty()).then_some(s)
             })
             .collect();
         arm_stems.sort_unstable();
@@ -1083,15 +1164,15 @@ fn form_index() -> &'static FormIndex {
             .iter()
             .filter(|f| f.thumb)
             .filter_map(|f| {
-                let raw = f.parts.first().map(|p| p.prefix).unwrap_or(f.suffix);
-                let end = raw
-                    .find(|c: char| !c.is_ascii_alphanumeric())
-                    .unwrap_or(raw.len());
-                (end > 0).then_some(&raw[..end])
+                let s = form_base_stem(f);
+                (!s.is_empty()).then_some(s)
             })
             .collect();
         thumb_stems.sort_unstable();
         thumb_stems.dedup();
+
+        let mut prepared = Vec::with_capacity(FORMS.len());
+        prepared.resize_with(FORMS.len(), OnceLock::new);
 
         FormIndex {
             arm_by_stem,
@@ -1104,28 +1185,38 @@ fn form_index() -> &'static FormIndex {
 }
 
 fn candidate_forms(index: &FormIndex, lexed: &LexedInput, mode: Mode) -> Vec<usize> {
-    let map = match mode {
+    let entries = match mode {
         Mode::Arm => &index.arm_by_stem,
         Mode::Thumb => &index.thumb_by_stem,
     };
-    let mut prefix = String::new();
+    let mut prefix_buf = [0u8; 32];
+    let mut plen = 0usize;
     for atom in &lexed.atoms {
         match atom {
-            InputAtom::Lit(b) if b.is_ascii_alphanumeric() => prefix.push(*b as char),
+            InputAtom::Lit(b) if b.is_ascii_alphanumeric() => {
+                if plen < prefix_buf.len() {
+                    prefix_buf[plen] = *b;
+                    plen += 1;
+                }
+            }
             _ => break,
         }
     }
+    let prefix = std::str::from_utf8(&prefix_buf[..plen]).unwrap_or("");
     let mut out = Vec::new();
     let mut add = |key: &str| {
-        if let Some(list) = map.get(key) {
-            for &i in list {
-                if !out.contains(&i) {
-                    out.push(i);
-                }
+        let start = entries.partition_point(|&(k, _)| k.cmp_str(key).is_lt());
+        for &(k, idx) in &entries[start..] {
+            if !k.cmp_str(key).is_eq() {
+                break;
+            }
+            let i = idx as usize;
+            if !out.contains(&i) {
+                out.push(i);
             }
         }
     };
-    add(&prefix);
+    add(prefix);
     // Strip trailing 2-letter condition code (e.g. addeq -> add, bne -> b, movs? -> movs).
     if prefix.len() >= 3 {
         let tail = &prefix[prefix.len() - 2..];
@@ -1137,18 +1228,30 @@ fn candidate_forms(index: &FormIndex, lexed: &LexedInput, mode: Mode) -> Vec<usi
     if prefix.len() >= 4 && prefix.ends_with('s') {
         let before_s = &prefix[..prefix.len() - 1];
         if parse_cond(&before_s[before_s.len() - 2..]).is_some() {
-            let mut s = before_s[..before_s.len() - 2].to_string();
-            s.push('s');
-            add(&s);
+            let mut buf = [0u8; 32];
+            let stem = &before_s.as_bytes()[..before_s.len() - 2];
+            if stem.len() + 1 <= buf.len() {
+                buf[..stem.len()].copy_from_slice(stem);
+                buf[stem.len()] = b's';
+                if let Ok(s) = std::str::from_utf8(&buf[..stem.len() + 1]) {
+                    add(s);
+                }
+            }
         }
     }
     // Handle `ldreqb` / `streqb` / `ldreqh` / `ldreqsb` / `ldreqsh` / `ldreqd` pre-UAL ordering.
     for suf in ["sb", "sh", "b", "h", "d"] {
         if let Some(rest) = prefix.strip_suffix(suf) {
             if rest.len() >= 3 && parse_cond(&rest[rest.len() - 2..]).is_some() {
-                let mut ual = rest[..rest.len() - 2].to_string();
-                ual.push_str(suf);
-                add(&ual);
+                let mut buf = [0u8; 32];
+                let stem = &rest.as_bytes()[..rest.len() - 2];
+                if stem.len() + suf.len() <= buf.len() {
+                    buf[..stem.len()].copy_from_slice(stem);
+                    buf[stem.len()..stem.len() + suf.len()].copy_from_slice(suf.as_bytes());
+                    if let Ok(ual) = std::str::from_utf8(&buf[..stem.len() + suf.len()]) {
+                        add(ual);
+                    }
+                }
             }
         }
     }
@@ -1371,11 +1474,20 @@ impl Template {
         }
 
         let mut compiled = Vec::new();
+        let mut match_state = MatchState {
+            bindings: Vec::new(),
+            skipped_groups: 0,
+            taken_groups: 0,
+            u_fixed: None,
+            w_fixed: None,
+            last_was_signed_sign: false,
+            skipped_parts: Vec::new(),
+        };
         for form_idx in candidates {
-            let prep = &index.prepared[form_idx];
-            match_prepared(prep, &prep.items, &lexed, address, &mut compiled);
+            let prep = index.prepared(form_idx);
+            match_prepared(prep, &prep.items, &lexed, address, &mut match_state, &mut compiled);
             if let Some(alt) = &prep.alt_items {
-                match_prepared(prep, alt, &lexed, address, &mut compiled);
+                match_prepared(prep, alt, &lexed, address, &mut match_state, &mut compiled);
             }
         }
 
@@ -1426,9 +1538,10 @@ impl Template {
         }
         let mut results: Vec<Vec<u8>> = Vec::new();
         for cf in &self.forms {
-            if let Some(bytes) = encode_compiled_form(cf, values, self.mode, endian, self.address) {
-                if !results.contains(&bytes) {
-                    results.push(bytes);
+            if let Some((buf, len)) = encode_compiled_form_bytes(cf, values, self.mode, endian, self.address) {
+                let slice = &buf[..len];
+                if !results.iter().any(|existing| existing.as_slice() == slice) {
+                    results.push(slice.to_vec());
                 }
             }
         }
@@ -1438,6 +1551,43 @@ impl Template {
             ));
         }
         Ok(results)
+    }
+
+    /// Zero-allocation fast path returning the shortest, lexicographically
+    /// smallest encoding as `([u8; 4], len)`.
+    pub fn encode_min_bytes(
+        &self,
+        values: &[OperandValue],
+        endian: Endian,
+    ) -> Result<([u8; 4], usize), AssembleError> {
+        if values.len() != self.holes.len() {
+            return Err(AssembleError::Encode(format!(
+                "expected {} operand values, got {}",
+                self.holes.len(),
+                values.len()
+            )));
+        }
+        let mut best: Option<([u8; 4], usize)> = None;
+        for cf in &self.forms {
+            if let Some((buf, len)) =
+                encode_compiled_form_bytes(cf, values, self.mode, endian, self.address)
+            {
+                let better = match best {
+                    None => true,
+                    Some((cur_buf, cur_len)) => {
+                        (len, &buf[..len]) < (cur_len, &cur_buf[..cur_len])
+                    }
+                };
+                if better {
+                    best = Some((buf, len));
+                }
+            }
+        }
+        best.ok_or_else(|| {
+            AssembleError::Encode(
+                "operand values cannot be encoded in any matching ARM32/Thumb form".into(),
+            )
+        })
     }
 
     /// Match bytes at the start of `input` and populate `out` with bound hole values.
@@ -1466,12 +1616,11 @@ impl Template {
             if !decoded.matches_encoding(form.id) {
                 continue;
             }
-            if let Some(bound) = match_compiled_form(cf, &decoded, self.holes.len()) {
-                out.clear();
-                out.extend(bound);
+            if match_compiled_form(cf, &decoded, self.holes.len(), out) {
                 return Some(len);
             }
         }
+        out.clear();
         None
     }
 
@@ -1488,17 +1637,63 @@ impl Template {
 
     /// First-byte bitset for `bsed-lang`'s `StartFilter`.
     pub fn first_bytes(&self, endian: Endian) -> [u64; 4] {
+        self.byte_set_at(0, endian)
+    }
+
+    /// Most selective fixed-offset byte filter `(offset, allowed_bytes, min_len)`.
+    pub fn start_byte_filter(&self, endian: Endian) -> (usize, [u64; 4], usize) {
+        let min_len = self
+            .forms
+            .iter()
+            .map(|cf| FORMS[cf.form_idx].width / 8)
+            .min()
+            .unwrap_or(2);
+        let rank = |set: [u64; 4]| -> (u32, bool, bool) {
+            let pop: u32 = set.iter().map(|w| w.count_ones()).sum();
+            if pop == 0 {
+                return (0, false, false);
+            }
+            if pop >= 256 {
+                return (u32::MAX, true, true);
+            }
+            let has_zero = (set[0] & 1) != 0;
+            let has_ff = (set[3] & (1u64 << 63)) != 0;
+            let score = pop + if has_zero { 64 } else { 0 } + if has_ff { 16 } else { 0 };
+            (score, has_zero, has_ff)
+        };
+        let mut best_off = 0usize;
+        let mut best_set = self.byte_set_at(0, endian);
+        let mut best_rank = rank(best_set);
+        for off in 1..min_len {
+            let set = self.byte_set_at(off, endian);
+            let r = rank(set);
+            if r < best_rank || (r == best_rank && off > best_off) {
+                best_off = off;
+                best_set = set;
+                best_rank = r;
+            }
+        }
+        (best_off, best_set, min_len)
+    }
+
+    fn byte_set_at(&self, wire_offset: usize, endian: Endian) -> [u64; 4] {
         let mut set = [0u64; 4];
         for cf in &self.forms {
             let form = &FORMS[cf.form_idx];
-            let shift = match (form.thumb, form.width, endian) {
-                (false, _, Endian::Little) => 0,
-                (false, _, Endian::Big) => 24,
-                (true, 16, Endian::Little) => 0,
-                (true, 16, Endian::Big) => 8,
-                (true, 32, Endian::Little) => 16,
-                (true, 32, Endian::Big) => 24,
-                _ => 0,
+            let shift = match (form.thumb, form.width, endian, wire_offset) {
+                (false, _, Endian::Little, o) if o < 4 => o * 8,
+                (false, _, Endian::Big, o) if o < 4 => (3 - o) * 8,
+                (true, 16, Endian::Little, o) if o < 2 => o * 8,
+                (true, 16, Endian::Big, o) if o < 2 => (1 - o) * 8,
+                (true, 32, Endian::Little, 0) => 16,
+                (true, 32, Endian::Little, 1) => 24,
+                (true, 32, Endian::Little, 2) => 0,
+                (true, 32, Endian::Little, 3) => 8,
+                (true, 32, Endian::Big, 0) => 24,
+                (true, 32, Endian::Big, 1) => 16,
+                (true, 32, Endian::Big, 2) => 8,
+                (true, 32, Endian::Big, 3) => 0,
+                _ => return [u64::MAX; 4],
             };
             let bmask = (cf.word_mask >> shift) & 0xff;
             let bval = (cf.word_value >> shift) & 0xff;
@@ -1655,19 +1850,54 @@ fn match_prepared(
     items: &[FormItem],
     lexed: &LexedInput,
     address: u64,
+    state: &mut MatchState,
     out: &mut Vec<CompiledForm>,
 ) {
     let form = &FORMS[prep.form_idx];
-    let state = MatchState {
-        bindings: Vec::new(),
-        skipped_groups: 0,
-        taken_groups: 0,
-        u_fixed: None,
-        w_fixed: None,
-        last_was_signed_sign: false,
-        skipped_parts: Vec::new(),
-    };
+    state.bindings.clear();
+    state.skipped_parts.clear();
+    state.skipped_groups = 0;
+    state.taken_groups = 0;
+    state.u_fixed = None;
+    state.w_fixed = None;
+    state.last_was_signed_sign = false;
     match_step(form, prep.form_idx, items, 0, lexed, 0, address, state, out);
+}
+
+#[derive(Clone, Copy)]
+struct MatchCheckpoint {
+    bindings_len: usize,
+    skipped_parts_len: usize,
+    skipped_groups: u16,
+    taken_groups: u16,
+    u_fixed: Option<bool>,
+    w_fixed: Option<bool>,
+    last_was_signed_sign: bool,
+}
+
+impl MatchState {
+    #[inline]
+    fn save(&self) -> MatchCheckpoint {
+        MatchCheckpoint {
+            bindings_len: self.bindings.len(),
+            skipped_parts_len: self.skipped_parts.len(),
+            skipped_groups: self.skipped_groups,
+            taken_groups: self.taken_groups,
+            u_fixed: self.u_fixed,
+            w_fixed: self.w_fixed,
+            last_was_signed_sign: self.last_was_signed_sign,
+        }
+    }
+    #[inline]
+    fn restore(&mut self, cp: MatchCheckpoint) {
+        self.bindings.truncate(cp.bindings_len);
+        self.skipped_parts.truncate(cp.skipped_parts_len);
+        self.skipped_groups = cp.skipped_groups;
+        self.taken_groups = cp.taken_groups;
+        self.u_fixed = cp.u_fixed;
+        self.w_fixed = cp.w_fixed;
+        self.last_was_signed_sign = cp.last_was_signed_sign;
+    }
 }
 
 fn match_step(
@@ -1678,7 +1908,7 @@ fn match_step(
     lexed: &LexedInput,
     in_pos: usize,
     address: u64,
-    mut state: MatchState,
+    state: &mut MatchState,
     out: &mut Vec<CompiledForm>,
 ) {
     if out.len() >= 128 {
@@ -1686,8 +1916,11 @@ fn match_step(
     }
     if item_idx == items.len() {
         if in_pos == lexed.atoms.len() {
+            let cp = state.save();
             // Resolve optional omitted destination register `{<Rd>, }<Rn>` or `{<Rd>, }SP`.
-            for &sp in &state.skipped_parts {
+            let sp_len = state.skipped_parts.len();
+            for i in 0..sp_len {
+                let sp = state.skipped_parts[i];
                 let sym = form.parts[sp].symbol;
                 if matches!(sym, "<Rd>" | "<Dd>" | "<Qd>" | "<Sd>") {
                     if let Some(next) = form.parts.get(sp + 1) {
@@ -1730,13 +1963,14 @@ fn match_step(
             }
             out.push(CompiledForm {
                 form_idx,
-                bindings: state.bindings,
+                bindings: state.bindings.clone(),
                 u_fixed: state.u_fixed,
                 w_fixed: state.w_fixed,
                 word_mask: form.mask,
                 word_value: form.value,
                 is_it_block: None,
             });
+            state.restore(cp);
         }
         return;
     }
@@ -1747,6 +1981,7 @@ fn match_step(
 
     // If any enclosing optional group was already skipped, skip this item.
     if (item_groups & state.skipped_groups) != 0 {
+        let cp = state.save();
         if let FormItem::Part { part_idx, .. } = &items[item_idx] {
             state.skipped_parts.push(*part_idx);
         }
@@ -1761,6 +1996,7 @@ fn match_step(
             state,
             out,
         );
+        state.restore(cp);
         return;
     }
 
@@ -1768,11 +2004,11 @@ fn match_step(
     let undecided = item_groups & !(state.taken_groups | state.skipped_groups);
     if undecided != 0 {
         let lowest = undecided & undecided.wrapping_neg();
-        // Try skipping the group first only for empty qualifiers/conditions, or try both.
-        let mut skip_state = state.clone();
-        skip_state.skipped_groups |= lowest;
+        let cp = state.save();
+        // Try skipping the group first, then restore and try taking it.
+        state.skipped_groups |= lowest;
         if let FormItem::Part { part_idx, .. } = &items[item_idx] {
-            skip_state.skipped_parts.push(*part_idx);
+            state.skipped_parts.push(*part_idx);
         }
         match_step(
             form,
@@ -1782,9 +2018,10 @@ fn match_step(
             lexed,
             in_pos,
             address,
-            skip_state,
+            state,
             out,
         );
+        state.restore(cp);
 
         state.taken_groups |= lowest;
         match_step(
@@ -1798,9 +2035,11 @@ fn match_step(
             state,
             out,
         );
+        state.restore(cp);
         return;
     }
 
+    let cp = state.save();
     match &items[item_idx] {
         FormItem::Lit { bytes, .. } => {
             // Optional leading/trailing spaces can collapse cleanly across skipped groups.
@@ -1952,6 +2191,7 @@ fn match_step(
                     // Thumb forms without condition bits cannot take a condition suffix.
                     if part.bits.is_empty() {
                         match_step(form, form_idx, items, item_idx + 1, lexed, p, address, state, out);
+                        state.restore(cp);
                         return;
                     }
                     // Allow `$hole` / `_` after optional `.` (`b$cond` or `b.$cond`).
@@ -2012,22 +2252,24 @@ fn match_step(
                             if let (Some(InputAtom::Lit(a)), Some(InputAtom::Lit(b))) =
                                 (lexed.atoms.get(p), lexed.atoms.get(p + 1))
                             {
-                                let pair = [*a as char, *b as char].iter().collect::<String>();
-                                if let Some(cond) = parse_cond(&pair) {
-                                    state
-                                        .bindings
-                                        .push((*part_idx, PartBinding::Fixed(i128::from(cond))));
-                                    match_step(
-                                        form,
-                                        form_idx,
-                                        items,
-                                        item_idx + 1,
-                                        lexed,
-                                        p + 2,
-                                        address,
-                                        state,
-                                        out,
-                                    );
+                                let pair_bytes = [*a, *b];
+                                if let Ok(pair) = std::str::from_utf8(&pair_bytes) {
+                                    if let Some(cond) = parse_cond(pair) {
+                                        state
+                                            .bindings
+                                            .push((*part_idx, PartBinding::Fixed(i128::from(cond))));
+                                        match_step(
+                                            form,
+                                            form_idx,
+                                            items,
+                                            item_idx + 1,
+                                            lexed,
+                                            p + 2,
+                                            address,
+                                            state,
+                                            out,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2036,6 +2278,7 @@ fn match_step(
                 PartRole::Unsupported => {}
                 other => {
                     let Some(cls) = role_class(other) else {
+                        state.restore(cp);
                         return;
                     };
                     let was_signed_sign = state.last_was_signed_sign;
@@ -2072,6 +2315,7 @@ fn match_step(
                                     out,
                                 );
                             }
+                            state.restore(cp);
                             return;
                         }
                         Some(InputAtom::Wild { id }) => {
@@ -2101,6 +2345,7 @@ fn match_step(
                                 state,
                                 out,
                             );
+                            state.restore(cp);
                             return;
                         }
                         _ => {}
@@ -2127,6 +2372,7 @@ fn match_step(
                                     state,
                                     out,
                                 );
+                                state.restore(cp);
                                 return;
                             }
                             state.u_fixed = Some(true);
@@ -2148,23 +2394,61 @@ fn match_step(
             }
         }
     }
+    state.restore(cp);
+}
+
+struct SmallTok {
+    buf: [u8; 48],
+    len: usize,
+    overflow: Option<String>,
+}
+
+impl SmallTok {
+    fn as_str(&self) -> &str {
+        if let Some(ref s) = self.overflow {
+            s.as_str()
+        } else {
+            std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+        }
+    }
+}
+
+impl std::ops::Deref for SmallTok {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
 }
 
 fn read_token_until(
     lexed: &LexedInput,
     start: usize,
     pred: impl Fn(u8) -> bool,
-) -> Option<(String, usize)> {
-    let mut s = String::new();
+) -> Option<(SmallTok, usize)> {
+    let mut tok = SmallTok {
+        buf: [0u8; 48],
+        len: 0,
+        overflow: None,
+    };
     let mut i = start;
     while let Some(InputAtom::Lit(b)) = lexed.atoms.get(i) {
         if !pred(*b) {
             break;
         }
-        s.push(*b as char);
+        if let Some(ref mut s) = tok.overflow {
+            s.push(*b as char);
+        } else if tok.len < tok.buf.len() {
+            tok.buf[tok.len] = *b;
+            tok.len += 1;
+        } else {
+            let mut s = String::with_capacity(64);
+            s.push_str(std::str::from_utf8(&tok.buf[..tok.len]).unwrap_or(""));
+            s.push(*b as char);
+            tok.overflow = Some(s);
+        }
         i += 1;
     }
-    (!s.is_empty()).then_some((s, i))
+    (i > start).then_some((tok, i))
 }
 
 fn parse_concrete_operand(
@@ -2246,17 +2530,37 @@ fn parse_concrete_operand(
             if matches!(lexed.atoms.get(p), Some(InputAtom::Lit(b'#'))) {
                 p += 1;
             }
-            let mut s = String::new();
+            let mut buf = [0u8; 48];
+            let mut len = 0usize;
             if matches!(lexed.atoms.get(p), Some(InputAtom::Lit(b'-' | b'+'))) {
                 if let InputAtom::Lit(sign) = lexed.atoms[p] {
-                    s.push(sign as char);
+                    buf[0] = sign;
+                    len = 1;
                     p += 1;
                 }
             }
             let (digits, end) =
                 read_token_until(lexed, p, |b| b.is_ascii_alphanumeric() || b == b'_')?;
-            s.push_str(&digits.replace('_', ""));
-            let val = parse_int(&s)?;
+            let val = if len + digits.len() <= buf.len() {
+                for &b in digits.as_bytes() {
+                    if b != b'_' {
+                        buf[len] = b;
+                        len += 1;
+                    }
+                }
+                parse_int(std::str::from_utf8(&buf[..len]).ok()?)?
+            } else {
+                let mut s = String::with_capacity(len + digits.len());
+                if len == 1 {
+                    s.push(buf[0] as char);
+                }
+                for ch in digits.chars() {
+                    if ch != '_' {
+                        s.push(ch);
+                    }
+                }
+                parse_int(&s)?
+            };
             Some((val, end, None))
         }
         PartRole::FpImm => {
@@ -2384,8 +2688,8 @@ fn finalize_compiled_form(
 
     if !has_holes {
         // Test-encode concrete form and pin exact word mask/value.
-        let bytes = encode_compiled_form(&cf, &[], mode, Endian::Little, address)?;
-        let (word, _) = decode_word_from_bytes(&bytes, mode, Endian::Little)?;
+        let (buf, len) = encode_compiled_form_bytes(&cf, &[], mode, Endian::Little, address)?;
+        let (word, _) = decode_word_from_bytes(&buf[..len], mode, Endian::Little)?;
         cf.word_mask = if form.width == 16 { 0xffff } else { u32::MAX };
         cf.word_value = word;
         return Some(cf);
@@ -2956,13 +3260,24 @@ fn encode_label_field(
     }
 }
 
-fn encode_compiled_form(
+fn format_succeeds(dec: &Decoded, address: u64) -> bool {
+    thread_local! {
+        static FMT_BUF: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+    FMT_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        dec.format_into(address, &mut buf).is_ok()
+    })
+}
+
+fn encode_compiled_form_bytes(
     cf: &CompiledForm,
     values: &[OperandValue],
     mode: Mode,
     endian: Endian,
     address: u64,
-) -> Option<Vec<u8>> {
+) -> Option<([u8; 4], usize)> {
     let form = &FORMS[cf.form_idx];
     let mut word = form.value;
     let mut written = 0u32;
@@ -2986,10 +3301,10 @@ fn encode_compiled_form(
         }
         let mask = compute_it_mask(cond, it_code);
         word |= (cond << 4) | mask;
-        let bytes = serialize_word(word, form, endian);
-        let dec = decode(&bytes, mode, endian).ok()?;
-        if dec.matches_encoding(form.id) && dec.format(address).is_ok() {
-            return Some(bytes);
+        let (buf, len) = serialize_word_stack(word, form, endian);
+        let dec = decode(&buf[..len], mode, endian).ok()?;
+        if dec.matches_encoding(form.id) && format_succeeds(&dec, address) {
+            return Some((buf, len));
         }
         return None;
     }
@@ -3022,18 +3337,32 @@ fn encode_compiled_form(
     }
 
     // First pass: resolve direct bindings (`Fixed`, `Hole`, `Wild`, `SignedImm*`).
-    let mut resolved: Vec<(usize, i128)> = Vec::with_capacity(cf.bindings.len());
+    // Stack buffer avoids heap allocation for all normal instructions (<= 12 parts).
+    let mut resolved_arr = [(0usize, 0i128); 16];
+    let mut resolved_len = 0usize;
+    let mut resolved_extra: Vec<(usize, i128)> = Vec::new();
+    let push_resolved = |arr: &mut [(usize, i128); 16],
+                         len: &mut usize,
+                         extra: &mut Vec<(usize, i128)>,
+                         item: (usize, i128)| {
+        if *len < arr.len() {
+            arr[*len] = item;
+            *len += 1;
+        } else {
+            extra.push(item);
+        }
+    };
     for (part_idx, binding) in &cf.bindings {
         match binding {
             PartBinding::Fixed(v) => {
-                resolved.push((*part_idx, *v));
+                push_resolved(&mut resolved_arr, &mut resolved_len, &mut resolved_extra, (*part_idx, *v));
             }
             PartBinding::Hole { hole_id, class } => {
                 let ov = values.get(*hole_id)?;
                 if ov.class != *class {
                     return None;
                 }
-                resolved.push((*part_idx, ov.value));
+                push_resolved(&mut resolved_arr, &mut resolved_len, &mut resolved_extra, (*part_idx, ov.value));
             }
             PartBinding::SignedImmHole { hole_id, .. } => {
                 let ov = values.get(*hole_id)?;
@@ -3046,20 +3375,20 @@ fn encode_compiled_form(
                 {
                     return None;
                 }
-                resolved.push((*part_idx, ov.value.abs()));
+                push_resolved(&mut resolved_arr, &mut resolved_len, &mut resolved_extra, (*part_idx, ov.value.abs()));
             }
             PartBinding::Wild { class, .. } => {
                 let default = match class {
                     OperandClass::RegList => 1,
                     _ => 0,
                 };
-                resolved.push((*part_idx, default));
+                push_resolved(&mut resolved_arr, &mut resolved_len, &mut resolved_extra, (*part_idx, default));
             }
             PartBinding::SignedImmWild { .. } => {
                 if encoders::field_layout(form.id, "U").is_some() {
                     let _ = place_field(&mut word, &mut written, form.id, "U", 1);
                 }
-                resolved.push((*part_idx, 0));
+                push_resolved(&mut resolved_arr, &mut resolved_len, &mut resolved_extra, (*part_idx, 0));
             }
             PartBinding::CopyFrom(_) => {}
         }
@@ -3068,20 +3397,27 @@ fn encode_compiled_form(
     // Second pass: resolve `CopyFrom` (omitted optional `<Rd>` copies `<Rn>`).
     for (part_idx, binding) in &cf.bindings {
         if let PartBinding::CopyFrom(src) = binding {
-            let v = resolved.iter().find(|&&(p, _)| p == *src)?.1;
-            resolved.push((*part_idx, v));
+            let v = resolved_arr[..resolved_len]
+                .iter()
+                .chain(resolved_extra.iter())
+                .find(|&&(p, _)| p == *src)?
+                .1;
+            push_resolved(&mut resolved_arr, &mut resolved_len, &mut resolved_extra, (*part_idx, v));
         }
     }
 
-    let lsb_val = resolved.iter().find_map(|&(part_idx, v)| {
-        if form.parts[part_idx].symbol == "<lsb>" {
-            u32::try_from(v).ok()
-        } else {
-            None
-        }
-    });
+    let lsb_val = resolved_arr[..resolved_len]
+        .iter()
+        .chain(resolved_extra.iter())
+        .find_map(|&(part_idx, v)| {
+            if form.parts[part_idx].symbol == "<lsb>" {
+                u32::try_from(v).ok()
+            } else {
+                None
+            }
+        });
 
-    for (part_idx, val) in resolved {
+    for &(part_idx, val) in resolved_arr[..resolved_len].iter().chain(resolved_extra.iter()) {
         let part = &form.parts[part_idx];
         if !apply_part_value(&mut word, &mut written, form, part, val, address, lsb_val) {
             return None;
@@ -3092,15 +3428,15 @@ fn encode_compiled_form(
     if (word & form.mask) != form.value {
         return None;
     }
-    let bytes = serialize_word(word, form, endian);
-    let dec = decode(&bytes, mode, endian).ok()?;
+    let (buf, len) = serialize_word_stack(word, form, endian);
+    let dec = decode(&buf[..len], mode, endian).ok()?;
     if dec.length != form.width / 8 || !dec.matches_encoding(form.id) {
         return None;
     }
-    if dec.format(address).is_err() {
+    if !format_succeeds(&dec, address) {
         return None;
     }
-    Some(bytes)
+    Some((buf, len))
 }
 
 fn extract_part_value(decoded: &Decoded, form: &Form, part: &Part, signed_u: bool) -> Option<OperandValue> {
@@ -3227,79 +3563,114 @@ fn match_compiled_form(
     cf: &CompiledForm,
     decoded: &Decoded,
     hole_count: usize,
-) -> Option<Vec<OperandValue>> {
+    out: &mut Vec<OperandValue>,
+) -> bool {
     let form = &FORMS[cf.form_idx];
 
     if let Some(it_code) = cf.is_it_block {
         let cond = decoded.f("firstcond");
         let expected_mask = compute_it_mask(cond, it_code);
         if decoded.f("mask") != expected_mask {
-            return None;
+            return false;
         }
-        let mut bound: Vec<Option<OperandValue>> = vec![None; hole_count];
-        if let Some((_, PartBinding::Hole { hole_id, .. })) = cf.bindings.first() {
-            bound[*hole_id] = Some(OperandValue::new(OperandClass::Cond, i128::from(cond)));
+        if hole_count == 0 {
+            out.clear();
+            return true;
         }
-        return bound.into_iter().collect();
+        if hole_count == 1 {
+            if let Some((_, PartBinding::Hole { hole_id: 0, .. })) = cf.bindings.first() {
+                out.clear();
+                out.push(OperandValue::new(OperandClass::Cond, i128::from(cond)));
+                return true;
+            }
+        }
+        return false;
     }
 
     if let Some(u) = cf.u_fixed {
         if decoded.field("U").is_some_and(|actual| (actual != 0) != u) {
-            return None;
+            return false;
         }
     }
     if let Some(w) = cf.w_fixed {
         if decoded.field("W").is_some_and(|actual| (actual != 0) != w) {
-            return None;
+            return false;
         }
     }
 
-    let mut bound: Vec<Option<OperandValue>> = vec![None; hole_count];
+    let mut stack = [None; 16];
+    let mut heap;
+    let bound: &mut [Option<OperandValue>] = if hole_count <= stack.len() {
+        &mut stack[..hole_count]
+    } else {
+        heap = vec![None; hole_count];
+        &mut heap[..]
+    };
     for (part_idx, binding) in &cf.bindings {
         let part = &form.parts[*part_idx];
         match binding {
             PartBinding::Fixed(expected) => {
-                let actual = extract_part_value(decoded, form, part, false)?;
+                let Some(actual) = extract_part_value(decoded, form, part, false) else {
+                    return false;
+                };
                 if actual.value != *expected {
-                    return None;
+                    return false;
                 }
             }
             PartBinding::CopyFrom(src_idx) => {
-                let a = extract_part_value(decoded, form, part, false)?;
-                let b = extract_part_value(decoded, form, &form.parts[*src_idx], false)?;
+                let Some(a) = extract_part_value(decoded, form, part, false) else {
+                    return false;
+                };
+                let Some(b) = extract_part_value(decoded, form, &form.parts[*src_idx], false)
+                else {
+                    return false;
+                };
                 if a.value != b.value {
-                    return None;
+                    return false;
                 }
             }
             PartBinding::Hole { hole_id, class } => {
-                let actual = extract_part_value(decoded, form, part, false)?;
+                let Some(actual) = extract_part_value(decoded, form, part, false) else {
+                    return false;
+                };
                 if actual.class != *class {
-                    return None;
+                    return false;
                 }
                 if let Some(prev) = bound[*hole_id] {
                     if prev.class != actual.class || prev.value != actual.value {
-                        return None;
+                        return false;
                     }
                 } else {
                     bound[*hole_id] = Some(actual);
                 }
             }
             PartBinding::SignedImmHole { hole_id, .. } => {
-                let actual = extract_part_value(decoded, form, part, true)?;
+                let Some(actual) = extract_part_value(decoded, form, part, true) else {
+                    return false;
+                };
                 if let Some(prev) = bound[*hole_id] {
                     if prev.class != actual.class || prev.value != actual.value {
-                        return None;
+                        return false;
                     }
                 } else {
                     bound[*hole_id] = Some(actual);
                 }
             }
             PartBinding::Wild { .. } | PartBinding::SignedImmWild { .. } => {
-                let _ = extract_part_value(decoded, form, part, true)?;
+                if extract_part_value(decoded, form, part, true).is_none() {
+                    return false;
+                }
             }
         }
     }
-    bound.into_iter().collect()
+    if bound.iter().any(Option::is_none) {
+        return false;
+    }
+    out.clear();
+    for slot in bound.iter() {
+        out.push(slot.unwrap());
+    }
+    true
 }
 
 fn build_hole_specs(lexed: &LexedInput, forms: &[CompiledForm]) -> Vec<Hole> {
@@ -3347,7 +3718,6 @@ fn build_hole_specs(lexed: &LexedInput, forms: &[CompiledForm]) -> Vec<Hole> {
         })
         .collect()
 }
-
 
 #[cfg(test)]
 mod assembler_tests {
@@ -3497,6 +3867,15 @@ mod assembler_tests {
                 OperandValue::new(OperandClass::Imm, -8),
             ]
         );
+        let (s_off, s_set, s_min) = tpl.start_byte_filter(Endian::Little);
+        assert_eq!(s_min, 4);
+        assert!(s_off < s_min);
+        assert_ne!(
+            s_set[insn[s_off] as usize / 64] & (1u64 << (insn[s_off] % 64)),
+            0
+        );
+        let bl_desc = describe_at(&bl_bytes, Mode::Thumb, Endian::Little, 0x401000).unwrap();
+        assert!(bl_desc.text.contains("0x401010"), "{}", bl_desc.text);
     }
 }
 

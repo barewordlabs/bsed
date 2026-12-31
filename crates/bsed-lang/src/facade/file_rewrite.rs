@@ -5,8 +5,8 @@ use std::{collections::BTreeMap, fs::File, io, ops::Range};
 use super::{CompiledRulePlan, RuleBindingValue, TargetFacts};
 use crate::{
     BindingValue, BsedError, BsedWorkCharge, CandidateEvidence, Cardinality, CompiledRule,
-    GuardedRewriteError, MatchNoneEvidence, Runtime, State, WidthPolicy, add_external, emit,
-    guarded_rewriting::select_arm,
+    GuardedRewriteError, MatchNoneEvidence, Runtime, State, WidthPolicy, add_external,
+    guarded_rewriting::{emit_into, select_arm},
     pattern_library::ScanLayout,
     scan_filter::StartFilter,
     syntax::{Atom, Emission, Repetition, RuleBody},
@@ -94,11 +94,12 @@ impl FileRewrite<'_> {
             } => plan,
             CompiledRulePlan::Guarded(plan) => &plan.base,
         };
-        let bindings = self
+        let bindings: BTreeMap<String, BindingValue> = self
             .parameters
             .iter()
             .map(|(k, v)| (k.clone(), v.as_matcher_binding()))
             .collect();
+        let proportional_steps = compiled.limits.matcher_steps == crate::PROPORTIONAL_LIMIT;
         let limits = compiled.limits.resolved_for(
             range.len() as u64,
             crate::scan_filter::pattern_weight(&rule.pattern, &compiled.library, range.len()),
@@ -146,6 +147,32 @@ impl FileRewrite<'_> {
             region_end: range.end,
             limits,
             charge: BsedWorkCharge::default(),
+            boundary_branches: 0,
+            boundary_branch_limit: if proportional_steps {
+                crate::pattern_library::DEFAULT_BOUNDARY_BRANCH_LIMIT
+            } else {
+                limits.matcher_steps
+            },
+            cumulative_backtrack: 0,
+            cumulative_backtrack_limit: if proportional_steps {
+                crate::pattern_library::DEFAULT_CUMULATIVE_BACKTRACK_LIMIT
+            } else {
+                limits.matcher_steps
+            },
+            repeat_depth: 0,
+            active_range_depth: 0,
+            in_assertion: 0,
+            range_splits: 0,
+            boundary_alt_overlaps: 0,
+            scan_step_rem: 0,
+            scan_split_rem: 0,
+            monotonic_scan_bytes: 0,
+            monotonic_scan_allowance: ((range.end.saturating_sub(range.start)) as u64)
+                .max(65_536)
+                .saturating_mul(4),
+            run_cache: Default::default(),
+            search_cache: Default::default(),
+            follow_cache: Default::default(),
             target: self.target,
             schema: Some(&compiled.schema),
         };
@@ -153,6 +180,7 @@ impl FileRewrite<'_> {
         let (mut previous, mut output_end, mut count) = (0..0u64, 0u64, 0u64);
         let (mut overlap, mut emission_error, mut digest) = (None, None, None);
         let mut guard_evaluations = 0;
+        let mut emit_buf = Vec::new();
         let alignment = crate::pattern_library::start_alignment(&rule.pattern);
         let fixed = match rule.pattern.alternatives.as_slice() {
             [seq] if rule.predicate.is_none() => match seq.as_slice() {
@@ -174,11 +202,47 @@ impl FileRewrite<'_> {
             },
             _ => None,
         };
+        let single_asm_prog = match rule.pattern.alternatives.as_slice() {
+            [seq] if rule.predicate.is_none() && bindings.is_empty() => match seq.as_slice() {
+                [term] if term.capture.is_none() && term.repetition == Repetition::Once => {
+                    match &term.atom {
+                        Atom::Assembly {
+                            program: Some(program),
+                            ..
+                        } => Some(program),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let single_asm = single_asm_prog.and_then(|p| p.compiled_fast().ok());
+        let direct_asm_rw = match (single_asm_prog, &rule.body, &compiled.expressions) {
+            (Some(match_prog), RuleBody::Emission { emission }, CompiledRulePlan::Emission(_)) => {
+                match emission.as_slice() {
+                    [
+                        Emission::Assembly {
+                            program: Some(emit_prog),
+                            ..
+                        },
+                    ] => match_prog.compiled_direct_rewrite(emit_prog),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let filter_disabled = crate::scan_filter::disabled();
+        let mut fast_bound = Vec::new();
+        let mut fast_state = State::at(0);
         while let Some(at) = scan.next()? {
             if !at.is_multiple_of(alignment) || !runtime.admits(at)? {
                 continue;
             }
-            let (state, amount) = if let Some(atoms) = fixed {
+            let owned_state;
+            let (state_ref, amount);
+            let mut direct_emitted = false;
+            if let Some(atoms) = fixed {
                 if atoms.len() > range.end - at
                     || !input.bytes(at, atoms.len(), |b| {
                         crate::match_bytes(atoms, b, 0, b.len())
@@ -186,22 +250,97 @@ impl FileRewrite<'_> {
                 {
                     continue;
                 }
-                let amount = if let Some((atom, _)) = repeated {
+                let amt = if let Some((atom, _)) = repeated {
                     scan.run(at, atom)?
                 } else {
                     1
                 };
-                runtime.add("matcher_steps", amount.saturating_mul(2))?;
-                runtime.add("candidates", amount)?;
-                runtime.add("items", amount)?;
-                (State::at(at + atoms.len()), amount)
-            } else {
-                input.histories.reset();
-                let Some(state) = runtime.candidate(rule, at, &bindings)? else {
+                runtime.add("matcher_steps", amt.saturating_mul(2))?;
+                runtime.add("candidates", amt)?;
+                runtime.add("items", amt)?;
+                owned_state = Some(State::at(at + atoms.len()));
+                state_ref = owned_state.as_ref().unwrap();
+                amount = amt;
+            } else if let Some(fast) = &single_asm {
+                let avail = (range.end - at).min(64);
+                if avail == 0 {
+                    continue;
+                }
+                let width = if let Some(direct) = &direct_asm_rw {
+                    input.bytes(at, avail, |b| {
+                        crate::assembly::count_attempt();
+                        if !filter_disabled && !fast.could_match(b) {
+                            return None;
+                        }
+                        crate::assembly::count_template_match();
+                        let w = direct.match_raw(b, &mut fast_bound)?;
+                        emit_buf.clear();
+                        if direct.try_emit_direct(&fast_bound, &mut emit_buf).is_some()
+                            && (self.width != WidthPolicy::Preserve || emit_buf.len() == w)
+                        {
+                            direct_emitted = true;
+                            return Some(w);
+                        }
+                        // Fallback: populate captures for general class conversion / NOP fill / error path.
+                        fast.match_into_captures(
+                            b,
+                            0,
+                            b.len(),
+                            at as u64,
+                            at as u64,
+                            &mut fast_bound,
+                            &mut fast_state.captures,
+                        )
+                    })?
+                } else {
+                    input.bytes(at, avail, |b| {
+                        crate::assembly::count_attempt();
+                        if !filter_disabled && !fast.could_match(b) {
+                            return None;
+                        }
+                        crate::assembly::count_template_match();
+                        fast.match_into_captures(
+                            b,
+                            0,
+                            b.len(),
+                            at as u64,
+                            at as u64,
+                            &mut fast_bound,
+                            &mut fast_state.captures,
+                        )
+                    })?
+                };
+                let Some(width) = width else {
                     continue;
                 };
-                (state, 1)
-            };
+                let match_end = at + width;
+                if !runtime.admits(match_end)? {
+                    continue;
+                }
+                let n_caps = if direct_emitted {
+                    direct_asm_rw.as_ref().unwrap().match_hole_count() as u64
+                } else {
+                    fast_state.captures.len() as u64
+                };
+                if n_caps > 0 {
+                    runtime.add("capture_bytes", (width as u64).saturating_mul(n_caps))?;
+                    runtime.add("items", n_caps)?;
+                }
+                runtime.add("candidates", 1)?;
+                runtime.add("items", 1)?;
+                fast_state.cursor = match_end;
+                state_ref = &fast_state;
+                amount = 1;
+            } else {
+                input.histories.reset();
+                let Some(s) = runtime.candidate(rule, at, &bindings)? else {
+                    continue;
+                };
+                owned_state = Some(s);
+                state_ref = owned_state.as_ref().unwrap();
+                amount = 1;
+            }
+            let state = state_ref;
             count = count.checked_add(amount).ok_or(BsedError::Range)?;
             let end = (state.cursor as u64)
                 .checked_add(amount - 1)
@@ -224,7 +363,24 @@ impl FileRewrite<'_> {
                         output(RewritePiece::Input(previous.end..candidate.start))
                             .map_err(read_error)?;
                     }
-                    let (after, arm) = if let Some((_, bytes)) = repeated {
+                    let (after, arm) = if direct_emitted {
+                        let original = candidate.end - candidate.start;
+                        let n = emit_buf.len() as u64;
+                        add_external(
+                            &mut runtime.charge.emitted_bytes,
+                            limits.emitted_bytes,
+                            "emitted_bytes",
+                            n,
+                        )?;
+                        add_external(
+                            &mut runtime.charge.output_growth_bytes,
+                            limits.output_growth_bytes,
+                            "output_growth_bytes",
+                            n.saturating_sub(original),
+                        )?;
+                        output(RewritePiece::Bytes(&emit_buf)).map_err(read_error)?;
+                        (n, None)
+                    } else if let Some((_, bytes)) = repeated {
                         let width = bytes.len() as u64;
                         if self.width == WidthPolicy::Preserve && width != 1 {
                             return Err(BsedError::ReplacementSize {
@@ -251,7 +407,7 @@ impl FileRewrite<'_> {
                         (n, None)
                     } else {
                         self.emit_candidate(
-                            &state,
+                            state,
                             candidate.clone(),
                             output_start,
                             relocation_base,
@@ -260,6 +416,7 @@ impl FileRewrite<'_> {
                             &input,
                             &mut digest,
                             &mut guard_evaluations,
+                            &mut emit_buf,
                             &mut output,
                         )?
                     };
@@ -348,6 +505,7 @@ impl FileRewrite<'_> {
         input: &FileInput,
         digest: &mut Option<String>,
         guard_evaluations: &mut u64,
+        emit_buf: &mut Vec<u8>,
         output: &mut impl FnMut(RewritePiece<'_>) -> io::Result<()>,
     ) -> Result<(u64, Option<u64>), GuardedRewriteError> {
         let rule = self.rule;
@@ -422,7 +580,8 @@ impl FileRewrite<'_> {
                     output(RewritePiece::Bytes(bytes)).map_err(read_error)?;
                     bytes.len() as u64
                 } else {
-                    let bytes = emit(
+                    emit_buf.clear();
+                    emit_into(
                         std::slice::from_ref(item),
                         &state.captures,
                         bindings,
@@ -434,9 +593,10 @@ impl FileRewrite<'_> {
                         self.target,
                         Some(&rule.schema),
                         plan,
+                        emit_buf,
                     )?;
-                    output(RewritePiece::Bytes(&bytes)).map_err(read_error)?;
-                    bytes.len() as u64
+                    output(RewritePiece::Bytes(emit_buf)).map_err(read_error)?;
+                    emit_buf.len() as u64
                 };
                 n = n.checked_add(length).ok_or(BsedError::Range)?;
             }

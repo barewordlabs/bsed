@@ -11,6 +11,19 @@ use std::{
 pub mod io {
     use std::{fs::File, io, ops::Range};
 
+    pub fn read_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            file.read_at(buf, offset)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            file.seek_read(buf, offset)
+        }
+    }
+
     pub fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         #[cfg(unix)]
         {
@@ -83,6 +96,18 @@ pub mod io {
             use rustix::fs::{SeekFrom, seek};
             use rustix::io::Errno;
 
+            #[cfg(target_vendor = "apple")]
+            {
+                // On macOS APFS, transparent-compressed files (`UF_COMPRESSED`, 0x20)
+                // store compressed payloads in `com.apple.decmpfs` / resource forks,
+                // so `SEEK_DATA` returns `ENXIO` even though `pread` returns full data.
+                const UF_COMPRESSED: u32 = 0x20;
+                match rustix::fs::fstat(file) {
+                    Ok(stat) if stat.st_flags & UF_COMPRESSED != 0 => return Ok(Some(range)),
+                    Ok(_) => {}
+                    Err(_) => return Ok(Some(range)),
+                }
+            }
             let saved = seek(file, SeekFrom::Current(0)).ok();
             let result = match seek(file, SeekFrom::Data(range.start)) {
                 Ok(data_start) => {
@@ -177,20 +202,55 @@ pub mod fsid {
                 "not a regular file",
             ));
         }
-        stamp_from_meta(&meta)
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() == 0
+                || meta.creation_time() == 0
+                || meta.last_write_time() == 0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "not a regular file",
+                ));
+            }
+            let info = winapi_util::file::information(file)?;
+            Ok(FileStamp {
+                id: FileId {
+                    dev: info.volume_serial_number(),
+                    ino: info.file_index(),
+                },
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                ctime: None,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            stamp_from_meta(&meta)
+        }
     }
 
     pub fn stamp_path(path: &Path) -> io::Result<FileStamp> {
-        let meta = std::fs::metadata(path)?;
-        if !meta.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "not a regular file",
-            ));
+        #[cfg(windows)]
+        {
+            let file = File::open(path)?;
+            stamp(&file)
         }
-        stamp_from_meta(&meta)
+        #[cfg(not(windows))]
+        {
+            let meta = std::fs::metadata(path)?;
+            if !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "not a regular file",
+                ));
+            }
+            stamp_from_meta(&meta)
+        }
     }
 
+    #[cfg(not(windows))]
     fn stamp_from_meta(meta: &std::fs::Metadata) -> io::Result<FileStamp> {
         #[cfg(unix)]
         {
@@ -207,24 +267,8 @@ pub mod fsid {
         }
         #[cfg(not(unix))]
         {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                if meta.file_attributes() == 0
-                    || meta.creation_time() == 0
-                    || meta.last_write_time() == 0
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "not a regular file",
-                    ));
-                }
-            }
             Ok(FileStamp {
-                id: FileId {
-                    dev: 0,
-                    ino: meta.len(),
-                },
+                id: FileId { dev: 0, ino: 0 },
                 len: meta.len(),
                 modified: meta.modified().ok(),
                 ctime: None,
@@ -341,7 +385,7 @@ pub mod publish {
                 use rustix::fs::{Mode, OFlags, open};
                 let fd = open(
                     path,
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                     Mode::empty(),
                 )
                 .map_err(std_io::Error::from)?;
@@ -370,12 +414,18 @@ pub mod publish {
             {
                 use rustix::fs::{Mode, OFlags, openat};
                 let flags = match mode {
-                    OpenMode::Read => OFlags::RDONLY | OFlags::NOFOLLOW,
-                    OpenMode::ReadWrite => OFlags::RDWR | OFlags::NOFOLLOW,
+                    OpenMode::Read => OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    OpenMode::ReadWrite => OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                     OpenMode::CreateNew => {
-                        OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW
+                        OFlags::RDWR
+                            | OFlags::CREATE
+                            | OFlags::EXCL
+                            | OFlags::NOFOLLOW
+                            | OFlags::CLOEXEC
                     }
-                    OpenMode::OpenOrCreate => OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW,
+                    OpenMode::OpenOrCreate => {
+                        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC
+                    }
                 };
                 let file_mode = Mode::from_raw_mode(0o600);
                 let fd = openat(&self.file, leaf, flags, file_mode).map_err(std_io::Error::from)?;
@@ -429,7 +479,19 @@ pub mod publish {
                         Ok(())
                     }
                     Err(Errno::PERM | Errno::OPNOTSUPP | Errno::XDEV) => {
-                        // Fallback for filesystems without hard links (e.g. FAT32/exFAT/FUSE).
+                        // Prefer atomic kernel no-clobber rename on filesystems without hard links.
+                        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+                        match rustix::fs::renameat_with(
+                            &self.file,
+                            from,
+                            &self.file,
+                            to,
+                            rustix::fs::RenameFlags::NOREPLACE,
+                        ) {
+                            Ok(()) => return Ok(()),
+                            Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {}
+                            Err(err) => return Err(err.into()),
+                        }
                         match statat(&self.file, to, AtFlags::SYMLINK_NOFOLLOW) {
                             Ok(_) => Err(std_io::Error::new(
                                 std_io::ErrorKind::AlreadyExists,
@@ -626,22 +688,22 @@ pub mod publish {
     }
 
     #[cfg(target_vendor = "apple")]
-    fn copy_resource_fork(from: &File, to: &File) -> std_io::Result<()> {
+    fn open_resource_fork(file: &File, write: bool) -> std_io::Result<File> {
         use std::os::unix::ffi::OsStrExt;
-        fn open_fork(file: &File, write: bool) -> std_io::Result<File> {
-            let raw_path = rustix::fs::getpath(file).map_err(std_io::Error::from)?;
-            let fork_path =
-                Path::new(OsStr::from_bytes(raw_path.as_bytes())).join("..namedfork/rsrc");
-            let fork = File::options().read(!write).write(write).open(fork_path)?;
-            if fsid::id(file)? != fsid::id(&fork)? {
-                return Err(std_io::Error::other(
-                    "resource fork changed before it could be opened",
-                ));
-            }
-            Ok(fork)
+        let raw_path = rustix::fs::getpath(file).map_err(std_io::Error::from)?;
+        let fork_path = Path::new(OsStr::from_bytes(raw_path.as_bytes())).join("..namedfork/rsrc");
+        let fork = File::options().read(!write).write(write).open(fork_path)?;
+        if fsid::id(file)? != fsid::id(&fork)? {
+            return Err(std_io::Error::other(
+                "resource fork changed before it could be opened",
+            ));
         }
+        Ok(fork)
+    }
 
-        let mut input = open_fork(from, false)?;
+    #[cfg(target_vendor = "apple")]
+    fn copy_resource_fork_from(mut input: File, to: &File) -> std_io::Result<()> {
+        let expected_len = input.metadata()?.len();
         rustix::fs::fsetxattr(
             to,
             c"com.apple.ResourceFork",
@@ -649,10 +711,22 @@ pub mod publish {
             rustix::fs::XattrFlags::empty(),
         )
         .map_err(std_io::Error::from)?;
-        let mut output = open_fork(to, true)?;
+        let mut output = open_resource_fork(to, true)?;
         output.set_len(0)?;
-        std_io::copy(&mut input, &mut output)?;
+        let copied = std_io::copy(&mut input, &mut output)?;
+        if copied != expected_len {
+            return Err(std_io::Error::other(format!(
+                "short resource fork copy: copied {copied} of {expected_len} bytes"
+            )));
+        }
+        output.sync_all()?;
         Ok(())
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn copy_resource_fork(from: &File, to: &File) -> std_io::Result<()> {
+        let input = open_resource_fork(from, false)?;
+        copy_resource_fork_from(input, to)
     }
 
     pub fn copy_replacement_metadata(
@@ -664,11 +738,14 @@ pub mod publish {
         {
             let mut inherited: std::collections::BTreeSet<_> =
                 list_xattrs(to)?.into_iter().collect();
+            #[cfg(target_vendor = "apple")]
+            let mut copied_resource_fork = false;
             for name in list_xattrs(from)? {
                 let present = inherited.remove(&name);
                 #[cfg(target_vendor = "apple")]
                 if name.as_bytes() == b"com.apple.ResourceFork" {
                     copy_resource_fork(from, to)?;
+                    copied_resource_fork = true;
                     continue;
                 }
                 let value = read_xattr(from, &name)?;
@@ -684,6 +761,31 @@ pub mod publish {
                         ) if is_kernel_protected_xattr(name.as_bytes()) => {}
                         Err(err) => return Err(err.into()),
                     }
+                }
+            }
+            // On macOS APFS, `flistxattr` can temporarily omit `com.apple.ResourceFork`
+            // while another fd (e.g. a freshly forked child before exec) still holds
+            // the resource fork open, even though `..namedfork/rsrc` is present and
+            // readable. Probe `..namedfork/rsrc` directly as a fallback so auxiliary
+            // streams are never silently lost.
+            #[cfg(target_vendor = "apple")]
+            if !copied_resource_fork {
+                match open_resource_fork(from, false) {
+                    Ok(input) => {
+                        if input.metadata()?.len() > 0 {
+                            inherited.remove(c"com.apple.ResourceFork");
+                            copy_resource_fork_from(input, to)?;
+                        }
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std_io::ErrorKind::NotFound
+                                | std_io::ErrorKind::Unsupported
+                                | std_io::ErrorKind::InvalidInput
+                                | std_io::ErrorKind::NotADirectory
+                        ) => {}
+                    Err(err) => return Err(err),
                 }
             }
             for extra in inherited {
@@ -702,5 +804,22 @@ pub mod publish {
         }
         let _ = to.set_times(times);
         Ok(())
+    }
+
+    #[cfg(all(test, unix))]
+    mod tests {
+        use super::Directory;
+        use rustix::io::{FdFlags, fcntl_getfd};
+
+        #[test]
+        fn directory_open_sets_cloexec() {
+            let dir = tempfile::tempdir().unwrap();
+            let opened = Directory::open(dir.path()).unwrap();
+            let flags = fcntl_getfd(&opened.file).unwrap();
+            assert!(
+                flags.contains(FdFlags::CLOEXEC),
+                "expected FD_CLOEXEC on Directory::open fd, got {flags:?}"
+            );
+        }
     }
 }

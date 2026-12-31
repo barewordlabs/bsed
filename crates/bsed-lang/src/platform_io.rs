@@ -55,6 +55,18 @@ pub(crate) fn next_data_range(file: &File, range: Range<u64>) -> io::Result<Opti
             fs::{SeekFrom, seek},
             io::Errno,
         };
+        #[cfg(target_vendor = "apple")]
+        {
+            // On macOS APFS, transparent-compressed files (`UF_COMPRESSED`, 0x20)
+            // store compressed payloads in `com.apple.decmpfs` / resource forks,
+            // so `SEEK_DATA` returns `ENXIO` even though `pread` returns full data.
+            const UF_COMPRESSED: u32 = 0x20;
+            match rustix::fs::fstat(file) {
+                Ok(stat) if stat.st_flags & UF_COMPRESSED != 0 => return Ok(Some(range)),
+                Ok(_) => {}
+                Err(_) => return Ok(Some(range)),
+            }
+        }
         let saved = seek(file, SeekFrom::Current(0)).ok();
         let result = match seek(file, SeekFrom::Data(range.start)) {
             Ok(data_start) => {

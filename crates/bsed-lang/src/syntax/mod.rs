@@ -36,8 +36,7 @@ pub use cursor::{
 use cursor::{pattern_has_assembly, resolve_emission_assembly, resolve_pattern_assembly};
 use expression_format::{
     append_ordinary_comments, format_relocation_statement, line_comment_offset, normalize_fragment,
-    normalize_library, normalize_line_endings, ordinary_comments, strip_comments,
-    validate_delimiters,
+    normalize_library, normalize_line_endings, strip_comments, validate_delimiters,
 };
 pub use expression_format::{
     format_emission_source, format_library_source, format_pattern, format_pattern_source,

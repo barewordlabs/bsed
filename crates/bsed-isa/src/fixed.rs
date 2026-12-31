@@ -15,16 +15,40 @@ use bsed_lang::{
 
 /// An exact form matcher implemented by the owning generated codec.
 pub trait RawTemplate: fmt::Debug + Send + Sync {
-    fn matches(&self, bytes: &[u8]) -> Option<(usize, Vec<(String, i128)>)>;
+    fn match_holes(&self, bytes: &[u8], names: &[String], values: &mut [i128]) -> Option<usize>;
     fn could_match(&self, bytes: &[u8]) -> bool;
     fn encode(&self, values: &[(&str, i128)]) -> Result<Vec<Vec<u8>>, BackendTemplateError>;
+    fn encode_first_into(
+        &self,
+        values: &[(&str, i128)],
+        out: &mut Vec<u8>,
+    ) -> Result<bool, BackendTemplateError> {
+        let encoded = self.encode(values)?;
+        let Some(best) = encoded
+            .iter()
+            .min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+        else {
+            return Ok(false);
+        };
+        out.extend_from_slice(best);
+        Ok(true)
+    }
 }
 
-pub type Compiled = (Arc<dyn RawTemplate>, Vec<HoleMeta>, [u64; 4]);
+pub type StartByteFilter = (usize, [u64; 4], usize);
+pub type Compiled = (
+    Arc<dyn RawTemplate>,
+    Vec<HoleMeta>,
+    [u64; 4],
+    StartByteFilter,
+);
 pub type Features = Option<&'static [&'static str]>;
 pub type CompileFn =
     fn(&str, u64, Features, InstructionOrder) -> Result<Compiled, BackendTemplateError>;
 pub type DescribeFn = fn(&[u8], u64, Features) -> Option<Description>;
+pub type DescribeIntoFn = fn(&[u8], u64, Features, &mut String) -> Option<usize>;
+pub type SpansFn = fn(&[u8], u64, Features, &mut [Span]) -> Option<(usize, usize)>;
+pub type EncodingMatchesFn = fn(&str, &[u8]) -> Option<bool>;
 pub type LengthFn = fn(&[u8], Features) -> InstructionDecodeOutcome;
 pub type ValueNormalizer = fn(&str) -> std::borrow::Cow<'_, str>;
 
@@ -37,6 +61,9 @@ pub struct Codec {
     pub registry: fn() -> Option<&'static Registry>,
     pub compile: CompileFn,
     pub describe: DescribeFn,
+    pub describe_into: DescribeIntoFn,
+    pub spans: SpansFn,
+    pub encoding_matches: EncodingMatchesFn,
     pub length: LengthFn,
 }
 
@@ -168,7 +195,7 @@ impl CodecProfile {
 
     pub fn class_info(self, name: &str) -> Option<ClassInfo> {
         let class = (self.codec.registry)()?.class(name)?;
-        let register = class.specs.iter().all(|s| s.register);
+        let register = class.specs.iter().any(|s| s.register);
         Some(ClassInfo {
             name: class.name,
             kind: if register {
@@ -215,7 +242,8 @@ impl CodecProfile {
         text: &str,
         address: u64,
     ) -> Result<Arc<dyn CompiledTemplate>, BackendTemplateError> {
-        let (compiled, meta, first) = (self.codec.compile)(text, address, self.active, self.order)?;
+        let (compiled, meta, first, start_filter) =
+            (self.codec.compile)(text, address, self.active, self.order)?;
         let holes = meta
             .iter()
             .map(|h| {
@@ -246,13 +274,24 @@ impl CodecProfile {
                 }
             })
             .collect();
+        let hole_names = meta.iter().map(|h| h.name.clone()).collect();
+        let ambiguous = meta.iter().any(|h| {
+            h.fields.first().is_some_and(|f| {
+                h.fields
+                    .iter()
+                    .any(|other| other.class != f.class || other.position != f.position)
+            })
+        });
         Ok(Arc::new(FixedTemplate {
             profile: self,
             compiled,
             address,
             holes,
+            hole_names,
+            ambiguous,
             meta,
             first,
+            start_filter,
         }))
     }
 
@@ -273,6 +312,13 @@ impl CodecProfile {
             text: desc.text,
             len: desc.length,
         })
+    }
+
+    pub fn describe_into(self, bytes: &[u8], address: u64, out: &mut String) -> Option<usize> {
+        let len = self.order.with_instruction(bytes, |canonical| {
+            (self.codec.describe_into)(canonical, address, self.active, out)
+        })?;
+        self.admits(address, len).then_some(len)
     }
 
     fn description(self, canonical: &[u8], address: u64) -> Option<Description> {
@@ -330,6 +376,7 @@ pub struct HoleMeta {
     pub fields: Vec<HoleField>,
 }
 
+#[derive(Clone, Copy)]
 pub struct Span {
     pub encoding: &'static str,
     pub operand: &'static str,
@@ -348,48 +395,66 @@ struct FixedTemplate {
     compiled: Arc<dyn RawTemplate>,
     address: u64,
     holes: Vec<TemplateHoleSpec>,
+    hole_names: Vec<String>,
+    ambiguous: bool,
     meta: Vec<HoleMeta>,
     first: [u64; 4],
+    start_filter: StartByteFilter,
 }
 
 impl FixedTemplate {
     fn matches_canonical(&self, bytes: &[u8], out: &mut Vec<MatchedOperand>) -> Option<usize> {
-        let (length, captures) = self.compiled.matches(bytes)?;
+        let mut stack_vals = [0i128; 16];
+        let mut heap_vals;
+        let vals: &mut [i128] = if self.hole_names.len() <= stack_vals.len() {
+            &mut stack_vals[..self.hole_names.len()]
+        } else {
+            heap_vals = vec![0i128; self.hole_names.len()];
+            &mut heap_vals[..]
+        };
+        let length = self.compiled.match_holes(bytes, &self.hole_names, vals)?;
         if !self.profile.admits(self.address, length) {
             return None;
         }
-        let ambiguous = self.meta.iter().any(|h| {
-            h.fields.first().is_some_and(|f| {
-                h.fields
-                    .iter()
-                    .any(|other| other.class != f.class || other.position != f.position)
-            })
-        });
-        let described = if ambiguous {
-            Some(self.profile.description(bytes, self.address)?)
+        let mut stack_spans = [Span {
+            encoding: "",
+            operand: "",
+            value: 0,
+        }; 16];
+        let fallback_desc;
+        let active_spans: &[Span] = if self.ambiguous {
+            if let Some((desc_len, count)) = (self.profile.codec.spans)(
+                bytes,
+                self.address,
+                self.profile.active,
+                &mut stack_spans,
+            ) {
+                if !self.profile.admits(self.address, desc_len) {
+                    return None;
+                }
+                &stack_spans[..count]
+            } else {
+                fallback_desc = self.profile.description(bytes, self.address)?;
+                &fallback_desc.spans
+            }
         } else {
-            None
+            &[]
         };
         out.clear();
-        for h in &self.meta {
-            let value = captures.iter().find(|(name, _)| *name == h.name)?.1;
+        for (h, &value) in self.meta.iter().zip(vals.iter()) {
             let first = h.fields.first()?;
-            let field = if h
-                .fields
-                .iter()
-                .all(|f| f.class == first.class && f.position == first.position)
+            let field = if !self.ambiguous
+                || h.fields
+                    .iter()
+                    .all(|f| f.class == first.class && f.position == first.position)
             {
                 first
             } else {
                 h.fields
                     .iter()
                     .find(|f| {
-                        described.as_ref().is_some_and(|d| {
-                            d.spans.iter().any(|s| {
-                                s.encoding == f.encoding
-                                    && s.operand == f.operand
-                                    && s.value == value
-                            })
+                        active_spans.iter().any(|s| {
+                            s.encoding == f.encoding && s.operand == f.operand && s.value == value
                         })
                     })
                     .unwrap_or(first)
@@ -416,6 +481,51 @@ impl CompiledTemplate for FixedTemplate {
                 nearest_mnemonics: Vec::new(),
             });
         }
+        for (h, v) in self.holes.iter().zip(values) {
+            if !h.classes.contains(&v.class) {
+                return Err(BackendTemplateError {
+                    message: format!(
+                        "operand `${}` expects class {}, got `{}`",
+                        h.name,
+                        h.classes.join(" or "),
+                        v.class
+                    ),
+                    nearest_mnemonics: Vec::new(),
+                });
+            }
+        }
+        let mut allowed_encodings: Vec<&'static str> = Vec::new();
+        if self.ambiguous
+            && let Some(first_meta) = self.meta.first()
+        {
+            for f in &first_meta.fields {
+                if allowed_encodings.contains(&f.encoding) {
+                    continue;
+                }
+                let ok = self.meta.iter().zip(values.iter()).all(|(h, v)| {
+                    let mut saw = false;
+                    let mut match_class = true;
+                    for hf in &h.fields {
+                        if hf.encoding == f.encoding {
+                            saw = true;
+                            if hf.class != v.class {
+                                match_class = false;
+                            }
+                        }
+                    }
+                    saw && match_class
+                });
+                if ok {
+                    allowed_encodings.push(f.encoding);
+                }
+            }
+            if allowed_encodings.is_empty() {
+                return Err(BackendTemplateError {
+                    message: "no instruction encoding accepts the bound operand classes".into(),
+                    nearest_mnemonics: Vec::new(),
+                });
+            }
+        }
         let pairs: Vec<(&str, i128)> = self
             .holes
             .iter()
@@ -423,10 +533,122 @@ impl CompiledTemplate for FixedTemplate {
             .map(|(h, v)| (h.name.as_str(), v.value))
             .collect();
         let mut encoded = self.compiled.encode(&pairs)?;
+        if self.ambiguous {
+            let mut stack_spans = [Span {
+                encoding: "",
+                operand: "",
+                value: 0,
+            }; 16];
+            let mut filtered = Vec::with_capacity(encoded.len());
+            for bytes in encoded {
+                if !self.profile.admits(self.address, bytes.len()) {
+                    continue;
+                }
+                let direct_match = allowed_encodings.iter().find_map(|&enc_id| {
+                    (self.profile.codec.encoding_matches)(enc_id, &bytes)
+                        .and_then(|matched| matched.then_some(true))
+                });
+                if direct_match.is_some() {
+                    filtered.push(bytes);
+                    continue;
+                }
+                let any_direct_supported = allowed_encodings.first().is_some_and(|&enc_id| {
+                    (self.profile.codec.encoding_matches)(enc_id, &bytes).is_some()
+                });
+                if any_direct_supported {
+                    continue;
+                }
+                let fallback_desc;
+                let active_spans: &[Span] = if let Some((desc_len, count)) =
+                    (self.profile.codec.spans)(
+                        &bytes,
+                        self.address,
+                        self.profile.active,
+                        &mut stack_spans,
+                    ) {
+                    if desc_len != bytes.len() {
+                        continue;
+                    }
+                    &stack_spans[..count]
+                } else if let Some(desc) = self.profile.description(&bytes, self.address) {
+                    if desc.length != bytes.len() {
+                        continue;
+                    }
+                    fallback_desc = desc;
+                    &fallback_desc.spans
+                } else {
+                    continue;
+                };
+                if active_spans
+                    .first()
+                    .is_some_and(|s| allowed_encodings.contains(&s.encoding))
+                {
+                    filtered.push(bytes);
+                }
+            }
+            if filtered.is_empty() {
+                return Err(BackendTemplateError {
+                    message: "no instruction encoding accepts the bound operand classes".into(),
+                    nearest_mnemonics: Vec::new(),
+                });
+            }
+            encoded = filtered;
+        }
         for bytes in &mut encoded {
             self.profile.order.transform(bytes);
         }
         Ok(encoded)
+    }
+
+    fn encode_first_into(
+        &self,
+        values: &[EncodeOperand],
+        out: &mut Vec<u8>,
+    ) -> Result<bool, BackendTemplateError> {
+        if self.ambiguous || values.len() != self.holes.len() || values.len() > 8 {
+            let encodings = self.encode(values)?;
+            let Some(best) = encodings
+                .iter()
+                .min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+            else {
+                return Ok(false);
+            };
+            out.extend_from_slice(best);
+            return Ok(true);
+        }
+        for (h, v) in self.holes.iter().zip(values) {
+            if !h.classes.contains(&v.class) {
+                return Err(BackendTemplateError {
+                    message: format!(
+                        "operand `${}` expects class {}, got `{}`",
+                        h.name,
+                        h.classes.join(" or "),
+                        v.class
+                    ),
+                    nearest_mnemonics: Vec::new(),
+                });
+            }
+        }
+        let mut pairs = [("", 0i128); 8];
+        for (slot, (h, v)) in pairs.iter_mut().zip(self.holes.iter().zip(values)) {
+            *slot = (h.name.as_str(), v.value);
+        }
+        let start = out.len();
+        let ok = self
+            .compiled
+            .encode_first_into(&pairs[..values.len()], out)?;
+        if ok && !self.profile.admits(self.address, out.len() - start) {
+            out.truncate(start);
+            let encodings = self.encode(values)?;
+            let Some(best) = encodings
+                .iter()
+                .min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+            else {
+                return Ok(false);
+            };
+            out.extend_from_slice(best);
+        }
+        Ok(ok)
     }
 
     fn matches(&self, input: &[u8], out: &mut Vec<MatchedOperand>) -> Option<usize> {
@@ -446,6 +668,10 @@ impl CompiledTemplate for FixedTemplate {
 
     fn first_bytes(&self) -> [u64; 4] {
         self.first
+    }
+
+    fn start_byte_filter(&self) -> (usize, [u64; 4], usize) {
+        self.start_filter
     }
 
     fn wasm_address_width_independent(&self) -> bool {
@@ -602,17 +828,38 @@ pub fn template_panic() -> BackendTemplateError {
     }
 }
 
-pub fn first_bytes_for_order<'a>(
-    filters: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+fn canonical_index_for_wire(wire_offset: usize, order: InstructionOrder) -> Option<usize> {
+    match order {
+        InstructionOrder::Native => Some(wire_offset),
+        InstructionOrder::SwapHalfwords => Some((wire_offset / 2) * 2 + (1 - (wire_offset % 2))),
+        InstructionOrder::SwapWords => Some((wire_offset / 4) * 4 + (3 - (wire_offset % 4))),
+        InstructionOrder::BpfBigEndian => {
+            let slot = (wire_offset / 8) * 8;
+            match wire_offset % 8 {
+                0 => Some(slot),
+                1 => None, // Nibbles are rotated in big-endian eBPF byte 1
+                2 => Some(slot + 3),
+                3 => Some(slot + 2),
+                4 => Some(slot + 7),
+                5 => Some(slot + 6),
+                6 => Some(slot + 5),
+                7 => Some(slot + 4),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn wire_byte_set(
+    filters: &[(&[u8], &[u8])],
+    wire_offset: usize,
     order: InstructionOrder,
 ) -> [u64; 4] {
-    let index = match order {
-        InstructionOrder::Native | InstructionOrder::BpfBigEndian => 0,
-        InstructionOrder::SwapHalfwords => 1,
-        InstructionOrder::SwapWords => 3,
+    let Some(index) = canonical_index_for_wire(wire_offset, order) else {
+        return [u64::MAX; 4];
     };
     let mut set = [0u64; 4];
-    for (mask, value) in filters {
+    for &(mask, value) in filters {
         if let (Some(&mask), Some(&value)) = (mask.get(index), value.get(index)) {
             for byte in 0..=255u16 {
                 if byte as u8 & mask == value {
@@ -624,6 +871,51 @@ pub fn first_bytes_for_order<'a>(
         }
     }
     set
+}
+
+pub fn start_byte_filter_for_order<'a>(
+    filters: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+    order: InstructionOrder,
+) -> ([u64; 4], StartByteFilter) {
+    let list: Vec<(&[u8], &[u8])> = filters.collect();
+    if list.is_empty() {
+        return ([u64::MAX; 4], (0, [u64::MAX; 4], 1));
+    }
+    let rank = |set: [u64; 4]| -> (u32, bool, bool) {
+        let pop: u32 = set.iter().map(|w| w.count_ones()).sum();
+        if pop == 0 {
+            return (0, false, false);
+        }
+        if pop >= 256 {
+            return (u32::MAX, true, true);
+        }
+        let has_zero = (set[0] & 1) != 0;
+        let has_ff = (set[3] & (1u64 << 63)) != 0;
+        let score = pop + if has_zero { 64 } else { 0 } + if has_ff { 16 } else { 0 };
+        (score, has_zero, has_ff)
+    };
+    let min_len = list.iter().map(|(m, _)| m.len()).min().unwrap_or(1).max(1);
+    let first = wire_byte_set(&list, 0, order);
+    let mut best_off = 0usize;
+    let mut best_set = first;
+    let mut best_rank = rank(first);
+    for off in 1..min_len.min(8) {
+        let set = wire_byte_set(&list, off, order);
+        let r = rank(set);
+        if r < best_rank {
+            best_off = off;
+            best_set = set;
+            best_rank = r;
+        }
+    }
+    (first, (best_off, best_set, min_len))
+}
+
+pub fn first_bytes_for_order<'a>(
+    filters: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+    order: InstructionOrder,
+) -> [u64; 4] {
+    start_byte_filter_for_order(filters, order).0
 }
 
 pub fn first_bytes<'a>(filters: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> [u64; 4] {
@@ -671,60 +963,99 @@ fn relative_base(position: TemplatePosition, address: u64) -> Option<(u64, u32, 
     Some((base, region_bits, wrap))
 }
 
-pub(crate) fn target(position: TemplatePosition, address: u64, value: i128) -> Option<u64> {
+pub(crate) fn target(position: TemplatePosition, address: u64, value: i128) -> Option<i128> {
     let (base, region, wrap) = relative_base(position, address)?;
-    let mut result = if region > 0 {
-        (base & !bit_mask(region)) | (value as u64 & bit_mask(region))
-    } else {
-        base.wrapping_add(value as u64)
-    };
+    if region > 0 {
+        let mut result = (base & !bit_mask(region)) | (value as u64 & bit_mask(region));
+        if wrap > 0 {
+            result &= bit_mask(wrap);
+        }
+        return Some(i128::from(result));
+    }
     if let TemplatePosition::Relative { bank_bits, .. } = position
         && bank_bits > 0
     {
         let m = bit_mask(bank_bits);
-        result = (address & !m) | (result & m);
+        let mut result = (address & !m) | (base.wrapping_add(value as u64) & m);
+        if wrap > 0 {
+            result &= bit_mask(wrap);
+        }
+        return Some(i128::from(result));
     }
-    Some(if wrap > 0 {
-        result & bit_mask(wrap)
-    } else {
-        result
-    })
+    if wrap > 0 && wrap < 32 {
+        return Some(i128::from(base.wrapping_add(value as u64) & bit_mask(wrap)));
+    }
+    let TemplatePosition::Relative {
+        bias,
+        pre_align_bias,
+        align_bits,
+        ..
+    } = position
+    else {
+        return None;
+    };
+    let signed_base =
+        ((i128::from(address) + pre_align_bias) & !i128::from(bit_mask(align_bits))) + bias;
+    signed_base.checked_add(value)
 }
 
 pub(crate) fn value_for_target(
     position: TemplatePosition,
     address: u64,
-    target_addr: u64,
+    target_addr: i128,
 ) -> Option<i128> {
     let (mut base, region, wrap) = relative_base(position, address)?;
-    if wrap > 0 {
-        if target_addr & !bit_mask(wrap) != 0 {
-            return None;
-        }
-        base &= bit_mask(wrap);
-    }
     if region > 0 {
-        return (target_addr & !bit_mask(region) == base & !bit_mask(region))
-            .then_some((target_addr & bit_mask(region)) as i128);
+        let target_u64 = u64::try_from(target_addr).ok()?;
+        if wrap > 0 {
+            if target_u64 & !bit_mask(wrap) != 0 {
+                return None;
+            }
+            base &= bit_mask(wrap);
+        }
+        return (target_u64 & !bit_mask(region) == base & !bit_mask(region))
+            .then_some((target_u64 & bit_mask(region)) as i128);
     }
     if let TemplatePosition::Relative { bank_bits, .. } = position
         && bank_bits > 0
     {
+        let target_u64 = u64::try_from(target_addr).ok()?;
+        if wrap > 0 {
+            if target_u64 & !bit_mask(wrap) != 0 {
+                return None;
+            }
+            base &= bit_mask(wrap);
+        }
         let m = bit_mask(bank_bits);
         let bank = (address & !m) & if wrap > 0 { bit_mask(wrap) } else { u64::MAX };
-        if target_addr & !m != bank {
+        if target_u64 & !m != bank {
             return None;
         }
         let shift = 64 - bank_bits;
-        return Some((((target_addr.wrapping_sub(base) << shift) as i64) >> shift) as i128);
+        return Some((((target_u64.wrapping_sub(base) << shift) as i64) >> shift) as i128);
     }
-    let delta = target_addr.wrapping_sub(base);
-    Some(if wrap > 0 && wrap < 64 {
+    if wrap > 0 && wrap < 32 {
+        let target_u64 = u64::try_from(target_addr).ok()?;
+        if target_u64 & !bit_mask(wrap) != 0 {
+            return None;
+        }
+        base &= bit_mask(wrap);
+        let delta = target_u64.wrapping_sub(base);
         let shift = 64 - wrap;
-        (((delta << shift) as i64) >> shift) as i128
-    } else {
-        delta as i64 as i128
-    })
+        return Some((((delta << shift) as i64) >> shift) as i128);
+    }
+    let TemplatePosition::Relative {
+        bias,
+        pre_align_bias,
+        align_bits,
+        ..
+    } = position
+    else {
+        return None;
+    };
+    let signed_base =
+        ((i128::from(address) + pre_align_bias) & !i128::from(bit_mask(align_bits))) + bias;
+    target_addr.checked_sub(signed_base)
 }
 
 #[macro_export]
@@ -752,6 +1083,9 @@ macro_rules! fixed_codec {
                 registry,
                 compile,
                 describe,
+                describe_into,
+                spans,
+                encoding_matches,
                 length,
             };
 
@@ -850,9 +1184,10 @@ macro_rules! fixed_codec {
                                 .collect(),
                         })
                         .collect();
-                    let first = $crate::fixed_codec!(@first $layout template order);
+                    let (first, start_filter) =
+                        $crate::fixed_codec!(@first $layout template order);
                     let compiled: Arc<dyn RawTemplate> = Arc::new(Pattern(template));
-                    Ok((compiled, holes, first))
+                    Ok((compiled, holes, first, start_filter))
                 })
                 .ok_or_else(template_panic)?
             }
@@ -861,8 +1196,31 @@ macro_rules! fixed_codec {
             struct Pattern(codec::Template);
 
             impl RawTemplate for Pattern {
-                fn matches(&self, bytes: &[u8]) -> Option<(usize, Vec<(String, i128)>)> {
-                    guarded(|| self.0.matches(bytes)).flatten()
+                fn match_holes(
+                    &self,
+                    bytes: &[u8],
+                    names: &[String],
+                    values: &mut [i128],
+                ) -> Option<usize> {
+                    guarded(|| {
+                        let mut stack = [("", 0i128); 16];
+                        let mut heap;
+                        let buf: &mut [(&str, i128)] = if names.len() <= stack.len() {
+                            &mut stack[..names.len()]
+                        } else {
+                            heap = vec![("", 0i128); names.len()];
+                            &mut heap[..]
+                        };
+                        let (len, count) = self.0.matches_into(bytes, buf).ok()??;
+                        for (slot, want_name) in values.iter_mut().zip(names.iter()) {
+                            *slot = buf[..count]
+                                .iter()
+                                .find(|(name, _)| *name == want_name.as_str())?
+                                .1;
+                        }
+                        Some(len)
+                    })
+                    .flatten()
                 }
 
                 fn could_match(&self, bytes: &[u8]) -> bool {
@@ -875,12 +1233,22 @@ macro_rules! fixed_codec {
                 ) -> Result<Vec<Vec<u8>>, BackendTemplateError> {
                     guarded(|| {
                         self.0.encode(values).map_err(|error| BackendTemplateError {
-                            message: error.to_string(),
+                            message: match error {
+                                codec::Error::Operand => {
+                                    "operand value out of range or invalid for this instruction"
+                                        .into()
+                                }
+                                codec::Error::Syntax => "invalid instruction syntax".into(),
+                                codec::Error::Truncated => "truncated instruction encoding".into(),
+                                other => other.to_string(),
+                            },
                             nearest_mnemonics: Vec::new(),
                         })
                     })
                     .ok_or_else(template_panic)?
                 }
+
+                $crate::fixed_codec!(@encode_first $layout);
             }
 
             fn length(bytes: &[u8], active: Features) -> InstructionDecodeOutcome {
@@ -894,6 +1262,30 @@ macro_rules! fixed_codec {
                         "codec failed while decoding instruction length".into(),
                     )
                 })
+            }
+
+            fn spans(
+                bytes: &[u8],
+                address: u64,
+                active: Features,
+                out: &mut [Span],
+            ) -> Option<(usize, usize)> {
+                let _ = address;
+                guarded(|| $crate::fixed_codec!(@spans $layout bytes active out)).flatten()
+            }
+
+            fn encoding_matches(id: &str, bytes: &[u8]) -> Option<bool> {
+                guarded(|| $crate::fixed_codec!(@enc_matches $layout id bytes)).flatten()
+            }
+
+            fn describe_into(
+                bytes: &[u8],
+                address: u64,
+                active: Features,
+                out: &mut String,
+            ) -> Option<usize> {
+                guarded(|| $crate::fixed_codec!(@describe_into $layout bytes address active out))
+                    .flatten()
             }
 
             fn describe(bytes: &[u8], address: u64, active: Features) -> Option<Description> {
@@ -918,14 +1310,103 @@ macro_rules! fixed_codec {
             }
         }
     };
+    (@encode_first plain_min) => {
+        fn encode_first_into(
+            &self,
+            values: &[(&str, i128)],
+            out: &mut Vec<u8>,
+        ) -> Result<bool, BackendTemplateError> {
+            guarded(|| {
+                self.0
+                    .encode_min_into(values, out)
+                    .map(|()| true)
+                    .map_err(|error| BackendTemplateError {
+                        message: match error {
+                            codec::Error::Operand => {
+                                "operand value out of range or invalid for this instruction"
+                                    .into()
+                            }
+                            codec::Error::Syntax => "invalid instruction syntax".into(),
+                            codec::Error::Truncated => "truncated instruction encoding".into(),
+                            other => other.to_string(),
+                        },
+                        nearest_mnemonics: Vec::new(),
+                    })
+            })
+            .ok_or_else(template_panic)?
+        }
+    };
+    (@encode_first $layout:ident) => {};
+    (@describe_into plain_min $bytes:ident $address:ident $active:ident $out:ident) => {
+        $crate::fixed_codec!(@describe_into plain $bytes $address $active $out)
+    };
+    (@describe_into plain $bytes:ident $address:ident $active:ident $out:ident) => {{
+        let decoded = codec::decode_with_features($bytes, $active).ok()?;
+        $out.clear();
+        decoded.write_to($address, $out).ok()?;
+        Some(decoded.length)
+    }};
+    (@describe_into $layout:ident $bytes:ident $address:ident $active:ident $out:ident) => {{
+        let decoded = codec::decode_with_features($bytes, $active).ok()?;
+        $out.clear();
+        let described = decoded.describe($address);
+        $out.push_str(&described.text);
+        Some(decoded.length)
+    }};
     (@packet packet) => { true };
     (@packet $layout:ident) => { false };
-    (@first packet $template:ident $order:ident) => { { let _ = $order; [u64::MAX; 4] } };
-    (@first bundle $template:ident $order:ident) => { { let _ = $order; [u64::MAX; 4] } };
-    (@first prefixed $template:ident $order:ident) => { { let _ = $order; [u64::MAX; 4] } };
-    (@first plain $template:ident $order:ident) => {
-        first_bytes_for_order($template.byte_filters().map(|f| (f.mask, f.value)), $order)
+    (@first packet $template:ident $order:ident) => { { let _ = $order; ([u64::MAX; 4], (0, [u64::MAX; 4], 1)) } };
+    (@first bundle $template:ident $order:ident) => { { let _ = $order; ([u64::MAX; 4], (0, [u64::MAX; 4], 1)) } };
+    (@first prefixed $template:ident $order:ident) => { { let _ = $order; ([u64::MAX; 4], (0, [u64::MAX; 4], 1)) } };
+    (@first plain_min $template:ident $order:ident) => {
+        $crate::fixed_codec!(@first plain $template $order)
     };
+    (@first plain $template:ident $order:ident) => {
+        start_byte_filter_for_order($template.byte_filters().map(|f| (f.mask, f.value)), $order)
+    };
+    (@spans plain_min $bytes:ident $active:ident $out:ident) => {
+        $crate::fixed_codec!(@spans plain $bytes $active $out)
+    };
+    (@spans plain $bytes:ident $active:ident $out:ident) => {{
+        let decoded = codec::decode_with_features($bytes, $active).ok()?;
+        let encoding = decoded.encoding().id;
+        let mut count = 0;
+        for (op, value) in decoded.operands() {
+            if count == $out.len() {
+                return None;
+            }
+            $out[count] = Span {
+                encoding,
+                operand: op.name,
+                value,
+            };
+            count += 1;
+        }
+        Some((decoded.length, count))
+    }};
+    (@spans $layout:ident $bytes:ident $active:ident $out:ident) => {{
+        let _ = ($bytes, $active, $out);
+        None
+    }};
+    (@enc_matches plain_min $id:ident $bytes:ident) => {
+        $crate::fixed_codec!(@enc_matches plain $id $bytes)
+    };
+    (@enc_matches plain $id:ident $bytes:ident) => {{
+        let matched = codec::ENCODINGS.iter().any(|e| {
+            e.id == $id
+                && e.value.len() == $bytes.len()
+                && $bytes
+                    .iter()
+                    .zip(e.mask)
+                    .zip(e.value)
+                    .all(|((&b, &m), &v)| b & m == v)
+        });
+        Some(matched)
+    }};
+    (@enc_matches $layout:ident $id:ident $bytes:ident) => {{
+        let _ = ($id, $bytes);
+        None
+    }};
 }
 
 pub use crate::fixed_codec;

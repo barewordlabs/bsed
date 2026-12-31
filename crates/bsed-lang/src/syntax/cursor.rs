@@ -204,6 +204,63 @@ pub enum StringEncoding {
     Utf16Be,
 }
 impl StringEncoding {
+    pub fn encoded_len(self, value: &str) -> Result<usize, SyntaxError> {
+        match self {
+            Self::Ascii => {
+                if !value.is_ascii() {
+                    return Err(token_error(value, "ASCII encoding requires ASCII scalars"));
+                }
+                Ok(value.len())
+            }
+            Self::AsciiZ => {
+                if !value.is_ascii() {
+                    return Err(token_error(value, "ASCII encoding requires ASCII scalars"));
+                }
+                if value.contains('\0') {
+                    return Err(token_error(value, "zero-terminated string contains NUL"));
+                }
+                Ok(value.len() + 1)
+            }
+            Self::Utf8 => Ok(value.len()),
+            Self::Utf8Z => {
+                if value.contains('\0') {
+                    return Err(token_error(value, "zero-terminated string contains NUL"));
+                }
+                Ok(value.len() + 1)
+            }
+            Self::Utf16Le | Self::Utf16Be => Ok(value.encode_utf16().count() * 2),
+        }
+    }
+
+    /// Compare `bytes` against the encoded form of `value` without heap
+    /// allocation. Callers should validate `value` via `encoded_len` first (or
+    /// rely on this returning `false` on length mismatch).
+    #[must_use]
+    pub fn matches_encoded_bytes(self, value: &str, bytes: &[u8]) -> bool {
+        match self {
+            Self::Ascii | Self::Utf8 => bytes == value.as_bytes(),
+            Self::AsciiZ | Self::Utf8Z => {
+                let raw = value.as_bytes();
+                bytes.len() == raw.len() + 1 && &bytes[..raw.len()] == raw && bytes[raw.len()] == 0
+            }
+            Self::Utf16Le | Self::Utf16Be => {
+                let mut offset = 0;
+                for unit in value.encode_utf16() {
+                    let encoded = if matches!(self, Self::Utf16Le) {
+                        unit.to_le_bytes()
+                    } else {
+                        unit.to_be_bytes()
+                    };
+                    if bytes.get(offset..offset + 2) != Some(&encoded) {
+                        return false;
+                    }
+                    offset += 2;
+                }
+                offset == bytes.len()
+            }
+        }
+    }
+
     pub fn encode(self, value: &str) -> Result<Vec<u8>, SyntaxError> {
         match self {
             Self::Ascii | Self::AsciiZ => {

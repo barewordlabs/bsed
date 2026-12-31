@@ -185,14 +185,49 @@ impl Source {
     }
 }
 
-pub(super) fn with_source<T>(
+pub(super) fn with_prepared_source<T>(
     path: &Path,
+    prepared: Option<files::PreparedInput>,
+    editing: Option<EditFile>,
     dest: &Destination,
     action: impl FnOnce(&Source, Option<&EditFile>) -> Result<T>,
 ) -> Result<T> {
-    let editing = dest.in_place.then(|| EditFile::open(path)).transpose()?;
+    let editing = match editing {
+        Some(edit) => Some(edit),
+        None => dest.in_place.then(|| EditFile::open(path)).transpose()?,
+    };
     let source = if let Some(edit) = &editing {
         Source::regular(edit.file.try_clone()?, 0, edit.stamp, None)
+    } else if let Some(prepared) = prepared {
+        let permissions = if files::stdin_path(path) {
+            None
+        } else {
+            prepared
+                .file
+                .metadata()
+                .ok()
+                .map(|m| output_permissions(m.permissions()))
+        };
+        if prepared.spooled {
+            let mut src = Source::temporary(prepared.file, prepared.len);
+            src.permissions = permissions;
+            src
+        } else {
+            match fsid::stamp(&prepared.file) {
+                Ok(stamp) => Source::regular(prepared.file, prepared.origin, stamp, permissions),
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                    let mut src_file = prepared.file;
+                    src_file.seek(SeekFrom::Start(prepared.origin))?;
+                    let mut tmp =
+                        tempfile::tempfile().context("create temporary file for stream input")?;
+                    let len = io::copy(&mut src_file.take(prepared.len), &mut tmp)?;
+                    let mut src = Source::temporary(tmp, len);
+                    src.permissions = permissions;
+                    src
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
     } else {
         Source::open(path)?
     };

@@ -173,7 +173,11 @@ impl Host {
                     && a.wasm_address_width_independent()
                     && b.wasm_address_width_independent()
             },
-            |arch| self.pattern_on(wrapped.clone(), Some(arch)),
+            |arch| {
+                self.pattern_on(wrapped.clone(), Some(arch)).map_err(|err| {
+                    remap_asm_diagnostic(err, &raw_source, false, self.arch.as_deref())
+                })
+            },
         );
         match res {
             Ok(ok) => Ok(ok),
@@ -183,6 +187,48 @@ impl Host {
                         &raw_source,
                         &wrapped,
                         false,
+                        preferred_hints,
+                        &no_arch.diagnostics,
+                    ));
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn assembly_script_rule_with_hints(
+        &self,
+        raw_source: SourceText,
+        boundaries: bool,
+        preferred_hints: &[String],
+    ) -> Result<Programs<CompiledRule>> {
+        let raw_source = script_source(raw_source)?;
+        let wrapped = assembly::script_rule(raw_source.clone())?;
+        let res = Programs::compile_with_hints(
+            self.arch.as_deref(),
+            self.syntax_only,
+            preferred_hints,
+            false,
+            |a: &CompiledRule, b| {
+                !boundaries
+                    && a.wasm_address_width_independent()
+                    && b.wasm_address_width_independent()
+            },
+            |arch| {
+                self.rule_on(wrapped.clone(), Some(arch)).map_err(|err| {
+                    remap_asm_diagnostic(err, &raw_source, true, self.arch.as_deref())
+                })
+            },
+        );
+        match res {
+            Ok(ok) => Ok(ok),
+            Err(err) if self.arch.is_none() => {
+                if let Some(no_arch) = err.downcast_ref::<assembly::NoArchMatchError>() {
+                    return Err(self.diagnose_no_arch_source(
+                        &raw_source,
+                        &wrapped,
+                        true,
                         preferred_hints,
                         &no_arch.diagnostics,
                     ));
@@ -209,14 +255,18 @@ impl Host {
                     && a.wasm_address_width_independent()
                     && b.wasm_address_width_independent()
             },
-            |arch| self.rule_on(source.clone(), Some(arch)),
+            |arch| {
+                self.rule_on(source.clone(), Some(arch))
+                    .map_err(|err| remap_asm_rule_diagnostic(err, &source, self.arch.as_deref()))
+            },
         );
         match res {
             Ok(ok) => Ok(ok),
             Err(err) if self.arch.is_none() => {
                 if let Some(no_arch) = err.downcast_ref::<assembly::NoArchMatchError>() {
+                    let clean_raw = strip_synthetic_backticks(&source);
                     return Err(self.diagnose_no_arch_source(
-                        &source,
+                        &clean_raw,
                         &source,
                         true,
                         preferred_hints,
@@ -240,7 +290,13 @@ impl Host {
         let raw_text = raw_source.text().unwrap_or_default();
         let source_name = raw_source.path().display().to_string();
         let (insns, spans): (Vec<String>, Vec<(usize, usize)>) = if is_rule {
-            extract_backtick_atoms(raw_text)
+            if let Ok(pair) = assembly::rule_instruction_spans(raw_text)
+                && !pair.0.is_empty()
+            {
+                pair
+            } else {
+                extract_backtick_atoms(raw_text)
+            }
         } else if let Ok(seq) = assembly::Sequence::parse(raw_text) {
             (seq.instructions().to_vec(), seq.spans().to_vec())
         } else {
@@ -251,6 +307,26 @@ impl Host {
         };
         let headline = assembly::no_arch_headline(diagnostics.len());
         let supported = bsed_lang::assembly_architectures();
+
+        // Check if the failure is an architecture-independent Bsed assembly syntax error
+        // (e.g., `:class` restriction on an emitted operand `$r:simdq`), so we pinpoint
+        // the exact failing atom once rather than repeating the same error across all targets.
+        if let Some(&first_arch) = supported.first() {
+            let first_err = if is_rule {
+                self.rule_on(wrapped.clone(), Some(first_arch)).err()
+            } else {
+                self.pattern_on(wrapped.clone(), Some(first_arch)).err()
+            };
+            if let Some(err) = first_err
+                && let Some(src_diag) = err.downcast_ref::<SourceDiagnostic>()
+                && let bsed_lang::BsedError::Syntax(bsed_lang::syntax::SyntaxError::Assembly(
+                    detail,
+                )) = &src_diag.error
+                && detail.architecture.is_none()
+            {
+                return remap_asm_diagnostic(err, raw_source, is_rule, None);
+            }
+        }
 
         if let Some((inferred, reason)) =
             assembly::infer_arch_for_instructions(&insns, preferred_hints, supported)
@@ -266,11 +342,8 @@ impl Host {
                     detail,
                 )) = &src_diag.error
             {
-                let insn_offset = insns
-                    .iter()
-                    .zip(&spans)
-                    .find(|(text, _)| text.as_str() == detail.atom)
-                    .map(|(_, (s, _))| *s)
+                let insn_offset = find_atom_span(&insns, &spans, &detail.atom, &detail.message)
+                    .map(|(s, _)| s)
                     .or_else(|| raw_text.find(&detail.atom))
                     .unwrap_or(0);
                 let mut diag = crate::asm_diag::AssemblyDiagnostic::for_arch(
@@ -306,6 +379,109 @@ impl Host {
         }
         .into()
     }
+}
+
+fn find_atom_span(
+    insns: &[String],
+    spans: &[(usize, usize)],
+    atom: &str,
+    message: &str,
+) -> Option<(usize, usize)> {
+    let prefer_rhs = message.contains("emitted");
+    if prefer_rhs {
+        insns
+            .iter()
+            .zip(spans)
+            .rev()
+            .find(|(text, _)| text.as_str() == atom)
+            .map(|(_, &span)| span)
+    } else {
+        insns
+            .iter()
+            .zip(spans)
+            .find(|(text, _)| text.as_str() == atom)
+            .map(|(_, &span)| span)
+    }
+}
+
+fn error_position_at(text: &str, byte: usize) -> bsed_lang::syntax::ErrorPosition {
+    let byte = byte.min(text.len());
+    let prefix = &text[..byte];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let line_start = prefix.rfind('\n').map_or(0, |nl| nl + 1);
+    let column = text[line_start..byte].chars().count() + 1;
+    bsed_lang::syntax::ErrorPosition { line, column, byte }
+}
+
+fn raw_atom_location(
+    raw_source: &SourceText,
+    atom: &str,
+    message: &str,
+    is_rule: bool,
+) -> Option<bsed_lang::syntax::ErrorLocation> {
+    let raw_text = raw_source.text().ok()?;
+    let (insns, spans) = if is_rule {
+        assembly::rule_instruction_spans(raw_text).ok()?
+    } else {
+        let seq = assembly::Sequence::parse(raw_text).ok()?;
+        (seq.instructions().to_vec(), seq.spans().to_vec())
+    };
+    let (start, end) = find_atom_span(&insns, &spans, atom, message)?;
+    Some(bsed_lang::syntax::ErrorLocation {
+        path: raw_source.path().to_string_lossy().into_owned(),
+        start: error_position_at(raw_text, start),
+        end: error_position_at(raw_text, end),
+    })
+}
+
+fn strip_synthetic_backticks(source: &SourceText) -> SourceText {
+    if let Ok(text) = source.text()
+        && text.contains('`')
+    {
+        // Restore `; ` separators between adjacent synthetic backtick atoms (`a` `b` -> a; b)
+        // before removing backticks so multi-instruction sequences remain parseable for diagnostics.
+        let restored = text.replace("` `", "; ").replace('`', "");
+        if let Ok(clean) = SourceText::new(source.path(), restored.into_bytes()) {
+            return clean;
+        }
+    }
+    source.clone()
+}
+
+fn remap_asm_diagnostic(
+    err: anyhow::Error,
+    raw_source: &SourceText,
+    is_rule: bool,
+    explicit_arch: Option<&str>,
+) -> anyhow::Error {
+    match err.downcast::<SourceDiagnostic>() {
+        Ok(mut diag) => {
+            diag.source = raw_source.clone();
+            if let bsed_lang::BsedError::Syntax(bsed_lang::syntax::SyntaxError::Assembly(
+                ref mut detail,
+            )) = diag.error
+            {
+                if detail.architecture.is_none()
+                    && let Some(arch) = explicit_arch
+                {
+                    detail.architecture = Some(arch.to_owned());
+                }
+                detail.location =
+                    raw_atom_location(raw_source, &detail.atom, &detail.message, is_rule);
+            }
+            diag.into()
+        }
+        Err(other) => other,
+    }
+}
+
+fn remap_asm_rule_diagnostic(
+    err: anyhow::Error,
+    source: &SourceText,
+    explicit_arch: Option<&str>,
+) -> anyhow::Error {
+    let clean = strip_synthetic_backticks(source);
+    remap_asm_diagnostic(err, &clean, true, explicit_arch)
 }
 
 fn extract_backtick_atoms(text: &str) -> (Vec<String>, Vec<(usize, usize)>) {
@@ -347,12 +523,33 @@ pub fn source_file(path: &Path) -> Result<SourceText> {
 }
 
 fn script_source(source: SourceText) -> Result<SourceText> {
+    // Blank a leading `#!` shebang line while preserving its newline so 1-based
+    // diagnostic line numbers stay aligned without turning `#!` into `///` or `//`.
     if source.bytes().starts_with(b"#!") {
-        let mut bytes = source.bytes().to_vec();
-        bytes[..2].copy_from_slice(b"//");
-        Ok(SourceText::new(source.path(), bytes)?)
+        let bytes = source.bytes();
+        let line_end = bytes
+            .iter()
+            .position(|&b| b == b'\n')
+            .unwrap_or(bytes.len());
+        let mut cleaned = Vec::with_capacity(bytes.len().saturating_sub(line_end));
+        cleaned.extend_from_slice(&bytes[line_end..]);
+        Ok(SourceText::new(source.path(), cleaned)?)
     } else {
         Ok(source)
+    }
+}
+
+fn strip_shebang(source: SourceText) -> Result<(Option<String>, SourceText)> {
+    let text = source.text()?;
+    if text.starts_with("#!") {
+        let (line, rest) = match text.split_once('\n') {
+            Some((line, rest)) => (line.to_owned(), rest),
+            None => (text.to_owned(), ""),
+        };
+        let body = SourceText::new(source.path(), rest.as_bytes().to_vec())?;
+        Ok((Some(line), body))
+    } else {
+        Ok((None, source))
     }
 }
 
@@ -479,27 +676,22 @@ pub fn format(args: SourceCommand, out: &mut dyn std::io::Write) -> Result<()> {
     if args.asm || !args.language.is_empty() {
         check_source(&args, &host, source.clone())?;
     }
-    let shebang = source
-        .text()?
-        .lines()
-        .next()
-        .filter(|line| line.starts_with("#!"));
+    if matches!(args.source.kind, SourceKind::Rule) {
+        return crate::script::format(&host.engine, source, args.asm, out);
+    }
+    let (shebang, body) = strip_shebang(source)?;
     let formatted = match args.source.kind {
-        SourceKind::Rule => return crate::script::format(&host.engine, source, args.asm, out),
-        SourceKind::Pattern if args.asm => {
-            let body = script_source(source.clone())?;
-            let sequence = assembly::Sequence::parse(body.text()?)?;
-            SourceText::new(
-                source.path(),
-                format!("{}\n", sequence.formatted()).into_bytes(),
-            )?
-        }
-        SourceKind::Pattern => host.engine.format_pattern(script_source(source.clone())?)?,
-        SourceKind::Library => host.engine.format_library(script_source(source.clone())?)?,
+        SourceKind::Rule => unreachable!(),
+        SourceKind::Pattern if args.asm => assembly::format_pattern(body)?,
+        SourceKind::Pattern => host.engine.format_pattern(body)?,
+        SourceKind::Library => host.engine.format_library(body)?,
     };
     if let Some(line) = shebang {
         writeln!(out, "{line}")?;
     }
     out.write_all(formatted.bytes())?;
+    if !formatted.bytes().ends_with(b"\n") {
+        writeln!(out)?;
+    }
     Ok(())
 }

@@ -61,8 +61,20 @@ pub fn run(topic: CheatsheetTopic, color: ColorConfig, out: &mut dyn Write) -> i
         example(
             out,
             p,
-            "bsed --section .rodata -F 'version' app",
-            "Limit search to a named ELF/Mach-O/PE section",
+            "bsed info app --symbols --filter main",
+            "Inspect ELF/Mach-O/PE/Wasm headers, sections, symbols, imports, and exports",
+        )?;
+        example(
+            out,
+            p,
+            "bsed strings firmware.bin --vma",
+            "Stream ASCII & UTF-16LE strings with file offsets or VMAs (or --encoding all)",
+        )?;
+        example(
+            out,
+            p,
+            "bsed --section .rodata -F 'version' app --vma",
+            "Limit search to a named section (ELF/Mach-O/PE/Wasm) and display VMAs",
         )?;
         example(
             out,
@@ -254,8 +266,8 @@ pub fn run(topic: CheatsheetTopic, color: ColorConfig, out: &mut dyn Write) -> i
             out,
             p,
             "wasm32 / 64",
-            "stack opcodes",
-            "i32.const 1; i32.add; return",
+            "WAT stack/memarg/SIMD",
+            "i32.const 1; i32.load offset=8 align=4; return",
         )?;
         isa_row(
             out,
@@ -300,8 +312,20 @@ pub fn run(topic: CheatsheetTopic, color: ColorConfig, out: &mut dyn Write) -> i
         example(
             out,
             p,
+            "bsed asm --classes --arch arm64",
+            "List operand classes and examples for $name:class captures (or inspect a template)",
+        )?;
+        example(
+            out,
+            p,
             "bsed disasm --section .text --arch x86_64 -n 16 /bin/ls",
-            "Disassemble a specific architecture slice of a universal Mach-O or ELF/PE",
+            "Disassemble a section with inline <symbol>: labels & ; <target> annotations",
+        )?;
+        example(
+            out,
+            p,
+            "bsed disasm --symbol main app",
+            "Disassemble a single named function (or use --vma 0x... for any virtual address)",
         )?;
         example(
             out,
@@ -318,8 +342,14 @@ pub fn run(topic: CheatsheetTopic, color: ColorConfig, out: &mut dyn Write) -> i
         example(
             out,
             p,
-            "bsed patch app.bin --asm --find 'add x1, x1, #1' --replace 'add x1, x1, #2'",
-            "Preview an ARM64 instruction rewrite (safe dry-run)",
+            "bsed patch app.bin --asm --find 'add x1, x1, #1' --replace 'add x1, x1, #2' --disasm",
+            "Preview an ARM64 instruction rewrite with inline before/after disassembly",
+        )?;
+        example(
+            out,
+            p,
+            "bsed patch app --symbol check_auth --nop -o patched",
+            "Fill a symbol or --at/--vma/--find range with canonical architecture NOPs",
         )?;
         example(
             out,
@@ -396,8 +426,8 @@ pub fn run(topic: CheatsheetTopic, color: ColorConfig, out: &mut dyn Write) -> i
         example(
             out,
             p,
-            "bsed diff old.bin new.bin",
-            "Human-readable binary diff (add --stat for summary only)",
+            "bsed diff old.bin new.bin --section .text --disasm",
+            "Assembly-aware section diff (snaps mid-instruction byte hunks to full instructions)",
         )?;
         example(
             out,

@@ -49,41 +49,36 @@ pub(super) fn add_external(
     Ok(())
 }
 
-/// The values already bound to `names` where an assembly atom appears: a
-/// scalar capture (with an atom capture's operand class) local to `prefix`,
-/// then one under the full name, then an integer binding.
-pub(super) fn assembly_values(
-    captures: &BTreeMap<String, EngineCapture>,
-    bindings: &BTreeMap<String, BindingValue>,
+/// Zero-allocation borrowed lookup of one assembly hole value from captures
+/// and integer bindings (the zero-alloc twin of [`assembly_values`]).
+pub(super) fn lookup_assembly_value<'a>(
+    captures: crate::CapturesRef<'a>,
+    bindings: &'a BTreeMap<String, BindingValue>,
     prefix: Option<&str>,
-    names: &[String],
-) -> BTreeMap<String, crate::assembly::HoleValue> {
+    name: &str,
+) -> Option<crate::assembly::HoleValueRef<'a>> {
     let capture_value = |key: &str| {
         let capture = captures.get(key)?;
-        Some(crate::assembly::HoleValue {
+        Some(crate::assembly::HoleValueRef {
             value: capture.scalar?,
-            class: capture.assembly_type.clone(),
+            class: capture.assembly_type,
             target: capture.target,
         })
     };
-    names
-        .iter()
-        .filter_map(|name| {
-            let local = prefix.and_then(|prefix| capture_value(&format!("{prefix}.{name}")));
-            let value =
-                local
-                    .or_else(|| capture_value(name))
-                    .or_else(|| match bindings.get(name) {
-                        Some(BindingValue::Int(value)) => Some(crate::assembly::HoleValue {
-                            value: *value,
-                            class: None,
-                            target: None,
-                        }),
-                        _ => None,
-                    })?;
-            Some((name.clone(), value))
+    let local = prefix.and_then(|prefix| {
+        let key = crate::SmallStr::<22>::from_pair(prefix, name);
+        capture_value(key.as_str())
+    });
+    local
+        .or_else(|| capture_value(name))
+        .or_else(|| match bindings.get(name) {
+            Some(BindingValue::Int(value)) => Some(crate::assembly::HoleValueRef {
+                value: *value,
+                class: None,
+                target: None,
+            }),
+            _ => None,
         })
-        .collect()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -393,14 +388,8 @@ pub(super) fn resolve_name(name: &str, context: &EvalContext<'_>) -> Result<Valu
     if context.captures.contains_key(name) {
         return Ok(Value::Capture(name.into()));
     }
-    let suffix = format!(".{name}");
-    let matches = context
-        .captures
-        .keys()
-        .filter(|candidate| candidate.ends_with(&suffix))
-        .collect::<Vec<_>>();
-    if let [capture] = matches.as_slice() {
-        return Ok(Value::Capture((**capture).clone()));
+    if let Some((capture, _)) = context.captures.unique_suffix(name) {
+        return Ok(Value::Capture(capture.to_owned()));
     }
     if let Some(value) = resolve_declared_constant(name, context)? {
         return Ok(value);
@@ -480,7 +469,7 @@ pub(super) fn binding_value(value: &BindingValue) -> Value {
         BindingValue::F64(value) => Value::F64(*value),
         BindingValue::Int(value) => Value::Int(*value),
         BindingValue::Bool(value) => Value::Bool(*value),
-        BindingValue::Bytes(value) => Value::Bytes(value.clone().into()),
+        BindingValue::Bytes(value) => Value::Bytes(crate::host_bytes::ByteValue::from_slice(value)),
         BindingValue::String(value) => Value::String(value.clone(), false),
         BindingValue::Path(value) => Value::Path(value.clone()),
         BindingValue::Arch(value) => Value::Arch(value.clone()),
@@ -656,10 +645,9 @@ pub(super) fn host_value(value: &HostValue) -> Result<Value, BsedError> {
             // Public embeddings can supply owned values directly. Validate
             // the complete payload before member access or scope substitution
             // can expose one apparently well-typed field from a malformed one.
-            let captures = BTreeMap::new();
             let bindings = BTreeMap::new();
             let context = EvalContext {
-                captures: &captures,
+                captures: crate::CapturesRef::Empty,
                 bindings: &bindings,
                 region_start: Default::default(),
                 target: None,
@@ -669,6 +657,7 @@ pub(super) fn host_value(value: &HostValue) -> Result<Value, BsedError> {
                 host_depth: 0,
                 host_locals: None,
                 host_type_arguments: None,
+                target_unavailable: None,
             };
             value_for_host_type(&value, value_type, &context)?;
             value
@@ -1015,18 +1004,13 @@ pub(super) fn target_unavailable() -> BsedError {
 
 pub(super) fn capture_value<'a>(
     name: &str,
-    captures: &'a BTreeMap<String, EngineCapture>,
-) -> Result<&'a EngineCapture, BsedError> {
+    captures: crate::CapturesRef<'a>,
+) -> Result<crate::CaptureView<'a>, BsedError> {
     if let Some(capture) = captures.get(name) {
         return Ok(capture);
     }
-    let suffix = format!(".{name}");
-    let mut matching = captures
-        .iter()
-        .filter_map(|(key, capture)| key.ends_with(&suffix).then_some(capture));
-    let first = matching.next();
-    match (first, matching.next()) {
-        (Some(capture), None) => Ok(capture),
-        _ => Err(BsedError::UnknownCapture(name.into())),
-    }
+    captures
+        .unique_suffix(name)
+        .map(|(_, capture)| capture)
+        .ok_or_else(|| BsedError::UnknownCapture(name.into()))
 }

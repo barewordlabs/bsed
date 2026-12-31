@@ -4,8 +4,8 @@ use super::{
     BTreeMap, BindingValue, Capture, CompiledExpressionPlan, CompiledGuardedExpressionPlan,
     Deserialize, Diagnostic, DiagnosticCode, Edit, Emission, EngineCapture, Error, MatchRecord,
     PatternLibrary, Rule, RuleSchema, ScalarKind, Serialize, SyntaxError, TargetFacts,
-    add_external, assembly, assembly_values, encode_scalar, evaluate, evaluate_compiled,
-    guarded_arms, match_rule_with_target_compiled, ordinary_emission, relocation, syntax,
+    add_external, assembly, encode_scalar, evaluate, evaluate_compiled_guard, guarded_arms,
+    match_rule_with_target_compiled, ordinary_emission, relocation, syntax,
 };
 
 #[derive(Debug, Error, Clone, Eq, PartialEq)]
@@ -38,14 +38,20 @@ pub enum BsedError {
     ZeroWidth(String),
     #[error("pattern `{pattern}` argument mismatch: {message}")]
     Argument { pattern: String, message: String },
-    #[error("no candidates matched cardinality {minimum}..{maximum:?}")]
+    #[error(
+        "no candidates matched cardinality {}",
+        crate::describe_cardinality(*minimum, *maximum)
+    )]
     MatchNone {
         minimum: u128,
         maximum: Option<u128>,
         /// Searched region and bounded closest partial attempts.
         evidence: Box<crate::MatchNoneEvidence>,
     },
-    #[error("candidate count {actual} is outside cardinality {minimum}..{maximum:?}")]
+    #[error(
+        "candidate count {actual} is outside cardinality {}",
+        crate::describe_cardinality(*minimum, *maximum)
+    )]
     CardinalityMismatch {
         minimum: u128,
         maximum: Option<u128>,
@@ -578,9 +584,9 @@ pub fn rewrite_guarded_rule_compiled(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn select_arm(
+pub(crate) fn select_arm<'a>(
     start: u64,
-    captures: &BTreeMap<String, EngineCapture>,
+    captures: impl Into<crate::CapturesRef<'a>>,
     bindings: &BTreeMap<String, BindingValue>,
     region_start: crate::expression_parser::RegionStart,
     target: Option<&TargetFacts>,
@@ -589,6 +595,7 @@ pub(crate) fn select_arm(
     guard_evaluations: &mut u64,
     limits: BsedLimits,
 ) -> Result<usize, GuardedRewriteError> {
+    let captures = captures.into();
     let mut selected = Vec::new();
     let mut fallback = None;
     for (index, guard) in expressions.guards.iter().enumerate() {
@@ -602,16 +609,15 @@ pub(crate) fn select_arm(
             "guard_evaluations",
             1,
         )?;
-        if evaluate_compiled(
+        if evaluate_compiled_guard(
             &guard.expression,
             captures,
             bindings,
             region_start,
             target,
             schema,
-        )?
-        .into_bool()?
-        {
+            "expected Bool",
+        )? {
             selected.push(index);
         }
     }
@@ -985,9 +991,9 @@ pub(crate) fn materialize_matches(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit(
+pub(super) fn emit_into<'a>(
     emissions: &[Emission],
-    captures: &BTreeMap<String, EngineCapture>,
+    captures: impl Into<crate::CapturesRef<'a>>,
     bindings: &BTreeMap<String, BindingValue>,
     region_start: crate::expression_parser::RegionStart,
     // Absolute output offset where this replacement starts.
@@ -995,13 +1001,15 @@ pub(super) fn emit(
     target: Option<&TargetFacts>,
     schema: Option<&RuleSchema>,
     expressions: &CompiledExpressionPlan,
-) -> Result<Vec<u8>, BsedError> {
-    let mut output = Vec::new();
+    output: &mut Vec<u8>,
+) -> Result<(), BsedError> {
+    let captures = captures.into();
+    let start_len = output.len();
     for emission in emissions {
         match emission {
             Emission::Capture(name) => {
                 if let Some(capture) = captures.get(name.strip_suffix(".bytes").unwrap_or(name)) {
-                    output.extend_from_slice(&capture.bytes);
+                    output.extend_from_slice(capture.bytes);
                 } else if let Some(BindingValue::Bytes(bytes)) = bindings.get(name) {
                     output.extend_from_slice(bytes);
                 } else {
@@ -1016,20 +1024,18 @@ pub(super) fn emit(
                 let program = program
                     .as_ref()
                     .ok_or_else(|| BsedError::Evaluation("unresolved assembly emission".into()))?;
-                let selected = crate::assembly::emit_program(
+                crate::assembly::emit_program_first_into(
                     program,
-                    &assembly_values(captures, bindings, None, program.hole_names()),
+                    |name| {
+                        crate::value_model::lookup_assembly_value(captures, bindings, None, name)
+                    },
                     Some(
-                        at.checked_add(output.len() as u64)
+                        at.checked_add((output.len() - start_len) as u64)
                             .ok_or(BsedError::Range)?,
                     ),
+                    output,
                 )
                 .map_err(|error| BsedError::Evaluation(error.to_string()))?;
-                output.extend_from_slice(
-                    selected.first().ok_or_else(|| {
-                        BsedError::Evaluation("unresolved assembly emission".into())
-                    })?,
-                );
             }
             Emission::Scalar { expression, kind } => output.extend_from_slice(&encode_scalar(
                 evaluate(
@@ -1046,6 +1052,33 @@ pub(super) fn emit(
             )?),
         }
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit<'a>(
+    emissions: &[Emission],
+    captures: impl Into<crate::CapturesRef<'a>>,
+    bindings: &BTreeMap<String, BindingValue>,
+    region_start: crate::expression_parser::RegionStart,
+    // Absolute output offset where this replacement starts.
+    at: u64,
+    target: Option<&TargetFacts>,
+    schema: Option<&RuleSchema>,
+    expressions: &CompiledExpressionPlan,
+) -> Result<Vec<u8>, BsedError> {
+    let mut output = Vec::new();
+    emit_into(
+        emissions,
+        captures,
+        bindings,
+        region_start,
+        at,
+        target,
+        schema,
+        expressions,
+        &mut output,
+    )?;
     Ok(output)
 }
 

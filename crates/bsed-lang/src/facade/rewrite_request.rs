@@ -11,6 +11,212 @@ use super::{
 };
 
 impl BsedEngine {
+    /// Zero-allocation-per-match variant of [`Self::rewrite_guarded`] returning
+    /// only `(matched_count, output_bytes)` without materializing `Candidate` or
+    /// `GuardedRewriteEdit` vectors.
+    pub fn rewrite_guarded_bytes(
+        &self,
+        request: &GuardedRewriteRequest,
+    ) -> Result<(usize, Vec<u8>), GuardedRewriteError> {
+        self.owns(request.owner)?;
+        if request.rule.target_schema.is_some() != request.target.is_some() {
+            return Err(source_error(
+                "guarded rewrite target facts must be present exactly when the rule has a target schema",
+            )
+            .into());
+        }
+        if let (Some(schema), Some(target)) = (&request.rule.target_schema, &request.target) {
+            self.owns(target.owner)?;
+            if target.schema.identity != schema.identity {
+                return Err(source_error("guarded rewrite target schema identity mismatch").into());
+            }
+        }
+        let CompiledRulePlan::Guarded(expressions) = &request.rule.expressions else {
+            return Err(source_error("guarded rewrite requires a guarded compiled rule").into());
+        };
+        let arms = crate::guarded_arms(&request.rule.rule)?;
+        let guarded_arms_count = u64::try_from(arms.len()).unwrap_or(u64::MAX);
+        if guarded_arms_count > self.inner.limits.guarded_arms {
+            return Err(BsedError::ResourceLimit {
+                name: "guarded_arms",
+                configured: self.inner.limits.guarded_arms,
+                required: guarded_arms_count,
+            }
+            .into());
+        }
+        let input = request.region.snapshot.bytes();
+        let region_start = request.region.range.start as usize;
+        let region_end = request.region.range.end as usize;
+        let layout = &request.region.layout;
+        let region_origin = layout.region_start(region_start);
+        let limits = self.inner.limits;
+        let mut output = Vec::with_capacity(input.len());
+        let mut emit_buf = Vec::new();
+        let mut input_end: usize = 0;
+        let mut count: u64 = 0;
+        let mut prev_end: u64 = 0;
+        let mut prev_start: u64 = 0;
+        let mut emitted_bytes: u64 = 0;
+        let mut output_growth_bytes: u64 = 0;
+        let mut guard_evaluations: u64 = 0;
+        let mut deferred_err: Option<GuardedRewriteError> = None;
+
+        crate::scan_region_visit_with_target_compiled(
+            &request.rule.rule,
+            &request.rule.library,
+            input,
+            region_start,
+            region_end,
+            region_start,
+            None,
+            None,
+            &request.parameters,
+            limits,
+            request.target.as_ref(),
+            Some(&request.rule.schema),
+            &expressions.base,
+            layout,
+            None,
+            |boundary, cursor, captures| {
+                let start_u64 = boundary as u64;
+                let end_u64 = cursor as u64;
+                count += 1;
+                if deferred_err.is_some() {
+                    return Ok(true);
+                }
+                if count > 1 && prev_end > start_u64 {
+                    deferred_err = Some(
+                        BsedError::EditOverlap {
+                            first_start: prev_start,
+                            first_end: prev_end,
+                            second_start: start_u64,
+                            second_end: end_u64,
+                        }
+                        .into(),
+                    );
+                    return Ok(true);
+                }
+                let arm_index = match crate::guarded_rewriting::select_arm(
+                    start_u64,
+                    captures,
+                    &request.parameters,
+                    region_origin,
+                    request.target.as_ref(),
+                    Some(&request.rule.schema),
+                    expressions,
+                    &mut guard_evaluations,
+                    limits,
+                ) {
+                    Ok(idx) => idx,
+                    Err(err) => {
+                        deferred_err = Some(err);
+                        return Ok(true);
+                    }
+                };
+                if u64::try_from(arm_index).is_err() {
+                    deferred_err = Some(
+                        BsedError::ResourceLimit {
+                            name: "items",
+                            configured: limits.items,
+                            required: u64::MAX,
+                        }
+                        .into(),
+                    );
+                    return Ok(true);
+                }
+                output.extend_from_slice(&input[input_end..boundary]);
+                let output_start = output.len() as u64;
+                let arm = &arms[arm_index];
+                emit_buf.clear();
+                let at = match layout.origin.checked_add(output_start) {
+                    Some(v) => v,
+                    None => {
+                        deferred_err = Some(BsedError::Range.into());
+                        return Ok(true);
+                    }
+                };
+                if let Err(err) = crate::guarded_rewriting::emit_into(
+                    &arm.emission,
+                    captures,
+                    &request.parameters,
+                    region_origin,
+                    at,
+                    request.target.as_ref(),
+                    Some(&request.rule.schema),
+                    &expressions.arms[arm_index],
+                    &mut emit_buf,
+                ) {
+                    deferred_err = Some(err.into());
+                    return Ok(true);
+                }
+                let orig_len = cursor - boundary;
+                if matches!(request.width_policy, WidthPolicy::Preserve)
+                    && emit_buf.len() < orig_len
+                    && let Some(arch) = arm.emission.iter().find_map(|item| match item {
+                        crate::syntax::Emission::Assembly { architecture, .. } => {
+                            Some(architecture.as_str())
+                        }
+                        _ => None,
+                    })
+                {
+                    match crate::assembly::Architecture::parse(arch)
+                        .and_then(|a| crate::assembly::fill(a, orig_len - emit_buf.len()))
+                    {
+                        Ok(padding) => emit_buf.extend_from_slice(&padding),
+                        Err(err) => {
+                            deferred_err = Some(BsedError::Evaluation(err.to_string()).into());
+                            return Ok(true);
+                        }
+                    }
+                }
+                if let Err(err) = crate::add_external(
+                    &mut emitted_bytes,
+                    limits.emitted_bytes,
+                    "emitted_bytes",
+                    emit_buf.len() as u64,
+                ) {
+                    deferred_err = Some(err.into());
+                    return Ok(true);
+                }
+                if matches!(request.width_policy, WidthPolicy::Preserve)
+                    && emit_buf.len() != orig_len
+                {
+                    deferred_err = Some(
+                        BsedError::ReplacementSize {
+                            start: start_u64,
+                            expected: orig_len as u64,
+                            actual: emit_buf.len() as u64,
+                        }
+                        .into(),
+                    );
+                    return Ok(true);
+                }
+                if let Err(err) = crate::add_external(
+                    &mut output_growth_bytes,
+                    limits.output_growth_bytes,
+                    "output_growth_bytes",
+                    (emit_buf.len() as u64).saturating_sub(orig_len as u64),
+                ) {
+                    deferred_err = Some(err.into());
+                    return Ok(true);
+                }
+                output.extend_from_slice(&emit_buf);
+                input_end = cursor;
+                prev_start = start_u64;
+                prev_end = end_u64;
+                Ok(true)
+            },
+        )?;
+        if !request.expected.admits(count) {
+            return Err(self.rewrite_guarded(request).unwrap_err());
+        }
+        if let Some(err) = deferred_err {
+            return Err(err);
+        }
+        output.extend_from_slice(&input[input_end..]);
+        Ok((count as usize, output))
+    }
+
     /// Execute one compiled guarded rewrite against an immutable snapshot.
     pub fn rewrite_guarded(
         &self,
@@ -142,6 +348,7 @@ impl BsedEngine {
             None,
             &request.pattern.expressions,
             &request.region.layout,
+            Some(&request.budget),
         )?;
         let scanned_boundaries = execution.charge.scan_bytes;
         let mut candidates = build_candidates(&request.region, &execution.matches)?;
@@ -156,9 +363,253 @@ impl BsedEngine {
             scanned_boundaries,
         })
     }
+
+    /// Stream matches in `request` directly via borrowed zero-allocation
+    /// [`MatchVisit`] views without materializing `Candidate` vectors or
+    /// `BTreeMap` capture trees. Returning `Ok(false)` from `on_match` stops
+    /// scanning immediately.
+    pub fn visit_matches(
+        &self,
+        request: &MatchRequest,
+        mut on_match: impl FnMut(MatchVisit<'_>) -> Result<bool, BsedError>,
+    ) -> Result<u64, BsedError> {
+        self.owns(request.owner)?;
+        let region_start =
+            usize::try_from(request.region.range.start).map_err(|_| BsedError::Range)?;
+        let region_end = usize::try_from(request.region.range.end).map_err(|_| BsedError::Range)?;
+        let bytes = request.region.snapshot.bytes();
+        let region_file_start = request
+            .region
+            .layout
+            .region_origin
+            .unwrap_or(request.region.layout.origin + request.region.range.start);
+        let (charge, _) = crate::scan_region_visit_with_target_compiled(
+            &request.pattern.rule,
+            &request.pattern.library,
+            bytes,
+            region_start,
+            region_end,
+            region_start,
+            None,
+            None,
+            &request.parameters,
+            self.inner.limits,
+            None,
+            None,
+            &request.pattern.expressions,
+            &request.region.layout,
+            Some(&request.budget),
+            |boundary, cursor, captures| {
+                let visit = MatchVisit {
+                    region: &request.region,
+                    region_start,
+                    start: boundary - region_start,
+                    end: cursor - region_start,
+                    bytes: &bytes[boundary..cursor],
+                    captures,
+                    region_file_start,
+                };
+                on_match(visit)
+            },
+        )?;
+        Ok(charge.scan_bytes)
+    }
+
+    /// Capture-free streaming match visitor invoking `on_match(start..end)`
+    /// (relative to the region start). Avoids building capture maps when the
+    /// caller only needs matched byte spans (`search -c`, plain text, `--disasm`).
+    pub fn visit_match_spans(
+        &self,
+        request: &MatchRequest,
+        mut on_match: impl FnMut(std::ops::Range<usize>) -> Result<bool, BsedError>,
+    ) -> Result<u64, BsedError> {
+        self.owns(request.owner)?;
+        let region_start =
+            usize::try_from(request.region.range.start).map_err(|_| BsedError::Range)?;
+        let region_end = usize::try_from(request.region.range.end).map_err(|_| BsedError::Range)?;
+        let bytes = request.region.snapshot.bytes();
+        let (charge, _) = crate::scan_region_visit_spans_compiled(
+            &request.pattern.rule,
+            &request.pattern.library,
+            bytes,
+            region_start,
+            region_end,
+            region_start,
+            None,
+            None,
+            &request.parameters,
+            self.inner.limits,
+            None,
+            None,
+            &request.pattern.expressions,
+            &request.region.layout,
+            Some(&request.budget),
+            |boundary, cursor| on_match((boundary - region_start)..(cursor - region_start)),
+        )?;
+        Ok(charge.scan_bytes)
+    }
 }
 
 impl BsedEngine {
+    /// Zero-allocation-per-match variant of [`Self::rewrite`] returning only
+    /// `(matched_count, output_bytes)` without materializing `Candidate` or
+    /// `RewriteEdit` vectors.
+    pub fn rewrite_bytes(&self, request: &RewriteRequest) -> Result<(usize, Vec<u8>), BsedError> {
+        self.owns(request.owner)?;
+        if request.rule.target_schema.is_some() != request.target.is_some() {
+            return Err(source_error(
+                "rewrite target facts must be present exactly when the rule has a target schema",
+            ));
+        }
+        if let (Some(schema), Some(target)) = (&request.rule.target_schema, &request.target) {
+            self.owns(target.owner)?;
+            if target.schema.identity != schema.identity {
+                return Err(source_error("rewrite target schema identity mismatch"));
+            }
+        }
+        let CompiledRulePlan::Emission(expressions) = &request.rule.expressions else {
+            return Err(source_error(
+                "ordinary rewrite requires an ordinary emission compiled rule",
+            ));
+        };
+        let emission = crate::ordinary_emission(&request.rule.rule)?;
+        let input = request.region.snapshot.bytes();
+        let region_start = request.region.range.start as usize;
+        let region_end = request.region.range.end as usize;
+        let layout = &request.region.layout;
+        let region_origin = layout.region_start(region_start);
+        let limits = self.inner.limits;
+        let mut output = Vec::with_capacity(input.len());
+        let mut emit_buf = Vec::new();
+        let mut input_end: usize = 0;
+        let mut count: u64 = 0;
+        let mut prev_end: u64 = 0;
+        let mut prev_start: u64 = 0;
+        let mut emitted_bytes: u64 = 0;
+        let mut output_growth_bytes: u64 = 0;
+        let mut deferred_err: Option<BsedError> = None;
+
+        crate::scan_region_visit_with_target_compiled(
+            &request.rule.rule,
+            &request.rule.library,
+            input,
+            region_start,
+            region_end,
+            region_start,
+            None,
+            None,
+            &request.parameters,
+            limits,
+            request.target.as_ref(),
+            Some(&request.rule.schema),
+            expressions,
+            layout,
+            None,
+            |boundary, cursor, captures| {
+                let start_u64 = boundary as u64;
+                let end_u64 = cursor as u64;
+                count += 1;
+                if deferred_err.is_some() {
+                    return Ok(true);
+                }
+                if count > 1 && prev_end > start_u64 {
+                    deferred_err = Some(BsedError::EditOverlap {
+                        first_start: prev_start,
+                        first_end: prev_end,
+                        second_start: start_u64,
+                        second_end: end_u64,
+                    });
+                    return Ok(true);
+                }
+                output.extend_from_slice(&input[input_end..boundary]);
+                let output_start = output.len() as u64;
+                emit_buf.clear();
+                let at = match layout.origin.checked_add(output_start) {
+                    Some(v) => v,
+                    None => {
+                        deferred_err = Some(BsedError::Range);
+                        return Ok(true);
+                    }
+                };
+                if let Err(err) = crate::guarded_rewriting::emit_into(
+                    emission,
+                    captures,
+                    &request.parameters,
+                    region_origin,
+                    at,
+                    request.target.as_ref(),
+                    Some(&request.rule.schema),
+                    expressions,
+                    &mut emit_buf,
+                ) {
+                    deferred_err = Some(err);
+                    return Ok(true);
+                }
+                let orig_len = cursor - boundary;
+                if matches!(request.width_policy, WidthPolicy::Preserve)
+                    && emit_buf.len() < orig_len
+                    && let Some(arch) = emission.iter().find_map(|item| match item {
+                        crate::syntax::Emission::Assembly { architecture, .. } => {
+                            Some(architecture.as_str())
+                        }
+                        _ => None,
+                    })
+                {
+                    match crate::assembly::Architecture::parse(arch)
+                        .and_then(|a| crate::assembly::fill(a, orig_len - emit_buf.len()))
+                    {
+                        Ok(padding) => emit_buf.extend_from_slice(&padding),
+                        Err(err) => {
+                            deferred_err = Some(BsedError::Evaluation(err.to_string()));
+                            return Ok(true);
+                        }
+                    }
+                }
+                if let Err(err) = crate::add_external(
+                    &mut emitted_bytes,
+                    limits.emitted_bytes,
+                    "emitted_bytes",
+                    emit_buf.len() as u64,
+                ) {
+                    deferred_err = Some(err);
+                    return Ok(true);
+                }
+                if matches!(request.width_policy, WidthPolicy::Preserve)
+                    && emit_buf.len() != orig_len
+                {
+                    deferred_err = Some(BsedError::ReplacementSize {
+                        start: start_u64,
+                        expected: orig_len as u64,
+                        actual: emit_buf.len() as u64,
+                    });
+                    return Ok(true);
+                }
+                if let Err(err) = crate::add_external(
+                    &mut output_growth_bytes,
+                    limits.output_growth_bytes,
+                    "output_growth_bytes",
+                    (emit_buf.len() as u64).saturating_sub(orig_len as u64),
+                ) {
+                    deferred_err = Some(err);
+                    return Ok(true);
+                }
+                output.extend_from_slice(&emit_buf);
+                input_end = cursor;
+                prev_start = start_u64;
+                prev_end = end_u64;
+                Ok(true)
+            },
+        )?;
+        if !request.expected.admits(count) {
+            return Err(self.rewrite(request).unwrap_err());
+        }
+        if let Some(err) = deferred_err {
+            return Err(err);
+        }
+        output.extend_from_slice(&input[input_end..]);
+        Ok((count as usize, output))
+    }
+
     pub fn rewrite(&self, request: &RewriteRequest) -> Result<RewriteResult, BsedError> {
         self.owns(request.owner)?;
         if request.rule.target_schema.is_some() != request.target.is_some() {
@@ -322,6 +773,19 @@ impl ByteSnapshot {
         self.bytes.is_empty()
     }
 
+    /// Reclaim the underlying byte buffer if no other snapshot or region holds
+    /// a reference to it, allowing streaming callers to reuse allocations.
+    pub fn try_into_bytes(self) -> Result<Vec<u8>, Self> {
+        match Arc::try_unwrap(self.bytes) {
+            Ok(bytes) => Ok(bytes),
+            Err(bytes) => Err(Self {
+                owner: self.owner,
+                identity: self.identity,
+                bytes,
+            }),
+        }
+    }
+
     pub fn slice(&self, range: ByteRange) -> Result<ByteSlice, BsedError> {
         if range.start > range.end || range.end > self.len() {
             return Err(BsedError::Range);
@@ -386,6 +850,22 @@ pub struct ScanRegion {
     pub(super) layout: crate::pattern_library::ScanLayout,
 }
 impl ScanRegion {
+    /// Override the logical region origin (in original file coordinates) used
+    /// for region-relative `.pos`, `.end`, and `.target` coordinates when
+    /// streaming a larger logical region across bounded overlapping snapshots.
+    pub fn with_region_origin(mut self, region_origin: u64) -> Result<Self, BsedError> {
+        let window_start = self
+            .layout
+            .origin
+            .checked_add(self.range.start)
+            .ok_or(BsedError::Range)?;
+        if region_origin > window_start {
+            return Err(BsedError::Range);
+        }
+        self.layout.region_origin = Some(region_origin);
+        Ok(self)
+    }
+
     /// Restrict assembly matching to instruction boundaries decoded linearly from a known start.
     /// The anchor is an offset into this snapshot. A truncated final instruction is excluded.
     pub fn with_instruction_boundaries(
@@ -482,6 +962,58 @@ impl ScanRegion {
     }
 }
 
+#[derive(Debug, Default)]
+struct ScanBudgetInner {
+    cumulative_backtrack: std::sync::atomic::AtomicU64,
+    monotonic_scan_bytes: std::sync::atomic::AtomicU64,
+    scan_split_rem: std::sync::atomic::AtomicU64,
+}
+
+/// Shared cumulative backtracking and scan-amplification budget carried across
+/// paged (`match_page`) and chunked scans so periodic-match inputs cannot reset
+/// ReDoS limits.
+#[derive(Clone, Debug, Default)]
+pub struct ScanBudget(Arc<ScanBudgetInner>);
+
+impl ScanBudget {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn load(&self) -> u64 {
+        self.0
+            .cumulative_backtrack
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn store(&self, value: u64) {
+        self.0
+            .cumulative_backtrack
+            .store(value, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn load_scan_state(&self) -> (u64, u64) {
+        (
+            self.0
+                .monotonic_scan_bytes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            self.0
+                .scan_split_rem
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    pub(crate) fn store_scan_state(&self, monotonic_bytes: u64, split_rem: u64) {
+        self.0
+            .monotonic_scan_bytes
+            .store(monotonic_bytes, std::sync::atomic::Ordering::Relaxed);
+        self.0
+            .scan_split_rem
+            .store(split_rem, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct MatchRequest {
     pub(super) owner: u64,
@@ -489,6 +1021,7 @@ pub struct MatchRequest {
     pub(super) region: ScanRegion,
     pub(super) expected: Cardinality,
     pub(super) parameters: BTreeMap<String, BindingValue>,
+    pub(super) budget: ScanBudget,
 }
 impl CompiledPattern {
     /// Check supplied parameter values without requiring an input binary.
@@ -600,7 +1133,15 @@ impl MatchRequest {
             region,
             expected,
             parameters,
+            budget: ScanBudget::new(),
         })
+    }
+
+    /// Share a cumulative backtracking budget across multiple chunked requests.
+    #[must_use]
+    pub fn with_budget(mut self, budget: ScanBudget) -> Self {
+        self.budget = budget;
+        self
     }
 }
 
@@ -978,8 +1519,9 @@ pub struct Capture {
     pub(super) count: Option<u64>,
     pub(super) value: Option<i128>,
     pub(super) assembly_type: Option<String>,
-    pub(super) file_target: Option<u64>,
+    pub(super) file_target: Option<i128>,
     pub(super) file_origin: u64,
+    pub(super) region_file_start: u64,
     pub(super) coordinates: CandidateCoordinates,
     pub(super) fields: BTreeMap<String, Capture>,
 }
@@ -1015,9 +1557,18 @@ impl Capture {
     /// the same region coordinates as [`Capture::range`].
     #[must_use]
     pub const fn target(&self) -> Option<u64> {
-        let region_start = self.bytes.range.start - self.range.start;
-        match self.snapshot_target() {
-            Some(target) => target.checked_sub(region_start),
+        match self.signed_target() {
+            Some(target) if target >= 0 && target <= u64::MAX as i128 => Some(target as u64),
+            _ => None,
+        }
+    }
+
+    /// Signed region-relative target of a position-dependent assembly operand
+    /// (negative when reaching before the start of the scanned region).
+    #[must_use]
+    pub const fn signed_target(&self) -> Option<i128> {
+        match self.file_target {
+            Some(target) => Some(target - self.region_file_start as i128),
             None => None,
         }
     }
@@ -1027,7 +1578,14 @@ impl Capture {
     #[must_use]
     pub const fn snapshot_target(&self) -> Option<u64> {
         match self.file_target {
-            Some(target) => target.checked_sub(self.file_origin),
+            Some(target) => {
+                let rel = target - self.file_origin as i128;
+                if rel >= 0 && rel <= u64::MAX as i128 {
+                    Some(rel as u64)
+                } else {
+                    None
+                }
+            }
             None => None,
         }
     }
@@ -1035,6 +1593,17 @@ impl Capture {
     /// Absolute file target, including targets before a bounded snapshot.
     #[must_use]
     pub const fn file_target(&self) -> Option<u64> {
+        match self.file_target {
+            Some(target) if target >= 0 && target <= u64::MAX as i128 => Some(target as u64),
+            _ => None,
+        }
+    }
+
+    /// Signed absolute file target of a position-dependent assembly operand,
+    /// preserving negative targets when a backward displacement reaches before
+    /// file offset 0.
+    #[must_use]
+    pub const fn signed_file_target(&self) -> Option<i128> {
         self.file_target
     }
 
@@ -1062,6 +1631,153 @@ impl Capture {
     #[must_use]
     pub const fn fields(&self) -> &BTreeMap<String, Capture> {
         &self.fields
+    }
+}
+
+/// Zero-allocation borrowed view of one capture inside a [`MatchVisit`].
+#[derive(Clone, Copy, Debug)]
+pub struct CaptureVisit<'a> {
+    name: &'a str,
+    offset: usize,
+    bytes: &'a [u8],
+    scalar: Option<i128>,
+    count: Option<u64>,
+    assembly_type: Option<&'a str>,
+    file_target: Option<i128>,
+    region_file_start: u64,
+}
+
+impl<'a> CaptureVisit<'a> {
+    #[must_use]
+    pub const fn name(&self) -> &'a str {
+        self.name
+    }
+
+    #[must_use]
+    pub const fn range(&self) -> std::ops::Range<usize> {
+        self.offset..self.offset + self.bytes.len()
+    }
+
+    #[must_use]
+    pub const fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    #[must_use]
+    pub const fn value(&self) -> Option<i128> {
+        self.scalar
+    }
+
+    #[must_use]
+    pub const fn count(&self) -> Option<u64> {
+        self.count
+    }
+
+    #[must_use]
+    pub const fn assembly_type(&self) -> Option<&'a str> {
+        self.assembly_type
+    }
+
+    #[must_use]
+    pub const fn signed_file_target(&self) -> Option<i128> {
+        self.file_target
+    }
+
+    #[must_use]
+    pub const fn signed_target(&self) -> Option<i128> {
+        match self.file_target {
+            Some(target) => Some(target - self.region_file_start as i128),
+            None => None,
+        }
+    }
+
+    /// Format this capture's assembly spelling (`x1`, `.+0x8`) into `out`
+    /// without heap allocation. Returns `false` when not an assembly capture.
+    pub fn write_assembly_text(&self, out: &mut String) -> bool {
+        let (Some(value), Some(assembly_type)) = (self.scalar, self.assembly_type) else {
+            return false;
+        };
+        crate::assembly::write_capture_spelling(assembly_type, value, self.file_target, out)
+    }
+}
+
+/// Zero-allocation borrowed view of one match streamed by
+/// [`BsedEngine::visit_matches`].
+pub struct MatchVisit<'a> {
+    region: &'a ScanRegion,
+    region_start: usize,
+    start: usize,
+    end: usize,
+    bytes: &'a [u8],
+    captures: &'a crate::CaptureMap,
+    region_file_start: u64,
+}
+
+impl<'a> MatchVisit<'a> {
+    #[must_use]
+    pub const fn range(&self) -> std::ops::Range<usize> {
+        self.start..self.end
+    }
+
+    #[must_use]
+    pub const fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// Look up the region-relative byte span of a named (or dotted) capture
+    /// without allocating.
+    #[must_use]
+    pub fn capture_range(&self, path: &str) -> Option<std::ops::Range<usize>> {
+        let cap = self.captures.get(path)?;
+        let view = cap.view();
+        let start = usize::try_from(view.offset)
+            .ok()?
+            .checked_sub(self.region_start)?;
+        let end = start.checked_add(view.bytes.len())?;
+        Some(start..end)
+    }
+
+    #[must_use]
+    pub fn has_nested_captures(&self) -> bool {
+        self.captures.has_nested()
+    }
+
+    /// Visit captures in sorted key order without heap allocation.
+    pub fn for_each_capture(&self, mut f: impl FnMut(CaptureVisit<'_>)) {
+        let region_start = self.region_start;
+        let region_file_start = self.region_file_start;
+        self.captures.for_each_sorted(|name, view| {
+            let offset = usize::try_from(view.offset)
+                .ok()
+                .and_then(|o| o.checked_sub(region_start))
+                .unwrap_or(0);
+            f(CaptureVisit {
+                name,
+                offset,
+                bytes: view.bytes,
+                scalar: view.scalar,
+                count: view.count,
+                assembly_type: view.assembly_type,
+                file_target: view.target,
+                region_file_start,
+            });
+        });
+    }
+
+    /// Materialize the nested [`Capture`] tree (only needed when callers want
+    /// structured nested capture fields for dotted keys).
+    pub fn materialize_captures(&self) -> Result<BTreeMap<String, Capture>, BsedError> {
+        let engine_map = self.captures.clone().into_engine_map();
+        engine_map
+            .iter()
+            .filter(|(name, _)| !name.contains('.'))
+            .map(|(name, capture)| {
+                Ok((
+                    name.clone(),
+                    build_capture(self.region, name, capture, &engine_map)?,
+                ))
+            })
+            .collect()
     }
 }
 
@@ -1298,6 +2014,10 @@ pub(super) fn build_capture(
         assembly_type: capture.assembly_type.clone(),
         file_target: capture.target,
         file_origin: region.layout.origin,
+        region_file_start: region
+            .layout
+            .region_origin
+            .unwrap_or(region.layout.origin + region.range.start),
         coordinates: region
             .coordinates
             .as_ref()

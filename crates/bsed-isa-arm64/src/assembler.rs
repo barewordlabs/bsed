@@ -51,6 +51,7 @@
 //! | `shift` | A shift kind (LSL, LSR, ASR, ROR, MSL); the value indexes `OperandClass::symbols`. |
 //! | `enum` | Any other named option (barrier, prefetch, pattern, system operation, ...); the value indexes `OperandClass::symbols`. |
 //! | `tilemask` | A ZA tile list as an 8-bit mask of ZA0.D-ZA7.D. |
+#![cfg_attr(rustfmt, rustfmt::skip)]
 
 use super::*;
 use std::fmt;
@@ -220,7 +221,38 @@ impl OperandClass {
     }
 
     /// The class named `name` (case-insensitive).
+    #[inline]
     pub fn from_name(name: &str) -> Option<Self> {
+        // Fast exact-lowercase match for canonical internal callers (`bsed-isa`/`bsed-lang`).
+        match name {
+            "gpr32" => return Some(OperandClass::Gpr32),
+            "gpr32sp" => return Some(OperandClass::Gpr32Sp),
+            "gpr64" => return Some(OperandClass::Gpr64),
+            "gpr64sp" => return Some(OperandClass::Gpr64Sp),
+            "simdb" => return Some(OperandClass::SimdB),
+            "simdh" => return Some(OperandClass::SimdH),
+            "simds" => return Some(OperandClass::SimdS),
+            "simdd" => return Some(OperandClass::SimdD),
+            "simdq" => return Some(OperandClass::SimdQ),
+            "simdvec" => return Some(OperandClass::SimdVec),
+            "svez" => return Some(OperandClass::SveZ),
+            "svep" => return Some(OperandClass::SveP),
+            "svepn" => return Some(OperandClass::SvePn),
+            "smetile" => return Some(OperandClass::SmeTile),
+            "imm" => return Some(OperandClass::Imm),
+            "imm_hex" => return Some(OperandClass::ImmHex),
+            "label" => return Some(OperandClass::Label),
+            "fpimm" => return Some(OperandClass::FpImm),
+            "sysreg" => return Some(OperandClass::SysReg),
+            "creg" => return Some(OperandClass::CReg),
+            "cond" => return Some(OperandClass::Cond),
+            "arrangement" => return Some(OperandClass::Arrangement),
+            "extend" => return Some(OperandClass::Extend),
+            "shift" => return Some(OperandClass::Shift),
+            "enum" => return Some(OperandClass::Enum),
+            "tilemask" => return Some(OperandClass::TileMask),
+            _ => {}
+        }
         Self::ALL.iter().copied().find(|class| class.name().eq_ignore_ascii_case(name))
     }
 
@@ -245,6 +277,22 @@ impl OperandClass {
         let b = &input.b;
         let (value, end) = parse_class_value(self, b, skip_hash(b, 0).0)?;
         (end == b.len()).then_some(value)
+    }
+
+    /// Zero-allocation check whether `self.format_value(value).is_some()`.
+    pub fn is_valid_value(self, value: i128) -> bool {
+        use OperandClass as C;
+        if let Some((_, max)) = register_bank(self) {
+            return (0..=max).contains(&value);
+        }
+        match self {
+            C::Imm | C::ImmHex | C::Label => true,
+            C::FpImm => (0..=u64::MAX as i128).contains(&value),
+            C::SysReg => (0..1 << 16).contains(&value),
+            C::CReg => (0..16).contains(&value),
+            C::TileMask => (0..256).contains(&value),
+            _ => usize::try_from(value).ok().is_some_and(|index| index < self.symbols().len()),
+        }
     }
 
     /// Spell a value of this class as the formatter does. `None` when the
@@ -584,6 +632,22 @@ fn position_of(op: &OperandDef, class: OperandClass) -> Position {
     }
 }
 
+/// Whether an explicit hole restriction `restrict` can match an operand slot
+/// of class `slot`. `$r:gpr64` matches `gpr64sp` slots for `x0..x30` (excluding
+/// `sp`), and `$r:gpr32` matches `gpr32sp` slots for `w0..w30` (excluding `wsp`).
+fn compatible_hole_class(restrict: OperandClass, slot: OperandClass) -> bool {
+    restrict == slot
+        || matches!(
+            (restrict, slot),
+            (OperandClass::Gpr64, OperandClass::Gpr64Sp)
+                | (OperandClass::Gpr32, OperandClass::Gpr32Sp)
+        )
+}
+
+fn compatible_hole_value(restrict: OperandClass, slot: OperandClass, value: i128) -> bool {
+    restrict == slot || (compatible_hole_class(restrict, slot) && (0..=30).contains(&value))
+}
+
 /// The register bank prefix and largest register number of a register class.
 fn register_bank(class: OperandClass) -> Option<(&'static str, i128)> {
     use OperandClass as C;
@@ -780,6 +844,229 @@ impl Hole {
     pub fn domains(&self) -> &[ClassDomain] { &self.domains }
 }
 
+/// One precompiled simple contiguous register-bitfield hole slot inside a
+/// [`FastCand`].
+#[derive(Clone, Copy)]
+struct FastSlot {
+    hole: u8,
+    shift: u8,
+    width_mask: u32,
+    match_lo: u32,
+    match_hi: u32,
+    raw_lo: u32,
+    raw_hi: u32,
+    slot_class: OperandClass,
+    match_class: OperandClass,
+}
+
+/// Precompiled constant-time matcher/encoder for a [`Cand`] whose 32 bits are
+/// completely partitioned into fixed `(base_mask, base_value)` bits plus
+/// disjoint simple register-bitfield [`FastSlot`]s.
+#[derive(Clone)]
+struct FastCand {
+    base_mask: u32,
+    base_value: u32,
+    form: &'static Form,
+    simple_form: bool,
+    slots: [FastSlot; 8],
+    slot_count: u8,
+}
+
+const EMPTY_FAST_SLOT: FastSlot = FastSlot {
+    hole: 0,
+    shift: 0,
+    width_mask: 0,
+    match_lo: 0,
+    match_hi: 0,
+    raw_lo: 0,
+    raw_hi: 0,
+    slot_class: OperandClass::Gpr64,
+    match_class: OperandClass::Gpr64,
+};
+
+fn operand_bits_mask(op: &OperandDef) -> Option<u32> {
+    let mut mask = 0u32;
+    for part in op.parts {
+        if part.is_lit {
+            continue;
+        }
+        if part.start < 0 || part.end < part.start || part.end >= 32 {
+            return None;
+        }
+        let w = (part.end - part.start + 1) as u8;
+        mask |= low_mask(w) << (part.start as u8);
+    }
+    Some(mask)
+}
+
+fn try_build_fast_cand(
+    cand: &Cand,
+    filters: &[(u32, u32)],
+    restrict: &[Option<OperandClass>],
+    hole_count: usize,
+) -> Option<FastCand> {
+    if hole_count > 8 || filters.len() != 1 {
+        return None;
+    }
+    let (base_mask, base_value) = filters[0];
+    let form = cand.form;
+    if form.mask == 0 {
+        return None;
+    }
+    if (form.mask & base_mask) != form.mask
+        || (form.constraint_mask & base_mask) != form.constraint_mask
+        || (base_value & form.mask) != (form.value & form.mask)
+        || (base_value & form.constraint_mask) != (form.constraint_value & form.constraint_mask)
+    {
+        return None;
+    }
+    let simple_form = form.equalities.is_empty()
+        && form.inequalities.is_empty()
+        && form.one_hot.is_empty()
+        && form.forbidden.is_empty()
+        && form.any_of.is_empty()
+        && form.move_wide_guard.is_none()
+        && form.logical_guard.is_none()
+        && form.bitfield_guard.is_none()
+        && form.sve_mask.is_none();
+
+    let mut slots = [EMPTY_FAST_SLOT; 8];
+    let mut slot_count = 0usize;
+    let mut slot_bits = 0u32;
+
+    for check in &cand.checks {
+        match *check {
+            Check::When { mask, value } => {
+                if (mask & base_mask) != mask || (base_value & mask) != (value & mask) {
+                    return None;
+                }
+            }
+            Check::Raw { op, want } => {
+                let op_def = cand.info.op(op).op;
+                let om = operand_bits_mask(op_def)?;
+                if (om & base_mask) != om || raw_value(op_def, base_value) != want {
+                    return None;
+                }
+            }
+            Check::Want { op, val } => {
+                let op_info = cand.info.op(op);
+                let op_def = op_info.op;
+                if op_def.when_mask != 0
+                    && ((op_def.when_mask & base_mask) != op_def.when_mask
+                        || (base_value & op_def.when_mask) != (op_def.when_value & op_def.when_mask))
+                {
+                    return None;
+                }
+                let om = operand_bits_mask(op_def)?;
+                if (om & base_mask) != om {
+                    return None;
+                }
+                // Also verify cols mask for table/formula operands if any.
+                for col in op_def.cols {
+                    if !col.is_lit {
+                        if col.start < 0 || col.end < col.start || col.end >= 32 {
+                            return None;
+                        }
+                        let cm = low_mask((col.end - col.start + 1) as u8) << (col.start as u8);
+                        if (cm & base_mask) != cm {
+                            return None;
+                        }
+                    }
+                }
+                let dec = op_info.decode(base_value)?;
+                if !val.accepts(dec) {
+                    return None;
+                }
+            }
+            Check::Hole { op, hole, class } => {
+                if slot_count >= 8 || usize::from(hole) >= hole_count {
+                    return None;
+                }
+                let op_info = cand.info.op(op);
+                let op_def = op_info.op;
+                if !matches!(op_def.kind, Kind::Reg)
+                    || op_def.when_mask != 0
+                    || op_def.parts.len() != 1
+                    || op_def.parts[0].is_lit
+                    || !op_def.ranges.is_empty()
+                    || op_def.negate != 0
+                    || op_def.scale != 1
+                    || op_def.bias != 0
+                    || op_def.reg_multiple > 1
+                {
+                    return None;
+                }
+                let part = op_def.parts[0];
+                if part.start < 0 || part.end < part.start || part.end >= 32 {
+                    return None;
+                }
+                let shift = part.start as u8;
+                let width = (part.end - part.start + 1) as u8;
+                let width_mask = low_mask(width);
+                let bit_mask = width_mask << shift;
+                if (bit_mask & base_mask) != 0 || (bit_mask & slot_bits) != 0 {
+                    return None;
+                }
+                let slot_class = class.unwrap_or(op_info.class);
+                if position_of(op_def, slot_class) != Position::Fixed {
+                    return None;
+                }
+                let (_, bank_max) = register_bank(slot_class)?;
+                let mut raw_lo = 0i64;
+                let mut raw_hi = (width_mask as i64).min(bank_max as i64);
+                if op_def.has_reg_range {
+                    raw_lo = raw_lo.max(op_def.reg_lo);
+                    raw_hi = raw_hi.min(op_def.reg_hi);
+                }
+                if raw_lo < 0 || raw_lo > raw_hi {
+                    return None;
+                }
+                let (match_class, match_lo, match_hi) = match restrict[hole as usize] {
+                    Some(only) if only == slot_class => (only, raw_lo as u32, raw_hi as u32),
+                    Some(only) if compatible_hole_class(only, slot_class) => {
+                        let mhi = raw_hi.min(30);
+                        if raw_lo > mhi {
+                            return None;
+                        }
+                        (only, raw_lo as u32, mhi as u32)
+                    }
+                    Some(_) => return None,
+                    None => (slot_class, raw_lo as u32, raw_hi as u32),
+                };
+                slot_bits |= bit_mask;
+                slots[slot_count] = FastSlot {
+                    hole,
+                    shift,
+                    width_mask,
+                    match_lo,
+                    match_hi,
+                    raw_lo: raw_lo as u32,
+                    raw_hi: raw_hi as u32,
+                    slot_class,
+                    match_class,
+                };
+                slot_count += 1;
+            }
+            Check::AnySp { .. } | Check::Decodes { .. } | Check::FusedHole { .. } => {
+                return None;
+            }
+        }
+    }
+
+    if (base_mask | slot_bits) != u32::MAX {
+        return None;
+    }
+
+    Some(FastCand {
+        base_mask,
+        base_value: base_value & base_mask,
+        form,
+        simple_form,
+        slots,
+        slot_count: slot_count as u8,
+    })
+}
+
 /// One instruction's text with zero or more open operands, resolved to the
 /// candidate forms (canonical or alias) whose syntax it fits.
 #[derive(Clone)]
@@ -790,6 +1077,8 @@ pub struct Template {
     cands: Vec<Cand>,
     wildcard: bool,
     filters: Vec<(u32, u32)>,
+    fast_cands: Vec<FastCand>,
+    all_fast: bool,
 }
 
 /// Assemble one instruction: every encoding, preferred first.
@@ -819,11 +1108,15 @@ impl Template {
         let mut cands = Vec::new();
         let mut fail = Failure::default();
         let mut range: Option<AssembleError> = None;
+        let mut interp = Interp::default();
         for index in forms {
             let form = &FORMS[index];
             let info = form_info(index);
             let mut matcher = Matcher { form, input: &input, info, address, out: Vec::new(), fail: Failure::default() };
-            matcher.walk(vec![(&info.ast[..], 0)], 0, &mut Interp::default());
+            interp.checks.clear();
+            interp.present = 0;
+            interp.omitted = 0;
+            matcher.walk(SmallCont::single(&info.ast[..]), 0, &mut interp);
             let interps = std::mem::take(&mut matcher.out);
             fail.merge(&matcher.fail, form);
             for interp in interps {
@@ -852,11 +1145,17 @@ impl Template {
             .map(|spec| Hole { name: spec.name.clone(), restriction: spec.class, classes: Vec::new(), position: None, domains: Vec::new() }).collect();
         let mut seen: Vec<Option<Position>> = vec![None; holes.len()];
         let mut mixed = vec![false; holes.len()];
+        let restrict: Vec<Option<OperandClass>> = input.holes.iter().map(|spec| spec.class).collect();
         for cand in &cands {
             for check in &cand.checks {
-                let mut add = |hole: u8, class: OperandClass, position: Position| {
+                let mut add = |hole: u8, slot_class: OperandClass, position: Position| {
+                    let eff_class = match restrict[hole as usize] {
+                        Some(only) if compatible_hole_class(only, slot_class) => only,
+                        Some(_) => return,
+                        None => slot_class,
+                    };
                     let list = &mut holes[hole as usize].classes;
-                    if !list.contains(&class) { list.push(class); }
+                    if !list.contains(&eff_class) { list.push(eff_class); }
                     match seen[hole as usize] {
                         None => seen[hole as usize] = Some(position),
                         Some(old) => mixed[hole as usize] |= old != position,
@@ -874,7 +1173,6 @@ impl Template {
                 }
             }
         }
-        let restrict: Vec<Option<OperandClass>> = input.holes.iter().map(|spec| spec.class).collect();
         for (hole, only) in holes.iter_mut().zip(&restrict) {
             if let Some(only) = only { hole.classes.retain(|class| class == only); }
             hole.classes.sort();
@@ -884,12 +1182,34 @@ impl Template {
         }
         let per_cand: Vec<Vec<(u32, u32)>> = cands.iter().map(cand_filters).collect();
         for (index, hole) in holes.iter_mut().enumerate() {
-            hole.domains = hole_domains(&cands, &per_cand, index, input.holes.len() > 1);
+            hole.domains = hole_domains(&cands, &per_cand, index, input.holes.len() > 1, restrict[index]);
             let classes = &hole.classes;
             hole.domains.retain(|entry| classes.contains(&entry.class));
         }
         let filters = word_filters(&per_cand);
-        Ok(Template { text: text.to_string(), holes, restrict, cands, wildcard: input.has_wild, filters })
+        let mut fast_cands = Vec::new();
+        let mut all_fast = !cands.is_empty() && holes.len() <= 8;
+        if all_fast {
+            for (cand, cand_f) in cands.iter().zip(&per_cand) {
+                if let Some(fc) = try_build_fast_cand(cand, cand_f, &restrict, holes.len()) {
+                    fast_cands.push(fc);
+                } else {
+                    all_fast = false;
+                    fast_cands.clear();
+                    break;
+                }
+            }
+        }
+        Ok(Template {
+            text: text.to_string(),
+            holes,
+            restrict,
+            cands,
+            wildcard: input.has_wild,
+            filters,
+            fast_cands,
+            all_fast,
+        })
     }
 
     /// The open operands: distinct names in first-appearance order.
@@ -917,6 +1237,49 @@ impl Template {
     /// for [`Template::matches`] that decodes nothing and allocates nothing.
     pub fn could_match(&self, word: u32) -> bool { self.filters.iter().any(|&(mask, value)| word & mask == value) }
 
+    /// Most selective little-endian byte offset `(offset, allowed_bytes, 4)`
+    /// across [`Template::word_filters`], suitable for SIMD prefiltering.
+    pub fn start_byte_filter(&self) -> (usize, [u64; 4], usize) {
+        let byte_set = |wire_offset: usize| -> [u64; 4] {
+            let shift = wire_offset * 8;
+            let mut set = [0u64; 4];
+            for byte in 0..=255u32 {
+                if self.filters.iter().any(|&(mask, value)| {
+                    byte & ((mask >> shift) & 0xff) == ((value >> shift) & 0xff)
+                }) {
+                    set[byte as usize / 64] |= 1 << (byte % 64);
+                }
+            }
+            set
+        };
+        let rank = |set: [u64; 4]| -> (u32, bool, bool) {
+            let pop: u32 = set.iter().map(|w| w.count_ones()).sum();
+            if pop == 0 {
+                return (0, false, false);
+            }
+            if pop >= 256 {
+                return (u32::MAX, true, true);
+            }
+            let has_zero = (set[0] & 1) != 0;
+            let has_ff = (set[3] & (1u64 << 63)) != 0;
+            let score = pop + if has_zero { 64 } else { 0 } + if has_ff { 16 } else { 0 };
+            (score, has_zero, has_ff)
+        };
+        let mut best_off = 0usize;
+        let mut best_set = byte_set(0);
+        let mut best_rank = rank(best_set);
+        for off in 1..4 {
+            let set = byte_set(off);
+            let r = rank(set);
+            if r < best_rank || (r == best_rank && off > best_off) {
+                best_off = off;
+                best_set = set;
+                best_rank = r;
+            }
+        }
+        (best_off, best_set, 4)
+    }
+
     /// The encoding ids of the candidate forms, in table order.
     pub fn encodings(&self) -> Vec<&'static str> {
         let mut out: Vec<&'static str> = Vec::new();
@@ -924,11 +1287,101 @@ impl Template {
         out
     }
 
+    /// Zero-allocation capture-free check whether `word` is in the template's set.
+    #[inline]
+    pub fn matches_only(&self, word: u32) -> bool {
+        if self.all_fast {
+            'fast: for fc in &self.fast_cands {
+                if word & fc.base_mask != fc.base_value {
+                    continue;
+                }
+                if !fc.simple_form && !form_matches(fc.form, word) {
+                    continue;
+                }
+                let mut bound = 0u8;
+                let mut bound_vals = [0u32; 8];
+                let mut bound_classes = [OperandClass::Gpr64; 8];
+                for slot in &fc.slots[..fc.slot_count as usize] {
+                    let raw = (word >> slot.shift) & slot.width_mask;
+                    if raw < slot.match_lo || raw > slot.match_hi {
+                        continue 'fast;
+                    }
+                    let bit = 1u8 << slot.hole;
+                    if bound & bit != 0 {
+                        if bound_vals[slot.hole as usize] != raw
+                            || bound_classes[slot.hole as usize] != slot.match_class
+                        {
+                            continue 'fast;
+                        }
+                    } else {
+                        bound |= bit;
+                        bound_vals[slot.hole as usize] = raw;
+                        bound_classes[slot.hole as usize] = slot.match_class;
+                    }
+                }
+                return true;
+            }
+            return false;
+        }
+        thread_local! {
+            static ONLY_SCRATCH: std::cell::RefCell<Vec<OperandValue>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        ONLY_SCRATCH.with_borrow_mut(|scratch| self.matches(word, scratch))
+    }
+
+    /// Stack-buffer fast path for [`Template::matches`] when the template uses
+    /// precompiled `FastCand`s (`all_fast`) and has at most `out.len()` holes.
+    /// Returns `Some(Some(count))` on match, `Some(None)` on definitive non-match,
+    /// or `None` if the caller should fall back to [`Template::matches`].
+    #[inline]
+    pub fn matches_fast_slice(&self, word: u32, out: &mut [OperandValue; 8]) -> Option<Option<usize>> {
+        if !self.all_fast {
+            return None;
+        }
+        let count = self.holes.len();
+        'fast: for fc in &self.fast_cands {
+            if word & fc.base_mask != fc.base_value {
+                continue;
+            }
+            if !fc.simple_form && !form_matches(fc.form, word) {
+                continue;
+            }
+            let mut bound = 0u8;
+            for slot in &fc.slots[..fc.slot_count as usize] {
+                let raw = (word >> slot.shift) & slot.width_mask;
+                if raw < slot.match_lo || raw > slot.match_hi {
+                    continue 'fast;
+                }
+                let val = OperandValue::new(slot.match_class, i128::from(raw));
+                let bit = 1u8 << slot.hole;
+                if bound & bit != 0 {
+                    if out[slot.hole as usize] != val {
+                        continue 'fast;
+                    }
+                } else {
+                    bound |= bit;
+                    out[slot.hole as usize] = val;
+                }
+            }
+            return Some(Some(count));
+        }
+        Some(None)
+    }
+
     /// Whether `word` is in the template's set. Clears `values`; on a match,
     /// pushes one value per hole, in [`Template::holes`] order. Does not format
     /// or allocate beyond growing `values`.
     pub fn matches(&self, word: u32, values: &mut Vec<OperandValue>) -> bool {
         values.clear();
+        if self.all_fast {
+            let mut vals = [PLACEHOLDER; 8];
+            if let Some(Some(count)) = self.matches_fast_slice(word, &mut vals) {
+                values.extend_from_slice(&vals[..count]);
+                return true;
+            }
+            return false;
+        }
         let base = 0;
         let count = self.holes.len();
         'cand: for cand in &self.cands {
@@ -958,8 +1411,11 @@ impl Template {
                         (hole, OperandValue::new(class, dec.value))
                     }
                 };
-                let (hole, value) = value;
-                if let Some(only) = self.restrict[hole as usize] { if only != value.class { continue 'cand; } }
+                let (hole, mut value) = value;
+                if let Some(only) = self.restrict[hole as usize] {
+                    if !compatible_hole_value(only, value.class, value.value) { continue 'cand; }
+                    value.class = only;
+                }
                 let slot = &mut values[base + hole as usize];
                 if bound & (1 << hole) != 0 {
                     if *slot != value { continue 'cand; }
@@ -987,7 +1443,7 @@ impl Template {
             return Err(AssembleError::ValueCount { expected: self.holes.len(), found: values.len() });
         }
         for (hole, value) in self.holes.iter().zip(values) {
-            if value.class.format_value(value.value).is_none() {
+            if !value.class.is_valid_value(value.value) {
                 return Err(AssembleError::InvalidValue { name: hole.name.clone(), value: *value });
             }
             if !hole.classes.contains(&value.class) {
@@ -1023,6 +1479,87 @@ impl Template {
             });
         }
         Ok(out)
+    }
+
+    /// Zero-allocation encoder returning the single encoding whose 4-byte
+    /// little-endian representation is lexicographically smallest (matching
+    /// `sorted_forms(encode(values))[0]`).
+    pub fn encode_min_le(&self, values: &[OperandValue]) -> Result<u32, AssembleError> {
+        if self.wildcard { return Err(AssembleError::UnboundHole { name: "_".into() }); }
+        if values.len() < self.holes.len() {
+            return Err(AssembleError::UnboundHole { name: self.holes[values.len()].name.clone() });
+        }
+        if values.len() > self.holes.len() {
+            return Err(AssembleError::ValueCount { expected: self.holes.len(), found: values.len() });
+        }
+        for (hole, value) in self.holes.iter().zip(values) {
+            if !value.class.is_valid_value(value.value) {
+                return Err(AssembleError::InvalidValue { name: hole.name.clone(), value: *value });
+            }
+            if !hole.classes.contains(&value.class) {
+                return Err(AssembleError::HoleClassMismatch {
+                    name: hole.name.clone(), expected: hole.classes.clone(), found: value.class,
+                });
+            }
+        }
+        if self.all_fast {
+            let mut best: Option<u32> = None;
+            'fast: for fc in &self.fast_cands {
+                let mut word = fc.base_value;
+                for slot in &fc.slots[..fc.slot_count as usize] {
+                    let v = values[slot.hole as usize];
+                    if !compatible_hole_value(v.class, slot.slot_class, v.value) {
+                        continue 'fast;
+                    }
+                    if v.value < i128::from(slot.raw_lo) || v.value > i128::from(slot.raw_hi) {
+                        continue 'fast;
+                    }
+                    word |= ((v.value as u32) & slot.width_mask) << slot.shift;
+                }
+                if !fc.simple_form && !form_matches(fc.form, word) {
+                    continue;
+                }
+                if best.is_none_or(|cur| word.to_le_bytes() < cur.to_le_bytes()) {
+                    best = Some(word);
+                }
+            }
+            if let Some(word) = best {
+                return Ok(word);
+            }
+        }
+        thread_local! {
+            static ENCODE_SCRATCH: std::cell::RefCell<(Vec<Target>, Vec<(u32, u32)>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        }
+        ENCODE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let (targets, opts) = &mut *scratch;
+            let mut best: Option<u32> = None;
+            let mut range: Option<AssembleError> = None;
+            for cand in &self.cands {
+                if !cand.targets_into(values, targets) { continue; }
+                let mut found_any = false;
+                opts.clear();
+                solve_with(cand, targets, opts, &mut |word| {
+                    found_any = true;
+                    if best.is_none_or(|cur| word.to_le_bytes() < cur.to_le_bytes()) {
+                        best = Some(word);
+                    }
+                });
+                if !found_any && range.is_none() {
+                    range = cand.out_of_range(targets);
+                }
+            }
+            if let Some(word) = best {
+                return Ok(word);
+            }
+            if let Some(error) = range { return Err(error); }
+            let cand = &self.cands[0];
+            let mnemonic = lex(&self.text).map(|input| input.mnemonic()).unwrap_or_default();
+            Err(AssembleError::NoMatchingForm {
+                mnemonic, form: cand.form.encoding_id, operand: None, offset: 0, reason: Mismatch::Incompatible,
+            })
+        })
     }
 }
 
@@ -1066,7 +1603,14 @@ fn ident(byte: u8) -> bool { byte.is_ascii_alphanumeric() || byte == b'_' }
 
 fn lex(text: &str) -> Result<Input, AssembleError> {
     let src = text.as_bytes();
-    let mut input = Input { text: text.to_string(), b: Vec::with_capacity(src.len()), offsets: Vec::new(), holes: Vec::new(), has_wild: false, len: src.len() };
+    let mut input = Input {
+        text: text.to_string(),
+        b: Vec::with_capacity(src.len()),
+        offsets: Vec::with_capacity(src.len() + 1),
+        holes: Vec::new(),
+        has_wild: false,
+        len: src.len(),
+    };
     let mut space = false;
     let mut i = 0;
     let push = |input: &mut Input, byte: u8, at: usize, space: &mut bool| {
@@ -1394,6 +1938,7 @@ enum RowVal { Val(OperandClass, i128), Raw, Bad }
 struct OpInfo {
     op: &'static OperandDef,
     class: OperandClass,
+    classes_mask: u64,
     rows: Vec<RowVal>,
     /// For a bank-letter table printed before a register number: the
     /// register class each row selects.
@@ -1408,16 +1953,25 @@ fn regnum_op(op: &OperandDef) -> bool { matches!(op.kind, Kind::Num) && op.class
 impl OpInfo {
     fn new(op: &'static OperandDef) -> OpInfo {
         let class = base_class(op).unwrap_or(OperandClass::Enum);
-        let mut info = OpInfo { op, class, rows: Vec::new(), fused: Vec::new(), spellings: Vec::new(), literal: 0, regnum: regnum_op(op) };
+        let mut info = OpInfo { op, class, classes_mask: 0, rows: Vec::new(), fused: Vec::new(), spellings: Vec::new(), literal: 0, regnum: regnum_op(op) };
         if matches!(op.kind, Kind::Literal) {
             info.literal = symbol_index(class, &op.literal.to_ascii_lowercase()).unwrap_or(-1);
         }
         if matches!(op.kind, Kind::Table) {
+            let mut mask = 0u64;
             for row in op.rows {
                 let (value, spellings) = row_value(op, class, row.symbol);
+                match value {
+                    RowVal::Val(c, _) => mask |= 1u64 << (c as u8),
+                    RowVal::Raw => mask |= 1u64 << (OperandClass::Imm as u8),
+                    RowVal::Bad => {}
+                }
                 info.rows.push(value);
                 info.spellings.push(spellings);
             }
+            info.classes_mask = mask;
+        } else {
+            info.classes_mask = 1u64 << (info.static_class() as u8);
         }
         info
     }
@@ -1444,7 +1998,46 @@ impl OpInfo {
         out
     }
 
-    fn can_be(&self, class: OperandClass) -> bool { self.classes().contains(&class) }
+    #[inline]
+    fn can_be(&self, class: OperandClass) -> bool {
+        (self.classes_mask & (1u64 << (class as u8))) != 0
+    }
+
+    #[inline]
+    fn classes_compatible_with(&self, class: OperandClass) -> bool {
+        let mut mask = self.classes_mask;
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(&slot) = OperandClass::ALL.get(bit) {
+                if compatible_hole_class(class, slot) { return true; }
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn first_compatible_class(&self, value: OperandValue) -> Option<OperandClass> {
+        if !matches!(self.op.kind, Kind::Table) {
+            let slot = self.static_class();
+            return compatible_hole_value(value.class, slot, value.value).then_some(slot);
+        }
+        let mut seen = 0u64;
+        for row in &self.rows {
+            let slot = match row {
+                RowVal::Val(class, _) => *class,
+                RowVal::Raw => OperandClass::Imm,
+                RowVal::Bad => continue,
+            };
+            let bit = 1u64 << (slot as u8);
+            if seen & bit != 0 { continue; }
+            seen |= bit;
+            if compatible_hole_value(value.class, slot, value.value) {
+                return Some(slot);
+            }
+        }
+        None
+    }
 
     fn decode(&self, word: u32) -> Option<Dec> {
         let op = self.op;
@@ -1470,14 +2063,57 @@ impl OpInfo {
         };
         Some(Dec { class, value, width, position: position_of(op, class) })
     }
+}
 
+struct SmallVals {
+    items: [(Val, usize); 8],
+    len: usize,
+    extra: Vec<(Val, usize)>,
+}
+
+impl SmallVals {
+    #[inline]
+    fn new() -> Self {
+        const EMPTY: (Val, usize) = (Val { class: OperandClass::Imm, value: 0 }, 0);
+        Self { items: [EMPTY; 8], len: 0, extra: Vec::new() }
+    }
+    #[inline]
+    fn single(v: Val, end: usize) -> Self {
+        let mut s = Self::new();
+        s.items[0] = (v, end);
+        s.len = 1;
+        s
+    }
+    #[inline]
+    fn push(&mut self, item: (Val, usize)) {
+        if self.len < self.items.len() {
+            self.items[self.len] = item;
+            self.len += 1;
+        } else {
+            self.extra.push(item);
+        }
+    }
+    #[inline]
+    fn contains(&self, item: &(Val, usize)) -> bool {
+        self.items[..self.len].contains(item) || self.extra.contains(item)
+    }
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = (Val, usize)> + '_ {
+        self.items[..self.len].iter().copied().chain(self.extra.iter().copied())
+    }
+}
+
+impl OpInfo {
     /// Every value the text at `pos` spells for this operand.
-    fn parse(&self, b: &[u8], pos: usize, address: u64, hashed: bool) -> Vec<(Val, usize)> {
+    fn parse(&self, b: &[u8], pos: usize, address: u64, hashed: bool) -> SmallVals {
         let op = self.op;
-        let one = |class: OperandClass, found: Option<(i128, usize)>| -> Vec<(Val, usize)> {
-            found.map(|(value, end)| vec![(Val { class, value }, end)]).unwrap_or_default()
+        let one = |class: OperandClass, found: Option<(i128, usize)>| -> SmallVals {
+            match found {
+                Some((value, end)) => SmallVals::single(Val { class, value }, end),
+                None => SmallVals::new(),
+            }
         };
-        if pos > b.len() { return Vec::new(); }
+        if pos > b.len() { return SmallVals::new(); }
         match op.kind {
             Kind::Reg => one(self.class, parse_reg(self.class, b, pos)),
             Kind::Derived if register_bank(self.class).is_some() => one(self.class, parse_reg(self.class, b, pos)),
@@ -1490,7 +2126,7 @@ impl OpInfo {
                     return one(self.class, parse_label(b, pos, address, op.scale == 4096));
                 }
                 if self.class == OperandClass::CReg {
-                    let Some(at) = match_text(b, pos, b"c") else { return Vec::new() };
+                    let Some(at) = match_text(b, pos, b"c") else { return SmallVals::new() };
                     return one(self.class, parse_decimal(b, at));
                 }
                 if op.symbol.contains("|SP") {
@@ -1506,12 +2142,12 @@ impl OpInfo {
             Kind::TileMask => one(OperandClass::TileMask, parse_tile_mask(b, pos)),
             Kind::Literal => {
                 match match_text(b, pos, &norm(op.literal)) {
-                    Some(end) if !op.literal.is_empty() => vec![(Val { class: self.class, value: self.literal }, end)],
-                    _ => Vec::new(),
+                    Some(end) if !op.literal.is_empty() => SmallVals::single(Val { class: self.class, value: self.literal }, end),
+                    _ => SmallVals::new(),
                 }
             }
             Kind::Table => {
-                let mut out: Vec<(Val, usize)> = Vec::new();
+                let mut out = SmallVals::new();
                 let mut add = |val: Val, end: usize| { if !out.contains(&(val, end)) { out.push((val, end)); } };
                 let int = parse_int(b, pos);
                 let float = parse_float(b, pos);
@@ -1537,23 +2173,61 @@ impl OpInfo {
 /// The value of one table row and the spellings that select it.
 fn row_value(op: &'static OperandDef, class: OperandClass, symbol: &str) -> (RowVal, Vec<Vec<u8>>) {
     if numeric_placeholder(symbol) { return (RowVal::Raw, Vec::new()); }
-    let lower = symbol.trim().to_ascii_lowercase();
-    let (canonical, spellings) = match lower.as_str() {
-        "[absent]" => (String::new(), vec![Vec::new()]),
-        "[present]" => (op.symbol.to_ascii_lowercase(), vec![norm(op.symbol)]),
-        _ => {
-            let canonical = canonical_symbol(symbol);
-            if let Some((class, value)) = numeric_symbol(&canonical, op.class == "fpimm8") {
-                return (RowVal::Val(class, value), Vec::new());
+    let trimmed = symbol.trim();
+    if trimmed.eq_ignore_ascii_case("[absent]") {
+        return match symbol_index(class, "") {
+            Some(value) => (RowVal::Val(class, value), vec![Vec::new()]),
+            None => (RowVal::Bad, vec![Vec::new()]),
+        };
+    }
+    if trimmed.eq_ignore_ascii_case("[present]") {
+        let mut buf = [0u8; 64];
+        let lower_sym: &str = if op.symbol.len() <= buf.len() {
+            for (d, s) in buf.iter_mut().zip(op.symbol.bytes()) { *d = s.to_ascii_lowercase(); }
+            std::str::from_utf8(&buf[..op.symbol.len()]).unwrap_or("")
+        } else {
+            ""
+        };
+        let owned;
+        let key = if op.symbol.len() <= buf.len() {
+            lower_sym
+        } else {
+            owned = op.symbol.to_ascii_lowercase();
+            owned.as_str()
+        };
+        let spellings = vec![norm(op.symbol)];
+        return match symbol_index(class, key) {
+            Some(value) => (RowVal::Val(class, value), spellings),
+            None => (RowVal::Bad, spellings),
+        };
+    }
+    let canonical = canonical_symbol(symbol);
+    if let Some((class, value)) = numeric_symbol(&canonical, op.class == "fpimm8") {
+        return (RowVal::Val(class, value), Vec::new());
+    }
+    let mut stack_buf = [0u8; 64];
+    let mut owned_stripped = String::new();
+    let stripped: &str = if trimmed.len() <= stack_buf.len() {
+        let mut n = 0usize;
+        for b in trimmed.bytes() {
+            if b != b'(' && b != b')' {
+                stack_buf[n] = b.to_ascii_lowercase();
+                n += 1;
             }
-            let stripped: String = lower.chars().filter(|c| *c != '(' && *c != ')').collect();
-            let mut spellings: Vec<Vec<u8>> = stripped.split('|').map(|alt| norm(alt.trim())).collect();
-            if class == OperandClass::Cond {
-                match canonical.as_str() { "cs" => spellings.push(b"hs".to_vec()), "cc" => spellings.push(b"lo".to_vec()), _ => {} }
-            }
-            (canonical, spellings)
         }
+        std::str::from_utf8(&stack_buf[..n]).unwrap_or("")
+    } else {
+        for c in trimmed.chars() {
+            if c != '(' && c != ')' {
+                owned_stripped.push(c.to_ascii_lowercase());
+            }
+        }
+        owned_stripped.as_str()
     };
+    let mut spellings: Vec<Vec<u8>> = stripped.split('|').map(|alt| norm(alt.trim())).collect();
+    if class == OperandClass::Cond {
+        match canonical.as_str() { "cs" => spellings.push(b"hs".to_vec()), "cc" => spellings.push(b"lo".to_vec()), _ => {} }
+    }
     match symbol_index(class, &canonical) {
         Some(value) => (RowVal::Val(class, value), spellings),
         None => (RowVal::Bad, spellings),
@@ -1997,10 +2671,102 @@ struct Matcher<'a> {
     fail: Failure,
 }
 
-type Cont = Vec<(&'static [Node], usize)>;
+#[derive(Clone, Copy)]
+struct SmallCont {
+    items: [(&'static [Node], usize); 16],
+    len: usize,
+}
+
+impl SmallCont {
+    #[inline]
+    fn single(nodes: &'static [Node]) -> Self {
+        let mut s = Self { items: [(&[], 0); 16], len: 1 };
+        s.items[0] = (nodes, 0);
+        s
+    }
+    #[inline]
+    fn push(&mut self, item: (&'static [Node], usize)) {
+        debug_assert!(self.len < self.items.len());
+        if self.len < self.items.len() {
+            self.items[self.len] = item;
+            self.len += 1;
+        }
+    }
+    #[inline]
+    fn last_mut(&mut self) -> Option<&mut (&'static [Node], usize)> {
+        if self.len == 0 { None } else { Some(&mut self.items[self.len - 1]) }
+    }
+    #[inline]
+    fn pop(&mut self) {
+        if self.len > 0 { self.len -= 1; }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SmallChecks {
+    items: [Check; 2],
+    len: u8,
+}
+
+impl SmallChecks {
+    const DUMMY: Check = Check::When { mask: 0, value: 0 };
+    #[inline]
+    fn one(c: Check) -> Self { Self { items: [c, Self::DUMMY], len: 1 } }
+    #[inline]
+    fn two(a: Check, b: Check) -> Self { Self { items: [a, b], len: 2 } }
+    #[inline]
+    fn push(&mut self, c: Check) {
+        if (self.len as usize) < 2 {
+            self.items[self.len as usize] = c;
+            self.len += 1;
+        }
+    }
+    #[inline]
+    fn as_slice(&self) -> &[Check] { &self.items[..self.len as usize] }
+}
+
+struct SmallOpts {
+    items: [(SmallChecks, usize); 8],
+    len: usize,
+    extra: Vec<(SmallChecks, usize)>,
+}
+
+impl SmallOpts {
+    #[inline]
+    fn new() -> Self {
+        const EMPTY: (SmallChecks, usize) = (SmallChecks { items: [SmallChecks::DUMMY; 2], len: 0 }, 0);
+        Self { items: [EMPTY; 8], len: 0, extra: Vec::new() }
+    }
+    #[inline]
+    fn single(checks: SmallChecks, end: usize) -> Self {
+        let mut s = Self::new();
+        s.items[0] = (checks, end);
+        s.len = 1;
+        s
+    }
+    #[inline]
+    fn push(&mut self, checks: SmallChecks, end: usize) {
+        if self.len < self.items.len() {
+            self.items[self.len] = (checks, end);
+            self.len += 1;
+        } else {
+            self.extra.push((checks, end));
+        }
+    }
+    #[inline]
+    fn is_empty(&self) -> bool { self.len == 0 && self.extra.is_empty() }
+    #[inline]
+    fn contains(&self, item: &(SmallChecks, usize)) -> bool {
+        self.items[..self.len].contains(item) || self.extra.contains(item)
+    }
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = (SmallChecks, usize)> + '_ {
+        self.items[..self.len].iter().copied().chain(self.extra.iter().copied())
+    }
+}
 
 impl Matcher<'_> {
-    fn walk(&mut self, mut stack: Cont, pos: usize, it: &mut Interp) {
+    fn walk(&mut self, mut stack: SmallCont, pos: usize, it: &mut Interp) {
         let info: &'static FormInfo = self.info;
         let input: &Input = self.input;
         let node = loop {
@@ -2020,7 +2786,7 @@ impl Matcher<'_> {
             },
             Node::Group(group, body) => {
                 let bit = 1u32 << (*group & 31);
-                let mut inner = stack.clone();
+                let mut inner = stack;
                 inner.push((&body[..], 0));
                 it.present |= bit;
                 self.walk(inner, pos, it);
@@ -2030,41 +2796,41 @@ impl Matcher<'_> {
                 it.omitted &= !bit;
             }
             Node::Alt(alts) => for alt in alts {
-                let mut inner = stack.clone();
+                let mut inner = stack;
                 inner.push((&alt[..], 0));
                 self.walk(inner, pos, it);
             },
             Node::Op(part) => {
                 let options = self.op_options(*part, pos);
-                self.branch(stack, it, options, pos);
+                self.branch(stack, it, &options, pos);
             }
             Node::FusedLit { op, letter, class } => {
                 let (pos, hashed) = skip_hash(b, pos);
-                let mut options = Vec::new();
+                let mut options = SmallOpts::new();
                 if let Some(hole) = self.hole_at(pos) {
-                    if self.hole_allows(hole, |candidate| candidate == *class) {
-                        options.push((vec![Check::Hole { op: *op, hole, class: Some(*class) }], pos + 1));
+                    if self.hole_allows(hole, |candidate| compatible_hole_class(candidate, *class)) {
+                        options.push(SmallChecks::one(Check::Hole { op: *op, hole, class: Some(*class) }), pos + 1);
                     } else { self.fail.note(pos, Some(info.op(*op).op.symbol), Mismatch::HoleClass); }
                 } else if b.get(pos) == Some(letter) {
                     let info = info.op(*op);
-                    for (val, end) in info.parse(b, pos + 1, self.address, hashed) {
-                        options.push((vec![Check::Want { op: *op, val }], end));
+                    for (val, end) in info.parse(b, pos + 1, self.address, hashed).iter() {
+                        options.push(SmallChecks::one(Check::Want { op: *op, val }), end);
                     }
                     if options.is_empty() { self.fail.note(pos + 1, Some(info.op.symbol), Mismatch::InvalidRegister); }
                 } else {
                     let reason = if pos >= b.len() { Mismatch::MissingOperand } else { Mismatch::InvalidRegister };
                     self.fail.note(pos, Some(info.op(*op).op.symbol), reason);
                 }
-                self.branch(stack, it, options, pos);
+                self.branch(stack, it, &options, pos);
             }
             Node::FusedTable { table, num } => {
                 let (pos, _) = skip_hash(b, pos);
                 let table_info = info.op(*table);
                 let num_info = info.op(*num);
-                let mut options = Vec::new();
+                let mut options = SmallOpts::new();
                 if let Some(hole) = self.hole_at(pos) {
-                    if self.hole_allows(hole, |candidate| table_info.fused.contains(&Some(candidate))) {
-                        options.push((vec![Check::FusedHole { table: *table, num: *num, hole }], pos + 1));
+                    if self.hole_allows(hole, |candidate| table_info.fused.iter().flatten().any(|&slot| compatible_hole_class(candidate, slot))) {
+                        options.push(SmallChecks::one(Check::FusedHole { table: *table, num: *num, hole }), pos + 1);
                     } else { self.fail.note(pos, Some(num_info.op.symbol), Mismatch::HoleClass); }
                 } else {
                     // Zero-register and stack-pointer names select the bank row
@@ -2079,17 +2845,17 @@ impl Matcher<'_> {
                         };
                         for name in names {
                             if b[pos..].starts_with(name) {
-                                let checks = vec![
+                                let checks = SmallChecks::two(
                                     Check::Want { op: *table, val: Val { class: row_class, value: row_value } },
                                     Check::Want { op: *num, val: Val { class: OperandClass::Imm, value: 31 } },
-                                ];
-                                if !options.contains(&(checks.clone(), pos + name.len())) { options.push((checks, pos + name.len())); }
+                                );
+                                if !options.contains(&(checks, pos + name.len())) { options.push(checks, pos + name.len()); }
                             }
                         }
                     }
-                    for (table_val, mid) in table_info.parse(b, pos, self.address, false) {
-                        for (num_val, end) in num_info.parse(b, mid, self.address, false) {
-                            options.push((vec![Check::Want { op: *table, val: table_val }, Check::Want { op: *num, val: num_val }], end));
+                    for (table_val, mid) in table_info.parse(b, pos, self.address, false).iter() {
+                        for (num_val, end) in num_info.parse(b, mid, self.address, false).iter() {
+                            options.push(SmallChecks::two(Check::Want { op: *table, val: table_val }, Check::Want { op: *num, val: num_val }), end);
                         }
                     }
                     if options.is_empty() {
@@ -2097,16 +2863,16 @@ impl Matcher<'_> {
                         self.fail.note(pos, Some(num_info.op.symbol), reason);
                     }
                 }
-                self.branch(stack, it, options, pos);
+                self.branch(stack, it, &options, pos);
             }
         }
     }
 
-    fn branch(&mut self, stack: Cont, it: &mut Interp, options: Vec<(Vec<Check>, usize)>, pos: usize) {
-        for (checks, end) in options {
+    fn branch(&mut self, stack: SmallCont, it: &mut Interp, options: &SmallOpts, pos: usize) {
+        for (checks, end) in options.iter() {
             let start = it.checks.len();
-            for check in checks { it.checks.push((check, pos, end)); }
-            self.walk(stack.clone(), end, it);
+            for &check in checks.as_slice() { it.checks.push((check, pos, end)); }
+            self.walk(stack, end, it);
             it.checks.truncate(start);
         }
     }
@@ -2119,30 +2885,32 @@ impl Matcher<'_> {
         self.input.holes[hole as usize].class.is_none_or(accepts)
     }
 
-    fn op_options(&mut self, part: u16, pos: usize) -> Vec<(Vec<Check>, usize)> {
+    fn op_options(&mut self, part: u16, pos: usize) -> SmallOpts {
         let form_info: &'static FormInfo = self.info;
         let input: &Input = self.input;
         let info = form_info.op(part);
         let b = &input.b;
         let (pos, hashed) = skip_hash(b, pos);
         if let Some(hole) = self.hole_at(pos) {
-            if self.hole_allows(hole, |class| info.can_be(class)) {
-                return vec![(vec![Check::Hole { op: part, hole, class: None }], pos + 1)];
+            if self.hole_allows(hole, |class| info.can_be(class) || info.classes_compatible_with(class)) {
+                return SmallOpts::single(SmallChecks::one(Check::Hole { op: part, hole, class: None }), pos + 1);
             }
             self.fail.note(pos, Some(info.op.symbol), Mismatch::HoleClass);
-            return Vec::new();
+            return SmallOpts::new();
         }
-        if b.get(pos) == Some(&WILD) { return vec![(vec![Check::Decodes { op: part }], pos + 1)]; }
+        if b.get(pos) == Some(&WILD) { return SmallOpts::single(SmallChecks::one(Check::Decodes { op: part }), pos + 1); }
         // ARM permits LSL for the extended-register UXTW/UXTX only when Rd or
         // Rn is the stack pointer.
         let sp_only = info.op.symbol == "<extend>" && self.form.encoding_id.contains("addsub_ext") &&
             match_text(b, pos, b"lsl").is_some();
-        let options: Vec<(Vec<Check>, usize)> = info.parse(b, pos, self.address, hashed).into_iter()
-            .map(|(val, end)| {
-                let mut checks = vec![Check::Want { op: part, val }];
-                if sp_only { checks.extend(sp_check(self.form)); }
-                (checks, end)
-            }).collect();
+        let sp = if sp_only { sp_check(self.form) } else { None };
+        let parsed = info.parse(b, pos, self.address, hashed);
+        let mut options = SmallOpts::new();
+        for (val, end) in parsed.iter() {
+            let mut checks = SmallChecks::one(Check::Want { op: part, val });
+            if let Some(c) = sp { checks.push(c); }
+            options.push(checks, end);
+        }
         if options.is_empty() {
             let register = matches!(info.op.kind, Kind::Reg) || register_bank(info.class).is_some() || info.regnum;
             let reason = if pos >= b.len() { Mismatch::MissingOperand }
@@ -2182,24 +2950,38 @@ impl Cand {
 fn fold_shifted_immediate(form: &'static Form, info: &FormInfo, checks: &mut [Check]) {
     let known_mask = form.mask | form.constraint_mask;
     let known_value = form.value & form.mask | form.constraint_value & form.constraint_mask;
+    let mut opts_scratch: Vec<(u32, u32)> = Vec::new();
     for shift_index in 0..checks.len() {
         let Check::Raw { op: shift, .. } = checks[shift_index] else { continue };
         let shift_info = info.op(shift);
-        if !matches!(shift_info.op.kind, Kind::Table) { continue; }
-        let rows: Vec<Option<u32>> = shift_info.op.rows.iter().map(|row| {
-            let symbol = canonical_symbol(row.symbol);
-            symbol.strip_prefix("lsl #").and_then(|amount| amount.parse().ok())
-        }).collect();
-        if rows.iter().any(Option::is_none) { continue; }
+        if !matches!(shift_info.op.kind, Kind::Table) || shift_info.rows.len() > 16 { continue; }
+        let mut amounts = [0u32; 16];
+        let mut all_lsl = true;
+        for (idx, rv) in shift_info.rows.iter().enumerate() {
+            let RowVal::Val(class, sym_idx) = *rv else { all_lsl = false; break; };
+            let Some(sym) = usize::try_from(sym_idx).ok().and_then(|i| class.symbols().get(i)) else {
+                all_lsl = false;
+                break;
+            };
+            let Some(amt) = sym.strip_prefix("lsl #").and_then(|a| a.parse::<u32>().ok()) else {
+                all_lsl = false;
+                break;
+            };
+            amounts[idx] = amt;
+        }
+        if !all_lsl { continue; }
         let Some(imm_index) = checks.iter().position(|check| matches!(*check,
             Check::Want { op, val } if op + 1 < shift && val.class == OperandClass::Imm &&
                 matches!(info.op(op).op.kind, Kind::Num) &&
                 form.parts[op as usize + 1..shift as usize].iter().all(|part| part.operand.is_none()))) else { continue };
         let Check::Want { op: imm, val } = checks[imm_index] else { continue };
-        let fits = |val: Val| options_for(info, &Target::Val(imm, val), known_mask, known_value).is_ok_and(|o| !o.is_empty());
+        let mut fits = |val: Val| {
+            opts_scratch.clear();
+            options_for_into(info, &Target::Val(imm, val), known_mask, known_value, &mut opts_scratch).is_ok()
+                && !opts_scratch.is_empty()
+        };
         if fits(val) { continue; }
-        for (row, amount) in rows.iter().enumerate() {
-            let amount = amount.unwrap_or(0);
+        for (row, &amount) in amounts[..shift_info.rows.len()].iter().enumerate() {
             let RowVal::Val(class, value) = shift_info.rows[row] else { continue };
             let unit = 1i128 << amount;
             if amount == 0 || val.value % unit != 0 { continue; }
@@ -2214,10 +2996,18 @@ fn fold_shifted_immediate(form: &'static Form, info: &FormInfo, checks: &mut [Ch
 
 /// Rd or Rn is the stack pointer (for the extended-register LSL spelling).
 fn sp_check(form: &Form) -> Option<Check> {
-    let sp: Vec<u32> = form.parts.iter().filter_map(|part| part.operand)
-        .filter(|op| matches!(op.kind, Kind::Reg) && matches!(op.class, "gpr64sp" | "gpr32sp"))
-        .map(|op| parts_mask(op.parts)).collect();
-    Some(Check::AnySp { a: *sp.first()?, b: *sp.last()? })
+    let mut first = None;
+    let mut last = 0u32;
+    for part in form.parts {
+        if let Some(op) = part.operand {
+            if matches!(op.kind, Kind::Reg) && matches!(op.class, "gpr64sp" | "gpr32sp") {
+                let m = parts_mask(op.parts);
+                if first.is_none() { first = Some(m); }
+                last = m;
+            }
+        }
+    }
+    Some(Check::AnySp { a: first?, b: last })
 }
 
 /// The encoded value an omitted operand must hold (mirrors group_omitted).
@@ -2315,46 +3105,70 @@ fn build_cand(form: &'static Form, info: &'static FormInfo, interp: Interp, inpu
 enum Target { Val(u16, Val), Raw(u16, u64), Bits(u32, u32), AnySp(u32, u32) }
 
 impl Cand {
-    /// The encoding targets for these hole values, or None when a value's
-    /// class cannot fill this candidate.
-    fn targets(&self, values: &[OperandValue]) -> Option<Vec<Target>> {
-        let mut out = Vec::with_capacity(self.checks.len());
+    /// Fill `out` with the encoding targets for these hole values, returning
+    /// `false` when a value's class cannot fill this candidate.
+    fn targets_into(&self, values: &[OperandValue], out: &mut Vec<Target>) -> bool {
+        out.clear();
         for check in &self.checks {
             match *check {
                 Check::When { mask, value } => out.push(Target::Bits(mask, value)),
                 Check::Raw { op, want } => out.push(Target::Raw(op, want)),
                 Check::AnySp { a, b } => out.push(Target::AnySp(a, b)),
                 Check::Want { op, val } => out.push(Target::Val(op, val)),
-                Check::Decodes { .. } => return None,
+                Check::Decodes { .. } => return false,
                 Check::Hole { op, hole, class } => {
                     let value = values[hole as usize];
                     match class {
-                        Some(class) if class != value.class => return None,
+                        Some(slot) if !compatible_hole_value(value.class, slot, value.value) => return false,
                         Some(_) => out.push(Target::Val(op, Val { class: self.info.op(op).static_class(), value: value.value })),
                         None => {
-                            if !self.info.op(op).can_be(value.class) { return None; }
-                            out.push(Target::Val(op, Val { class: value.class, value: value.value }));
+                            let op_info = self.info.op(op);
+                            let target_class = if op_info.can_be(value.class) {
+                                value.class
+                            } else {
+                                let Some(slot) = op_info.first_compatible_class(value) else { return false };
+                                slot
+                            };
+                            out.push(Target::Val(op, Val { class: target_class, value: value.value }));
                         }
                     }
                 }
                 Check::FusedHole { table, num, hole } => {
                     let value = values[hole as usize];
                     let table_info = self.info.op(table);
-                    let row = table_info.fused.iter().position(|class| *class == Some(value.class))?;
-                    let RowVal::Val(class, symbol) = table_info.rows[row] else { return None };
+                    let Some(row) = table_info.fused.iter().position(|slot| slot.is_some_and(|s| compatible_hole_value(value.class, s, value.value))) else { return false };
+                    let RowVal::Val(class, symbol) = table_info.rows[row] else { return false };
                     out.push(Target::Val(table, Val { class, value: symbol }));
                     out.push(Target::Val(num, Val { class: OperandClass::Imm, value: value.value }));
                 }
             }
         }
         // Bits first, then operands that pin bits directly, then searches.
-        out.sort_by_key(|target| match target {
-            Target::Bits(..) => 0,
-            Target::Raw(..) => 1,
-            Target::Val(op, _) => 2 + priority(self.info.op(*op).op),
-            Target::AnySp(..) => 20,
-        });
-        Some(out)
+        // Insertion sort avoids any scratch allocation on small target lists.
+        for i in 1..out.len() {
+            let key_prio = |t: &Target| match t {
+                Target::Bits(..) => 0,
+                Target::Raw(..) => 1,
+                Target::Val(op, _) => 2 + priority(self.info.op(*op).op),
+                Target::AnySp(..) => 20,
+            };
+            let item = out[i];
+            let p = key_prio(&item);
+            let mut j = i;
+            while j > 0 && key_prio(&out[j - 1]) > p {
+                out[j] = out[j - 1];
+                j -= 1;
+            }
+            out[j] = item;
+        }
+        true
+    }
+
+    /// The encoding targets for these hole values, or None when a value's
+    /// class cannot fill this candidate.
+    fn targets(&self, values: &[OperandValue]) -> Option<Vec<Target>> {
+        let mut out = Vec::with_capacity(self.checks.len());
+        self.targets_into(values, &mut out).then_some(out)
     }
 
     fn out_of_range(&self, targets: &[Target]) -> Option<AssembleError> {
@@ -2398,22 +3212,54 @@ fn priority(op: &OperandDef) -> usize {
     }
 }
 
-fn form_buckets() -> &'static [Vec<u16>] {
-    static BUCKETS: OnceLock<Vec<Vec<u16>>> = OnceLock::new();
+struct FormBuckets {
+    offsets: [u32; 257],
+    items: Vec<u16>,
+}
+
+impl FormBuckets {
+    #[inline]
+    fn get(&self, top: usize) -> &[u16] {
+        &self.items[self.offsets[top] as usize..self.offsets[top + 1] as usize]
+    }
+}
+
+fn form_buckets() -> &'static FormBuckets {
+    static BUCKETS: OnceLock<FormBuckets> = OnceLock::new();
     BUCKETS.get_or_init(|| {
-        let mut buckets = vec![Vec::new(); 256];
+        let mut counts = [0u32; 256];
+        for form in FORMS.iter() {
+            if form.mask == 0 { continue; }
+            let (mask, value) = (form.mask >> 24, form.value >> 24);
+            for top in 0..256u32 {
+                if top & mask == value { counts[top as usize] += 1; }
+            }
+        }
+        let mut offsets = [0u32; 257];
+        for i in 0..256 {
+            offsets[i + 1] = offsets[i] + counts[i];
+        }
+        let mut items = vec![0u16; offsets[256] as usize];
+        let mut cursor = [0u32; 256];
+        cursor.copy_from_slice(&offsets[..256]);
         for (index, form) in FORMS.iter().enumerate() {
             if form.mask == 0 { continue; }
             let (mask, value) = (form.mask >> 24, form.value >> 24);
-            for top in 0..256u32 { if top & mask == value { buckets[top as usize].push(index as u16); } }
+            for top in 0..256u32 {
+                if top & mask == value {
+                    let pos = cursor[top as usize] as usize;
+                    items[pos] = index as u16;
+                    cursor[top as usize] += 1;
+                }
+            }
         }
-        buckets
+        FormBuckets { offsets, items }
     })
 }
 
 fn best_form(word: u32) -> Option<&'static Form> {
     let mut best: Option<&'static Form> = None;
-    for &index in &form_buckets()[(word >> 24) as usize] {
+    for &index in form_buckets().get((word >> 24) as usize) {
         let form = &FORMS[index as usize];
         if !form_matches(form, word) { continue; }
         if best.is_none_or(|old| better_form(form, old)) { best = Some(form); }
@@ -2451,16 +3297,25 @@ fn value_parts(op: &OperandDef) -> &'static [BitPart] { if op.parts.is_empty() {
 const MAX_SEARCH_BITS: u32 = 16;
 const MAX_FREE_BITS: u32 = 16;
 
-/// The (mask, value) assignments that give `target`, consistent with the
-/// known bits. Over-generation is harmless (every word is verified by
-/// decoding); `Err` means the operand is too wide to search.
-fn options_for(info: &FormInfo, target: &Target, known_mask: u32, known_value: u32) -> Result<Vec<(u32, u32)>, ()> {
-    let consistent = |(mask, value): &(u32, u32)| (value ^ known_value) & mask & known_mask == 0;
-    let mut out: Vec<(u32, u32)> = Vec::new();
+/// Push the `(mask, value)` assignments that give `target`, consistent with
+/// the known bits, into `out` (appended after `out.len()`). Over-generation is
+/// harmless (every word is verified by decoding); `Err` means the operand is
+/// too wide to search.
+fn options_for_into(info: &FormInfo, target: &Target, known_mask: u32, known_value: u32, out: &mut Vec<(u32, u32)>) -> Result<(), ()> {
+    let start = out.len();
+    let push_consistent = |out: &mut Vec<(u32, u32)>, pair: (u32, u32)| {
+        if (pair.1 ^ known_value) & pair.0 & known_mask == 0 && out[start..].last() != Some(&pair) {
+            out.push(pair);
+        }
+    };
     match *target {
-        Target::Bits(mask, value) => out.push((mask, value)),
-        Target::AnySp(..) => out.push((0, 0)),
-        Target::Raw(op, want) => out.extend(place(value_parts(info.op(op).op), want)),
+        Target::Bits(mask, value) => push_consistent(out, (mask, value)),
+        Target::AnySp(..) => push_consistent(out, (0, 0)),
+        Target::Raw(op, want) => {
+            if let Some(pair) = place(value_parts(info.op(op).op), want) {
+                push_consistent(out, pair);
+            }
+        }
         Target::Val(op, val) => {
             let op_info = info.op(op);
             let def = op_info.op;
@@ -2474,30 +3329,42 @@ fn options_for(info: &FormInfo, target: &Target, known_mask: u32, known_value: u
                         };
                         if !matches { continue; }
                         if *value == RowVal::Raw {
-                            if let Ok(raw) = u64::try_from(val.value) { out.extend(place(def.cols, raw)); }
+                            if let Ok(raw) = u64::try_from(val.value) {
+                                if let Some(pair) = place(def.cols, raw) {
+                                    push_consistent(out, pair);
+                                }
+                            }
                             continue;
                         }
-                        out.push(row_pattern(def, &def.rows[row]));
+                        push_consistent(out, row_pattern(def, &def.rows[row]));
                     }
                 }
                 Kind::Reg => {
-                    for raw in reg_raws(def, val.value) { out.extend(place(value_parts(def), raw)); }
+                    for raw in reg_raws(def, val.value).as_slice() {
+                        if let Some(pair) = place(value_parts(def), *raw) {
+                            push_consistent(out, pair);
+                        }
+                    }
                 }
                 Kind::Num => {
                     if def.has_num_constant {
-                        if val.value == def.num_constant as i128 { out.push((0, 0)); }
+                        if val.value == def.num_constant as i128 { push_consistent(out, (0, 0)); }
                     } else if let Some(raw) = num_raw(def, val.value) {
-                        out.extend(place(value_parts(def), raw));
+                        if let Some(pair) = place(value_parts(def), raw) {
+                            push_consistent(out, pair);
+                        }
                     }
                 }
                 Kind::SysReg => {
                     let v = val.value;
                     if (0..1 << 16).contains(&v) && v >> 14 >= 2 && def.parts.len() == 5 {
-                        out.extend(place(def.parts, ((v - (2 << 14)) as u64) & 0x7fff));
+                        if let Some(pair) = place(def.parts, ((v - (2 << 14)) as u64) & 0x7fff) {
+                            push_consistent(out, pair);
+                        }
                     }
                 }
-                Kind::Literal => if op_info.literal == val.value && val.class == op_info.class { out.push((0, 0)) },
-                Kind::Derived if def.parts.is_empty() => if dec_derived(def, 0) == val.value { out.push((0, 0)) },
+                Kind::Literal => if op_info.literal == val.value && val.class == op_info.class { push_consistent(out, (0, 0)) },
+                Kind::Derived if def.parts.is_empty() => if dec_derived(def, 0) == val.value { push_consistent(out, (0, 0)) },
                 Kind::MoveWideImm if def.parts.len() == 3 => {
                     for sf in 0..2u64 {
                         let size = if sf != 0 { 64 } else { 32 };
@@ -2514,25 +3381,28 @@ fn options_for(info: &FormInfo, target: &Target, known_mask: u32, known_value: u
                             for (part, raw) in parts {
                                 match place(std::slice::from_ref(&part), raw) { Some((m, v)) => { mask |= m; value |= v; } None => ok = false }
                             }
-                            if ok { out.push((mask, value)); }
+                            if ok { push_consistent(out, (mask, value)); }
                         }
                     }
                 }
-                _ => return search(op_info, val, known_mask, known_value),
+                _ => return search_into(op_info, val, known_mask, known_value, out),
             }
         }
     }
-    out.retain(consistent);
-    out.dedup();
+    Ok(())
+}
+
+fn options_for(info: &FormInfo, target: &Target, known_mask: u32, known_value: u32) -> Result<Vec<(u32, u32)>, ()> {
+    let mut out = Vec::new();
+    options_for_into(info, target, known_mask, known_value, &mut out)?;
     Ok(out)
 }
 
 /// Search the unknown bits an operand reads for the ones that decode to `val`.
-fn search(info: &OpInfo, val: Val, known_mask: u32, known_value: u32) -> Result<Vec<(u32, u32)>, ()> {
+fn search_into(info: &OpInfo, val: Val, known_mask: u32, known_value: u32, out: &mut Vec<(u32, u32)>) -> Result<(), ()> {
     let bits = op_bits(info.op);
     let unknown = bits & !known_mask;
     if unknown.count_ones() > MAX_SEARCH_BITS { return Err(()); }
-    let mut out = Vec::new();
     let mut subset = 0u32;
     loop {
         let word = known_value & known_mask | subset;
@@ -2540,7 +3410,7 @@ fn search(info: &OpInfo, val: Val, known_mask: u32, known_value: u32) -> Result<
         if subset == unknown { break; }
         subset = subset.wrapping_sub(unknown) & unknown;
     }
-    Ok(out)
+    Ok(())
 }
 
 fn row_pattern(op: &OperandDef, row: &Row) -> (u32, u32) {
@@ -2561,25 +3431,49 @@ fn row_pattern(op: &OperandDef, row: &Row) -> (u32, u32) {
     (mask, value)
 }
 
-fn reg_raws(op: &OperandDef, value: i128) -> Vec<u64> {
+struct SmallRaws {
+    items: [u64; 8],
+    len: usize,
+}
+
+impl SmallRaws {
+    #[inline]
+    fn new() -> Self { Self { items: [0; 8], len: 0 } }
+    #[inline]
+    fn push(&mut self, v: u64) {
+        if self.len < self.items.len() {
+            self.items[self.len] = v;
+            self.len += 1;
+        }
+    }
+    #[inline]
+    fn as_slice(&self) -> &[u64] { &self.items[..self.len] }
+}
+
+fn reg_raws(op: &OperandDef, value: i128) -> SmallRaws {
+    let mut out = SmallRaws::new();
     let value = value as i64;
     if value < 0 || op.has_reg_range && (value < op.reg_lo || value > op.reg_hi) ||
-        op.reg_multiple > 1 && value % op.reg_multiple != 0 { return Vec::new(); }
+        op.reg_multiple > 1 && value % op.reg_multiple != 0 { return out; }
     let scale = op.scale.max(1);
-    if value % scale != 0 { return Vec::new(); }
+    if value % scale != 0 { return out; }
     let n = value / scale;
-    let mut out = Vec::new();
-    if op.negate != 0 { out.push(op.negate - n); }
-    else if !op.ranges.is_empty() {
+    if op.negate != 0 {
+        let raw = op.negate - n;
+        if raw >= 0 { out.push(raw as u64); }
+    } else if !op.ranges.is_empty() {
         let mut encoded_lo = 0;
         for range in op.ranges {
             let count = range.hi - range.lo + 1;
             let raw = n - range.bias;
-            if raw >= encoded_lo && raw < encoded_lo + count { out.push(raw); }
+            if raw >= encoded_lo && raw < encoded_lo + count && raw >= 0 { out.push(raw as u64); }
             encoded_lo += count;
         }
-    } else { out.push(n - op.bias); }
-    out.into_iter().filter(|raw| *raw >= 0).map(|raw| raw as u64).collect()
+    } else {
+        let raw = n - op.bias;
+        if raw >= 0 { out.push(raw as u64); }
+    }
+    out
 }
 
 fn num_raw(op: &OperandDef, value: i128) -> Option<u64> {
@@ -2605,19 +3499,30 @@ fn num_raw(op: &OperandDef, value: i128) -> Option<u64> {
 }
 
 fn solve(cand: &Cand, targets: &[Target], out: &mut Vec<u32>) {
-    let form = cand.form;
-    search_targets(cand, targets, 0, form.mask, form.value & form.mask, out);
+    let mut opts = Vec::new();
+    solve_with(cand, targets, &mut opts, &mut |word| {
+        if !out.contains(&word) { out.push(word); }
+    });
 }
 
-fn search_targets(cand: &Cand, targets: &[Target], index: usize, mask: u32, value: u32, out: &mut Vec<u32>) {
-    if index == targets.len() { return leaf(cand, targets, mask, value, out); }
-    let options = match options_for(cand.info, &targets[index], mask, value) {
-        Ok(options) => options,
-        Err(()) => vec![(0, 0)],
-    };
-    for (option_mask, option_value) in options {
-        search_targets(cand, targets, index + 1, mask | option_mask, value & !option_mask | option_value, out);
+fn solve_with(cand: &Cand, targets: &[Target], opts: &mut Vec<(u32, u32)>, on_word: &mut impl FnMut(u32)) {
+    let form = cand.form;
+    search_targets_with(cand, targets, 0, form.mask, form.value & form.mask, opts, on_word);
+}
+
+fn search_targets_with(cand: &Cand, targets: &[Target], index: usize, mask: u32, value: u32, opts: &mut Vec<(u32, u32)>, on_word: &mut impl FnMut(u32)) {
+    if index == targets.len() { return leaf_with(cand, targets, mask, value, on_word); }
+    let start = opts.len();
+    if options_for_into(cand.info, &targets[index], mask, value, opts).is_err() {
+        opts.truncate(start);
+        opts.push((0, 0));
     }
+    let end = opts.len();
+    for i in start..end {
+        let (option_mask, option_value) = opts[i];
+        search_targets_with(cand, targets, index + 1, mask | option_mask, value & !option_mask | option_value, opts, on_word);
+    }
+    opts.truncate(start);
 }
 
 /// Extend a partially known word (`mask`, `value`) through the form's field
@@ -2647,7 +3552,7 @@ fn propagate_equalities(form: &Form, mut mask: u32, mut value: u32) -> Option<(u
     Some((mask, value))
 }
 
-fn leaf(cand: &Cand, targets: &[Target], mut mask: u32, mut value: u32, out: &mut Vec<u32>) {
+fn leaf_with(cand: &Cand, targets: &[Target], mut mask: u32, mut value: u32, on_word: &mut impl FnMut(u32)) {
     let form = cand.form;
     if (value ^ form.constraint_value) & mask & form.constraint_mask != 0 { return; }
     value = value & !form.constraint_mask | form.constraint_value & form.constraint_mask;
@@ -2660,7 +3565,7 @@ fn leaf(cand: &Cand, targets: &[Target], mut mask: u32, mut value: u32, out: &mu
     let mut subset = 0u32;
     loop {
         let word = value & mask | subset;
-        if form_matches(form, word) && verify(cand, targets, word) && !out.contains(&word) { out.push(word); }
+        if form_matches(form, word) && verify(cand, targets, word) { on_word(word); }
         if subset == free { break; }
         subset = subset.wrapping_sub(free) & free;
     }
@@ -2683,6 +3588,8 @@ fn cand_filters(cand: &Cand) -> Vec<(u32, u32)> {
     let mask = form.mask | form.constraint_mask;
     let value = form.value & form.mask | form.constraint_value & form.constraint_mask;
     let mut pairs = vec![(mask, value)];
+    let mut next: Vec<(u32, u32)> = Vec::new();
+    let mut opts: Vec<(u32, u32)> = Vec::new();
     for check in &cand.checks {
         let target = match *check {
             Check::When { mask, value } => Target::Bits(mask, value),
@@ -2690,11 +3597,12 @@ fn cand_filters(cand: &Cand) -> Vec<(u32, u32)> {
             Check::Want { op, val } => Target::Val(op, val),
             _ => continue,
         };
-        let mut next: Vec<(u32, u32)> = Vec::new();
+        next.clear();
         for &(mask, value) in &pairs {
-            match options_for(cand.info, &target, mask, value) {
-                Ok(options) => {
-                    for (option_mask, option_value) in options {
+            opts.clear();
+            match options_for_into(cand.info, &target, mask, value, &mut opts) {
+                Ok(()) => {
+                    for &(option_mask, option_value) in &opts {
                         next.push((mask | option_mask, value & !option_mask | option_value));
                     }
                 }
@@ -2702,16 +3610,24 @@ fn cand_filters(cand: &Cand) -> Vec<(u32, u32)> {
             }
             if next.len() > FILTER_PAIR_LIMIT { break; }
         }
-        if next.len() <= FILTER_PAIR_LIMIT { pairs = next; }
+        if next.len() <= FILTER_PAIR_LIMIT { std::mem::swap(&mut pairs, &mut next); }
     }
-    pairs.into_iter().filter_map(|(mask, value)| propagate_equalities(form, mask, value)).collect()
+    pairs.retain_mut(|pair| {
+        if let Some(updated) = propagate_equalities(form, pair.0, pair.1) {
+            *pair = updated;
+            true
+        } else {
+            false
+        }
+    });
+    pairs
 }
 
 /// The domains of hole `hole` over every candidate form. A candidate takes the
 /// value in the position the text puts the hole; when the template has other
 /// holes and the candidates differ, a value is only a bound (`exact` false), as
 /// whether it encodes then depends on how the other holes are bound.
-fn hole_domains(cands: &[Cand], per_cand: &[Vec<(u32, u32)>], hole: usize, others: bool) -> Vec<ClassDomain> {
+fn hole_domains(cands: &[Cand], per_cand: &[Vec<(u32, u32)>], hole: usize, others: bool, restrict: Option<OperandClass>) -> Vec<ClassDomain> {
     let mut lists: Vec<Vec<ClassDomain>> = Vec::new();
     for (cand, known) in cands.iter().zip(per_cand) {
         let mut local: Vec<ClassDomain> = Vec::new();
@@ -2719,6 +3635,19 @@ fn hole_domains(cands: &[Cand], per_cand: &[Vec<(u32, u32)>], hole: usize, other
         // An operand-dependent check (the stack pointer may only stand in
         // for Rd or Rn) makes a value valid only beside certain others.
         let tied = cand.checks.iter().any(|check| matches!(check, Check::AnySp { .. }));
+        let mut add_slot_domain = |slot_class: OperandClass, mut domain: Domain| {
+            let eff_class = match restrict {
+                Some(only) if only == slot_class => only,
+                Some(only) if compatible_hole_class(only, slot_class) => {
+                    domain.max = domain.max.min(30);
+                    if domain.min > domain.max { return; }
+                    only
+                }
+                Some(_) => return,
+                None => slot_class,
+            };
+            add_domain(&mut local, eff_class, domain);
+        };
         for check in &cand.checks {
             match *check {
                 Check::Hole { op, hole: slot, class } if slot as usize == hole => {
@@ -2728,14 +3657,14 @@ fn hole_domains(cands: &[Cand], per_cand: &[Vec<(u32, u32)>], hole: usize, other
                     for class in classes {
                         // A table selects rows by class; any other operand decodes to its own.
                         let want = if matches!(info.op.kind, Kind::Table) { Some(class) } else { None };
-                        for &pair in known { for domain in op_domains(cand.form, info, want, pair) { add_domain(&mut local, class, domain); } }
+                        for &pair in known { for domain in op_domains(cand.form, info, want, pair) { add_slot_domain(class, domain); } }
                     }
                 }
                 Check::FusedHole { table, num, hole: slot } if slot as usize == hole => {
                     uses += 1;
                     for class in cand.info.op(table).fused.iter().flatten() {
                         for &pair in known {
-                            for mut domain in op_domains(cand.form, cand.info.op(num), None, pair) { domain.exact = false; add_domain(&mut local, *class, domain); }
+                            for mut domain in op_domains(cand.form, cand.info.op(num), None, pair) { domain.exact = false; add_slot_domain(*class, domain); }
                         }
                     }
                 }
@@ -2839,11 +3768,38 @@ pub struct Described {
 pub fn describe(word: u32) -> Option<Described> {
     let mut forms: Vec<usize> = Vec::new();
     if let Some(best) = best_form(word) { forms.push(form_position(best)); }
-    for &index in &form_buckets()[(word >> 24) as usize] {
+    for &index in form_buckets().get((word >> 24) as usize) {
         let index = index as usize;
         if !forms.contains(&index) && form_matches(&FORMS[index], word) { forms.push(index); }
     }
     forms.into_iter().find_map(|index| describe_with(index, word))
+}
+
+/// Describe `word` at virtual address `address`, resolving PC-relative and
+/// page-relative operands into absolute hex targets while keeping operand spans
+/// aligned to the returned text.
+pub fn describe_at(word: u32, address: u64) -> Option<Described> {
+    let mut described = describe(word)?;
+    let mut delta: isize = 0;
+    for span in &mut described.operands {
+        let old_start = (span.start as isize + delta) as usize;
+        let old_end = (span.end as isize + delta) as usize;
+        span.start = old_start;
+        if span.position.is_position_dependent() {
+            if let Some(target) = span.position.target(address, span.value) {
+                if old_start <= old_end && old_end <= described.text.len() {
+                    let replacement = format!("{target:#x}");
+                    described.text.replace_range(old_start..old_end, &replacement);
+                    let new_end = old_start + replacement.len();
+                    delta += new_end as isize - old_end as isize;
+                    span.end = new_end;
+                    continue;
+                }
+            }
+        }
+        span.end = old_end;
+    }
+    Some(described)
 }
 
 fn form_position(form: &'static Form) -> usize {
@@ -2951,49 +3907,107 @@ fn render_nodes(nodes: &[Node], info: &FormInfo, word: u32, skipped: &[bool; 32]
 // Mnemonic index
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+struct LowerStr(&'static str);
+
+impl LowerStr {
+    #[inline]
+    fn cmp_str(self, lower: &str) -> std::cmp::Ordering {
+        self.0
+            .bytes()
+            .map(|b| b.to_ascii_lowercase())
+            .cmp(lower.bytes())
+    }
+}
+
+impl PartialEq for LowerStr {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(other.0)
+    }
+}
+
+impl Eq for LowerStr {}
+
+impl PartialOrd for LowerStr {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for LowerStr {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0
+            .bytes()
+            .map(|b| b.to_ascii_lowercase())
+            .cmp(other.0.bytes().map(|b| b.to_ascii_lowercase()))
+    }
+}
+
 /// Forms by the leading word of their mnemonic. `exact` forms need the input
 /// word to equal the key; the others continue the mnemonic with an operand
 /// (`ADDHN{2}`, `B.<cond>`) and match any input word the key prefixes.
-struct Index { keys: Vec<(String, u16, bool)>, names: Vec<String> }
+struct Index {
+    keys: Vec<(LowerStr, u16, bool)>,
+    names_buf: String,
+    names_ranges: Vec<(u32, u16)>,
+}
 
 fn index() -> &'static Index {
     static INDEX: OnceLock<Index> = OnceLock::new();
     INDEX.get_or_init(|| {
-        let mut keys: Vec<(String, u16, bool)> = Vec::new();
+        let mut keys: Vec<(LowerStr, u16, bool)> = Vec::with_capacity(FORMS.len());
         for (position, form) in FORMS.iter().enumerate() {
             let Some(first) = form.parts.first().filter(|part| part.operand.is_none()) else { continue };
-            let key: String = first.literal.chars().take_while(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect();
-            // Only a mnemonic whose literal ends at the key (`ADDHN` + `{2}`)
-            // continues into an operand; `B.<cond>` must still match `b` whole.
-            let exact = key.len() != first.literal.len() || form.parts.len() == 1;
-            if !key.is_empty() { keys.push((key, position as u16, exact)); }
+            let prefix_len = first.literal.bytes().take_while(u8::is_ascii_alphanumeric).count();
+            if prefix_len == 0 { continue; }
+            let exact = prefix_len != first.literal.len() || form.parts.len() == 1;
+            keys.push((LowerStr(&first.literal[..prefix_len]), position as u16, exact));
         }
-        keys.sort();
-        let mut names: Vec<String> = keys.iter().map(|(key, ..)| key.clone()).collect();
-        names.dedup();
-        Index { keys, names }
+        keys.sort_unstable();
+        let mut names_buf = String::with_capacity(keys.len() * 4);
+        let mut names_ranges: Vec<(u32, u16)> = Vec::with_capacity(1024);
+        let mut prev: Option<LowerStr> = None;
+        for &(key, ..) in &keys {
+            if prev == Some(key) {
+                continue;
+            }
+            prev = Some(key);
+            let start = names_buf.len() as u32;
+            for b in key.0.bytes() {
+                names_buf.push(b.to_ascii_lowercase() as char);
+            }
+            names_ranges.push((start, key.0.len() as u16));
+        }
+        Index { keys, names_buf, names_ranges }
     })
 }
 
 fn candidate_forms(input: &Input) -> Result<Vec<usize>, AssembleError> {
     let index = index();
-    let word: Vec<u8> = input.b.iter().copied().take_while(u8::is_ascii_alphanumeric).collect();
-    let mut forms = Vec::new();
+    let word_len = input.b.iter().take_while(|b| b.is_ascii_alphanumeric()).count();
+    let word = &input.b[..word_len];
+    let mut forms = Vec::with_capacity(32);
     for len in 1..=word.len() {
         let key = std::str::from_utf8(&word[..len]).unwrap_or("");
-        let start = index.keys.partition_point(|(k, ..)| k.as_str() < key);
-        for (k, form, exact) in &index.keys[start..] {
-            if k != key { break; }
-            if *exact && len != word.len() { continue; }
-            forms.push(*form as usize);
+        let start = index.keys.partition_point(|(k, ..)| k.cmp_str(key).is_lt());
+        for &(k, form, exact) in &index.keys[start..] {
+            if !k.cmp_str(key).is_eq() { break; }
+            if exact && len != word.len() { continue; }
+            forms.push(form as usize);
         }
     }
     forms.sort_unstable();
     forms.dedup();
     if forms.is_empty() {
-        let mnemonic = String::from_utf8_lossy(&word).into_owned();
-        let mut scored: Vec<(usize, &'static str)> = index.names.iter()
-            .map(|name| (edit_distance(&mnemonic, name), name.as_str())).collect();
+        let mnemonic = String::from_utf8_lossy(word).into_owned();
+        let mut scored: Vec<(usize, &'static str)> = index.names_ranges.iter()
+            .map(|&(s, l)| {
+                let name = &index.names_buf[s as usize..s as usize + l as usize];
+                (edit_distance(&mnemonic, name), name)
+            }).collect();
         scored.sort();
         let limit = (mnemonic.len() / 2).max(2);
         let nearest = scored.into_iter().filter(|(distance, _)| *distance <= limit).take(5).map(|(_, name)| name).collect();
@@ -3017,4 +4031,52 @@ fn edit_distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
+#[cfg(test)]
+mod fast_cand_tests {
+    use super::*;
+
+    #[test]
+    fn fast_cand_activates_and_matches_general_solver() {
+        for text in [
+            "add $r:gpr64, $r, #1",
+            "sub $r, $r, #1",
+            "sub $r:gpr64, $r, #1",
+            "add $d:gpr64, $s:gpr64, #16",
+            "ldr $t:gpr64, [$b:gpr64sp, #8]",
+        ] {
+            let fast = Template::parse(text).unwrap();
+            let mut slow = fast.clone();
+            slow.all_fast = false;
+            assert!(
+                fast.all_fast,
+                "expected FastCand to activate for `{text}` (cands={}, filters={:?})",
+                fast.cands.len(),
+                fast.filters
+            );
+            let mut fv = Vec::new();
+            let mut sv = Vec::new();
+            for reg in 0..=31i128 {
+                let class = fast.holes[0].classes[0];
+                let args: Vec<OperandValue> = fast
+                    .holes
+                    .iter()
+                    .map(|h| OperandValue::new(h.classes[0], reg.min(30)))
+                    .collect();
+                let fast_enc = fast.encode_min_le(&args);
+                let slow_enc = slow.encode_min_le(&args);
+                assert_eq!(fast_enc, slow_enc, "encode_min_le mismatch for `{text}` reg={reg} class={class:?}");
+                if let Ok(word) = fast_enc {
+                    assert!(fast.matches_only(word));
+                    assert_eq!(fast.matches(word, &mut fv), slow.matches(word, &mut sv));
+                    assert_eq!(fv, sv);
+                    // Also check flipping a bit
+                    let bad = word ^ 0x1;
+                    assert_eq!(fast.matches_only(bad), slow.matches(bad, &mut sv));
+                    assert_eq!(fast.matches(bad, &mut fv), slow.matches(bad, &mut sv));
+                    assert_eq!(fv, sv);
+                }
+            }
+        }
+    }
+}
 

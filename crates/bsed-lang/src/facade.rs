@@ -13,6 +13,7 @@ use crate::{
     MatchExecution, ParsedBsed, ParsedBsedLibrary, ParsedBsedPattern, ParsedBsedRule,
     PatternLibrary, WidthPolicy, match_rule_with_target_compiled, rewrite_guarded_rule_compiled,
     rewrite_rule_with_target_compiled, scan_match_page_with_target_compiled,
+    scan_region_visit_with_target_compiled,
     syntax::{
         AssemblySyntaxError, ErrorLocation, ErrorPosition, Library, Pattern, PatternParameterType,
         Rule, RuleBody, SyntaxError, format_library_source_with_syntax_depth, format_pattern,
@@ -57,7 +58,9 @@ pub use construction::{
     CandidateCoordinates, CoordinateInterval, CoordinateMap, CoordinateMapDefinition,
     CoordinateRange,
 };
-pub use rewrite_request::{ByteRange, ByteSlice, ByteSnapshot, MatchRequest, ScanRegion};
+pub use rewrite_request::{
+    ByteRange, ByteSlice, ByteSnapshot, MatchRequest, ScanBudget, ScanRegion,
+};
 pub use rule_compilation::{
     BsedLibrary, CompiledPattern, CompiledRule, PatternParameterSchema, PatternSchema,
     RuleParameterSchema, RuleSchema,
@@ -73,8 +76,9 @@ pub(crate) mod file_rewrite;
 mod rewrite_request;
 pub use file_rewrite::{FileRewrite, RewriteBatch, RewritePiece};
 pub use rewrite_request::{
-    Candidate, Capture, GuardedRewriteEdit, GuardedRewriteRequest, GuardedRewriteResult, MatchPage,
-    MatchResult, PartialMatch, RewriteEdit, RewriteRequest, RewriteResult,
+    Candidate, Capture, CaptureVisit, GuardedRewriteEdit, GuardedRewriteRequest,
+    GuardedRewriteResult, MatchPage, MatchResult, MatchVisit, PartialMatch, RewriteEdit,
+    RewriteRequest, RewriteResult,
 };
 use rewrite_request::{build_candidates, build_capture};
 pub use target_schema_definition::{

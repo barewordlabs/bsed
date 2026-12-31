@@ -301,6 +301,28 @@ pub fn analyze_assembly_error_with_classes(
         };
     }
 
+    // 3b. Check for VLIW `{ ... }` instruction packets (e.g. Hexagon without `bsed-all-isas`)
+    //     before cross-ISA register heuristics or single-token mnemonic fuzzy matching.
+    if insn.trim_start().starts_with('{') && (insn.contains('\n') || insn.trim_end().ends_with('}'))
+    {
+        notes.push(
+            "multiline `{ ... }` instruction packets belong to VLIW architectures such as Hexagon (install with `cargo install --git https://github.com/barewordlabs/bsed bsed-all-isas` for `bsed-all`)"
+                .to_owned(),
+        );
+        helps.push("specify `--arch ARCH` for your target, or run `bsed asm --list`".to_owned());
+        return AsmErrorAnalysis {
+            clean_summary: "unsupported instruction packet".to_owned(),
+            token_start: mnem_start,
+            token_end: mnem_end,
+            caret_label: match arch {
+                Some(a) => format!("instruction packets are not valid for `{a}`"),
+                None => "unsupported instruction packet".to_owned(),
+            },
+            notes,
+            helps,
+        };
+    }
+
     // 4. Check for cross-ISA register or mnemonic mismatch (e.g. `mov eax, ebx` under `--arch arm32`).
     if let Some(fam) = family
         && let Some((tok_s, tok_e, tok, foreign_arch, foreign_desc)) =
@@ -436,12 +458,33 @@ pub fn analyze_assembly_error_with_classes(
         };
     }
 
-    // 7. Pinpoint byte offset (`at byte N`) or operand index (`rejects operand K`) inside `insn`.
+    // 7. Pinpoint byte offset (`at byte N`), `HoleClass` mismatch, or operand index inside `insn`.
     let (tok_start, tok_end, bad_tok) = locate_failing_operand(insn, raw_error);
+    if raw_error.contains("(HoleClass)") {
+        if let Some(op_desc) = extract_between(raw_error, "operand ", " at byte ") {
+            notes.push(format!(
+                "operand slot `{op_desc}` does not accept the requested `:class` restriction"
+            ));
+        }
+        helps.push(
+            "omit `:class` to infer the operand class automatically (e.g. `$r`), or run `bsed cheatsheet asm`"
+                .to_owned(),
+        );
+        return AsmErrorAnalysis {
+            clean_summary,
+            token_start: tok_start,
+            token_end: tok_end,
+            caret_label: match &bad_tok {
+                Some(tok) => format!("incompatible operand class on `{tok}`"),
+                None => "incompatible operand class".to_owned(),
+            },
+            notes,
+            helps,
+        };
+    }
     if let Some(fam) = family
         && let Some(bad) = &bad_tok
-        && !bad.starts_with('$')
-        && !bad.starts_with('#')
+        && !is_non_register_token(bad, insn, tok_start)
     {
         let reg_pool: Vec<String> = common_registers_for(fam)
             .iter()
@@ -491,6 +534,11 @@ pub fn analyze_assembly_error_with_classes(
 /// Infer the most likely architecture for a failing assembly snippet when `--arch`
 /// was omitted and no architecture accepted it.
 pub fn infer_likely_arch(insn: &str, available: &[&str]) -> Option<&'static str> {
+    let trimmed = insn.trim();
+    // VLIW `{ ... }` packets (e.g. Hexagon) should not be misattributed to ARM32/etc. via `r0`.
+    if trimmed.starts_with('{') && (trimmed.contains('\n') || trimmed.ends_with('}')) {
+        return None;
+    }
     let lower = insn.to_ascii_lowercase();
     let has = |k: &str| available.contains(&k);
 
@@ -747,17 +795,33 @@ fn operand_tokens(insn: &str) -> Vec<&str> {
     .collect()
 }
 
-fn operand_token_spans(insn: &str) -> Vec<(usize, usize, &str)> {
-    let (_, mnem_end) = first_token_span(insn);
+fn token_spans_from(insn: &str, start_at: usize) -> Vec<(usize, usize, &str)> {
     let bytes = insn.as_bytes();
     let mut out = Vec::new();
-    let mut i = mnem_end;
+    let mut i = start_at;
     while i < bytes.len() {
         let is_sep = |b: u8| {
             b.is_ascii_whitespace()
                 || matches!(
                     b,
-                    b',' | b'[' | b']' | b'{' | b'}' | b'(' | b')' | b'+' | b'!'
+                    b',' | b'['
+                        | b']'
+                        | b'{'
+                        | b'}'
+                        | b'('
+                        | b')'
+                        | b'+'
+                        | b'-'
+                        | b'*'
+                        | b'/'
+                        | b'='
+                        | b'!'
+                        | b'<'
+                        | b'>'
+                        | b'&'
+                        | b'|'
+                        | b'^'
+                        | b';'
                 )
         };
         while i < bytes.len() && is_sep(bytes[i]) {
@@ -774,7 +838,46 @@ fn operand_token_spans(insn: &str) -> Vec<(usize, usize, &str)> {
     out
 }
 
+fn operand_token_spans(insn: &str) -> Vec<(usize, usize, &str)> {
+    let (_, mnem_end) = first_token_span(insn);
+    token_spans_from(insn, mnem_end)
+}
+
+fn family_operand_spans<'a>(insn: &'a str, family: &str) -> Vec<(usize, usize, &'a str)> {
+    // eBPF uses C-like assignment syntax (`r0 = 1`, `w99 = 1`) where token 0 is an operand.
+    if family == "ebpf" {
+        token_spans_from(insn, 0)
+    } else {
+        operand_token_spans(insn)
+    }
+}
+
+fn is_non_register_token(tok: &str, insn: &str, tok_start: usize) -> bool {
+    if tok.starts_with('$') || tok.starts_with('#') || tok.starts_with('.') {
+        return true;
+    }
+    if tok_start > 0 && insn.as_bytes().get(tok_start - 1) == Some(&b'#') {
+        return true;
+    }
+    let stripped = tok.strip_prefix(['+', '-']).unwrap_or(tok);
+    stripped.bytes().next().is_some_and(|b| b.is_ascii_digit())
+}
+
+fn extract_between<'a>(haystack: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let rest = haystack.split_once(start)?.1;
+    Some(rest.split_once(end)?.0)
+}
+
 fn locate_failing_operand(insn: &str, raw_error: &str) -> (usize, usize, Option<String>) {
+    // Pattern 0: `HoleClass` rejection — pinpoint the `$hole:class` token.
+    if raw_error.contains("(HoleClass)") {
+        for (s, e, tok) in operand_token_spans(insn) {
+            if tok.starts_with('$') && tok.contains(':') {
+                return (s, e, Some(tok.to_owned()));
+            }
+        }
+    }
+
     // Pattern 1: `at byte N` (ARM64 & x86 syntax errors)
     if let Some(idx) = raw_error.find("at byte ") {
         let rest = &raw_error[idx + "at byte ".len()..];
@@ -785,6 +888,9 @@ fn locate_failing_operand(insn: &str, raw_error: &str) -> (usize, usize, Option<
             let mut s = pos;
             while s < insn.len() && insn.as_bytes()[s].is_ascii_whitespace() {
                 s += 1;
+            }
+            if s > 0 && insn.as_bytes()[s - 1] == b'#' {
+                s -= 1;
             }
             let e = token_end_at(insn, s);
             let tok = insn[s..e].trim().to_owned();
@@ -988,13 +1094,20 @@ fn detect_cross_isa_token(
     insn: &str,
     family: &str,
 ) -> Option<(usize, usize, String, &'static str, &'static str)> {
-    for (s, e, tok) in operand_token_spans(insn) {
+    for (s, e, tok) in family_operand_spans(insn, family) {
         let tl = tok.trim_start_matches('%').to_ascii_lowercase();
         if family != "x86" && is_x86_distinctive_reg(&tl) {
             return Some((s, e, tok.to_owned(), "x86_64", "an x86/x86_64 register"));
         }
         if family != "arm64" && family != "riscv" && is_arm64_distinctive_reg(&tl) {
-            return Some((s, e, tok.to_owned(), "arm64", "an ARM64 register"));
+            let ebpf_subreg = family == "ebpf"
+                && tl
+                    .strip_prefix('w')
+                    .and_then(|rest| rest.parse::<u32>().ok())
+                    .is_some();
+            if !ebpf_subreg {
+                return Some((s, e, tok.to_owned(), "arm64", "an ARM64 register"));
+            }
         }
         if family != "arm32"
             && family != "ebpf"
@@ -1038,7 +1151,7 @@ fn detect_out_of_range_register(
     insn: &str,
     family: &str,
 ) -> Option<(usize, usize, String, String)> {
-    for (s, e, tok) in operand_token_spans(insn) {
+    for (s, e, tok) in family_operand_spans(insn, family) {
         let tl = tok.to_ascii_lowercase();
         match family {
             "arm64" => {
@@ -1095,7 +1208,7 @@ fn detect_out_of_range_register(
                 }
             }
             "ebpf" => {
-                if let Some(num_s) = tl.strip_prefix('r')
+                if let Some(num_s) = tl.strip_prefix('r').or_else(|| tl.strip_prefix('w'))
                     && let Ok(n) = num_s.parse::<u32>()
                     && n > 10
                 {
@@ -1103,7 +1216,8 @@ fn detect_out_of_range_register(
                         s,
                         e,
                         tok.to_owned(),
-                        "eBPF registers are r0..r10 (r10 is read-only frame pointer)".to_owned(),
+                        "eBPF registers are r0..r10 (64-bit) and w0..w10 (32-bit); r10 is the read-only frame pointer"
+                            .to_owned(),
                     ));
                 }
             }
@@ -1173,8 +1287,10 @@ fn is_arm64_distinctive_reg(tl: &str) -> bool {
     if matches!(tl, "xzr" | "wzr" | "wsp") {
         return true;
     }
-    if let Some(rest) = tl.strip_prefix('x').or_else(|| tl.strip_prefix('w')) {
-        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    if let Some(rest) = tl.strip_prefix('x').or_else(|| tl.strip_prefix('w'))
+        && let Ok(n) = rest.parse::<u32>()
+    {
+        return n <= 30;
     }
     false
 }
@@ -1233,7 +1349,7 @@ fn register_summary_for(family: &str) -> Option<&'static str> {
             Some("MIPS registers: $zero, $v0..$v1, $a0..$a3, $t0..$t9, $s0..$s7, $sp, $fp, $ra")
         }
         "powerpc" => Some("PowerPC registers: r0..r31, f0..f31, cr0..cr7"),
-        "ebpf" => Some("eBPF registers: r0..r10"),
+        "ebpf" => Some("eBPF registers: r0..r10 (64-bit), w0..w10 (32-bit)"),
         _ => None,
     }
 }
@@ -1263,6 +1379,10 @@ fn common_registers_for(family: &str) -> &'static [&'static str] {
         "mips" => &[
             "$zero", "$v0", "$v1", "$a0", "$a1", "$a2", "$a3", "$t0", "$t1", "$t2", "$t3", "$t4",
             "$t5", "$t6", "$t7", "$s0", "$s1", "$s2", "$s3", "$sp", "$fp", "$ra",
+        ],
+        "ebpf" => &[
+            "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "w0", "w1", "w2",
+            "w3", "w4", "w5", "w6", "w7", "w8", "w9", "w10",
         ],
         _ => &[],
     }
@@ -1473,6 +1593,49 @@ mod tests {
             arm64.notes.iter().any(|n| n.contains("x0..x30")),
             "{:?}",
             arm64.notes
+        );
+
+        for (insn, want_tok) in [("w99 = 1", "w99"), ("r99 = 1", "r99")] {
+            let ebpf = analyze_assembly_error(insn, "unsupported template: Syntax", Some("bpfel"));
+            assert_eq!(&insn[ebpf.token_start..ebpf.token_end], want_tok);
+            assert!(
+                ebpf.notes
+                    .iter()
+                    .any(|n| n.contains("r0..r10") && n.contains("w0..w10")),
+                "expected eBPF register range note for `{insn}`, got: {:?}",
+                ebpf.notes
+            );
+        }
+    }
+
+    #[test]
+    fn never_suggests_register_for_numeric_immediate() {
+        let a = analyze_assembly_error(
+            "add $r:simdq, $r, #1",
+            "add: no form accepts these operands: closest is ADD_64_addsub_imm, operand <imm> at byte 19 (InvalidOperand)",
+            Some("arm64"),
+        );
+        assert!(
+            !a.helps
+                .iter()
+                .any(|h| h.contains("#w1") || h.contains("`w1`")),
+            "must not suggest register w1 for immediate #1: {:?}",
+            a.helps
+        );
+
+        let hole_cls = analyze_assembly_error(
+            "add $r:simdq, $r, #1",
+            "add: no form accepts these operands: closest is ADD_64_addsub_imm, operand <Xd|SP> at byte 4 (HoleClass)",
+            Some("arm64"),
+        );
+        assert_eq!(
+            &"add $r:simdq, $r, #1"[hole_cls.token_start..hole_cls.token_end],
+            "$r:simdq"
+        );
+        assert!(
+            !hole_cls.helps.iter().any(|h| h.contains("#w1")),
+            "{:?}",
+            hole_cls.helps
         );
     }
 }

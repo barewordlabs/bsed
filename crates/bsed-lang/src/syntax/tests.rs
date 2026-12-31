@@ -131,6 +131,28 @@ fn formatted_multiline_library_reparses() {
 }
 
 #[test]
+fn leading_and_trailing_comments_stay_in_order_and_idempotent() {
+    let rule_src = "// header comment\n// second header\n<01> => <02>\n// footer comment\n";
+    let formatted = format_rule_source(rule_src).unwrap();
+    assert_eq!(
+        formatted,
+        "// header comment\n// second header\n<01> => <02>\n// footer comment\n"
+    );
+    assert_eq!(format_rule_source(&formatted).unwrap(), formatted);
+
+    let pat_src = "// keep at top\n<aa bb>\n";
+    let pat_fmt = format_pattern_source(pat_src).unwrap();
+    assert_eq!(pat_fmt, "// keep at top\n<AA BB>");
+    assert_eq!(format_pattern_source(&pat_fmt).unwrap(), pat_fmt);
+
+    let lib_src = "// file header\n/// doc line\npattern p = <AA>\n// trailing note\n";
+    let lib_fmt = format_library_source(lib_src).unwrap();
+    assert!(lib_fmt.starts_with("// file header\n/// doc line\npattern p ="));
+    assert!(lib_fmt.ends_with("// trailing note\n"));
+    assert_eq!(format_library_source(&lib_fmt).unwrap(), lib_fmt);
+}
+
+#[test]
 fn syntax_depth_is_charged_before_nested_pattern_edges() {
     assert!(parse_pattern_with_syntax_depth("<AA>", 1).is_ok());
     let error = parse_pattern_with_syntax_depth("(<AA>)", 1).unwrap_err();
@@ -194,6 +216,35 @@ fn canonical_nested_bytes_replay_is_valid_emission() {
 fn mid_line_triple_slash_remains_a_bsed_line_comment() {
     parse_pattern("f///I==upattern*")
         .expect("mid-line triple slash must remain a Bsed line comment");
+}
+
+#[test]
+fn triple_slash_comments_survive_rule_and_pattern_formatting_idempotently() {
+    let rule = "/// leading triple\n<01> => <02>\n/// trailing triple\n";
+    let formatted = format_rule_source(rule).unwrap();
+    assert_eq!(
+        formatted,
+        "/// leading triple\n<01> => <02>\n/// trailing triple\n"
+    );
+    assert_eq!(format_rule_source(&formatted).unwrap(), formatted);
+
+    let pattern = "/// pattern header\n<aa bb>\n/// pattern tail\n";
+    let pat_fmt = format_pattern_source(pattern).unwrap();
+    assert_eq!(pat_fmt, "/// pattern header\n<AA BB>\n/// pattern tail\n");
+    assert_eq!(format_pattern_source(&pat_fmt).unwrap(), pat_fmt);
+
+    let library = "/// doc\npattern p = <aa>\n";
+    let lib_fmt = format_library_source(library).unwrap();
+    assert_eq!(lib_fmt, "/// doc\npattern p =\n    <AA>\n");
+    assert_eq!(format_library_source(&lib_fmt).unwrap(), lib_fmt);
+
+    let lib_mid = "/// doc\npattern p = <aa> /// mid-line triple\n";
+    let lib_mid_fmt = format_library_source(lib_mid).unwrap();
+    assert_eq!(
+        lib_mid_fmt,
+        "/// doc\npattern p =\n    <AA>\n// / mid-line triple\n"
+    );
+    assert_eq!(format_library_source(&lib_mid_fmt).unwrap(), lib_mid_fmt);
 }
 
 #[test]

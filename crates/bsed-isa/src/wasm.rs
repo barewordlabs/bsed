@@ -1,4 +1,7 @@
-use std::sync::{Arc, OnceLock};
+use std::{
+    cell::RefCell,
+    sync::{Arc, OnceLock},
+};
 
 use bsed_isa_wasm::{wasm32, wasm64};
 use bsed_lang::{
@@ -75,14 +78,34 @@ struct WasmTemplate {
     holes: Vec<TemplateHoleSpec>,
 }
 
+fn enrich_wasm_error(text: &str, raw: String) -> BackendTemplateError {
+    if raw == "unknown opcode or incorrect operand count"
+        && let Some(mnem) = text.split_whitespace().next()
+        && let Some(op) = wasm32::OPCODES.iter().find(|op| op.mnemonic == mnem)
+    {
+        let kinds: Vec<&str> = op.fields.iter().map(|f| f.kind).collect();
+        let detail = if kinds.is_empty() {
+            format!("`{mnem}` takes no operands")
+        } else {
+            format!(
+                "`{mnem}` expects {} operand(s): {}",
+                kinds.len(),
+                kinds.join(", ")
+            )
+        };
+        return err(detail);
+    }
+    err(raw)
+}
+
 pub(crate) fn parse_template(
     is_wasm64: bool,
     text: &str,
 ) -> Result<Arc<dyn CompiledTemplate>, BackendTemplateError> {
     let pattern = if is_wasm64 {
-        Pattern::Large(wasm64::Pattern::parse(text).map_err(err)?)
+        Pattern::Large(wasm64::Pattern::parse(text).map_err(|e| enrich_wasm_error(text, e))?)
     } else {
-        Pattern::Small(wasm32::Pattern::parse(text).map_err(err)?)
+        Pattern::Small(wasm32::Pattern::parse(text).map_err(|e| enrich_wasm_error(text, e))?)
     };
     let raw_holes: Vec<(String, &'static str, Option<(i128, i128)>)> = match &pattern {
         Pattern::Small(p) => p
@@ -117,6 +140,11 @@ pub(crate) fn parse_template(
         });
     }
     Ok(Arc::new(WasmTemplate { pattern, holes }))
+}
+
+thread_local! {
+    static SCRATCH32: RefCell<Vec<wasm32::Value>> = const { RefCell::new(Vec::new()) };
+    static SCRATCH64: RefCell<Vec<wasm64::Value>> = const { RefCell::new(Vec::new()) };
 }
 
 impl CompiledTemplate for WasmTemplate {
@@ -163,12 +191,12 @@ impl CompiledTemplate for WasmTemplate {
     fn matches(&self, input: &[u8], out: &mut Vec<MatchedOperand>) -> Option<usize> {
         out.clear();
         match &self.pattern {
-            Pattern::Small(p) => {
-                let (len, values) = p.matches(input)?;
-                for (hole, value) in self.holes.iter().zip(values) {
+            Pattern::Small(p) => SCRATCH32.with_borrow_mut(|scratch| {
+                let len = p.matches_into(input, scratch)?;
+                for (hole, value) in self.holes.iter().zip(scratch.iter()) {
                     let n = match value {
-                        wasm32::Value::I(i) => i128::from(i),
-                        wasm32::Value::U(u) => i128::from(u),
+                        wasm32::Value::I(i) => i128::from(*i),
+                        wasm32::Value::U(u) => i128::from(*u),
                         _ => return None,
                     };
                     out.push(MatchedOperand {
@@ -178,13 +206,13 @@ impl CompiledTemplate for WasmTemplate {
                     });
                 }
                 Some(len)
-            }
-            Pattern::Large(p) => {
-                let (len, values) = p.matches(input)?;
-                for (hole, value) in self.holes.iter().zip(values) {
+            }),
+            Pattern::Large(p) => SCRATCH64.with_borrow_mut(|scratch| {
+                let len = p.matches_into(input, scratch)?;
+                for (hole, value) in self.holes.iter().zip(scratch.iter()) {
                     let n = match value {
-                        wasm64::Value::I(i) => i128::from(i),
-                        wasm64::Value::U(u) => i128::from(u),
+                        wasm64::Value::I(i) => i128::from(*i),
+                        wasm64::Value::U(u) => i128::from(*u),
                         _ => return None,
                     };
                     out.push(MatchedOperand {
@@ -194,7 +222,7 @@ impl CompiledTemplate for WasmTemplate {
                     });
                 }
                 Some(len)
-            }
+            }),
         }
     }
 
@@ -243,18 +271,24 @@ pub(crate) fn instruction_len(is_wasm64: bool, bytes: &[u8]) -> InstructionDecod
 pub(crate) fn describe(is_wasm64: bool, bytes: &[u8]) -> Option<DescribedInstruction> {
     if is_wasm64 {
         let i = wasm64::decode(bytes).ok()?;
-        let d = i.describe();
         Some(DescribedInstruction {
-            text: d.text,
+            text: i.format_wat(),
             len: i.length,
         })
     } else {
         let i = wasm32::decode(bytes).ok()?;
-        let d = i.describe();
         Some(DescribedInstruction {
-            text: d.text,
+            text: i.format_wat(),
             len: i.length,
         })
+    }
+}
+
+pub(crate) fn describe_into(is_wasm64: bool, bytes: &[u8], out: &mut String) -> Option<usize> {
+    if is_wasm64 {
+        wasm64::describe_wat_into(bytes, out)
+    } else {
+        wasm32::describe_wat_into(bytes, out)
     }
 }
 
@@ -329,4 +363,89 @@ fn stream_u32(bytes: &[u8]) -> Result<(u32, usize), (bool, String)> {
         unreachable!()
     };
     Ok((value as u32, instruction.length - 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wasm_describe_into_matches_decode_format_wat_across_categories() {
+        let samples: &[&[u8]] = &[
+            // 0-operand
+            &[0x01], // nop
+            &[0x0b], // end
+            &[0x6a], // i32.add
+            &[0x00], // unreachable
+            // scalar immediates
+            &[0x41, 0x2a],                         // i32.const 42
+            &[0x41, 0x7f],                         // i32.const -1
+            &[0x42, 0x80, 0x80, 0x04],             // i64.const
+            &[0x43, 0x00, 0x00, 0x80, 0x3f],       // f32.const 1.0
+            &[0x44, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f], // f64.const 1.0
+            &[0x20, 0x03],                         // local.get 3
+            &[0x10, 0x07],                         // call 7
+            &[0xfc, 0x0a, 0x00, 0x00],             // memory.copy 0 0
+            // memarg (natural align, custom align, offset, multi-memory, extra lane)
+            &[0x28, 0x02, 0x00],             // i32.load
+            &[0x28, 0x02, 0x04],             // i32.load offset=4
+            &[0x28, 0x00, 0x10],             // i32.load offset=16 align=1
+            &[0x28, 0x42, 0x02, 0x10],       // i32.load 2 offset=16
+            &[0x37, 0x03, 0x80, 0x02],       // i64.store offset=256
+            &[0xfd, 0x54, 0x00, 0x08, 0x03], // v128.load8_lane offset=8 3
+            // SIMD v128.const and i8x16.shuffle
+            &[
+                0xfd, 0x0c, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+            ],
+            &[
+                0xfd, 0x0d, 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23,
+            ],
+            // structured / table ops (block/loop/if/br_table fast paths + GC ref fallback)
+            &[0x02, 0x40],                   // block empty
+            &[0x02, 0x7f],                   // block i32
+            &[0x03, 0x00],                   // loop type 0
+            &[0x04, 0x7e],                   // if i64
+            &[0x02, 0x63, 0x70],             // block (ref null func) -> fallback
+            &[0x0e, 0x02, 0x00, 0x01, 0x02], // br_table
+            &[0x0e, 0x02, 0x00, 0x01],       // truncated br_table
+            &[0x02, 0x41],                   // invalid negative block type (-63)
+            // invalid / truncated cases (must agree on None)
+            &[],
+            &[0x41],             // truncated i32.const
+            &[0x28, 0x02],       // truncated i32.load
+            &[0x28, 0x40, 0x00], // truncated multi-memory memarg
+            &[0xfd, 0x0d, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], // bad shuffle lane
+            &[0xfd, 0x54, 0x00, 0x00, 16], // bad v128.load8_lane lane
+            &[0xfc, 0x0a, 0x01, 0x00], // bad zero byte
+            &[0xff],             // unknown opcode
+        ];
+
+        for &is_wasm64 in &[false, true] {
+            let mut out = String::with_capacity(64);
+            for &bytes in samples {
+                let expected = describe(is_wasm64, bytes);
+                out.push_str("stale_prefix");
+                let actual_len = describe_into(is_wasm64, bytes, &mut out);
+                match expected {
+                    Some(exp) => {
+                        assert_eq!(
+                            actual_len,
+                            Some(exp.len),
+                            "length mismatch (wasm64={is_wasm64}) for {bytes:02x?}"
+                        );
+                        assert_eq!(
+                            out, exp.text,
+                            "WAT mismatch (wasm64={is_wasm64}) for {bytes:02x?}"
+                        );
+                    }
+                    None => {
+                        assert_eq!(
+                            actual_len, None,
+                            "expected None (wasm64={is_wasm64}) for {bytes:02x?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

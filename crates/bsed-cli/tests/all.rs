@@ -20,5 +20,8 @@ mod pattern_writes;
 mod regressions;
 #[path = "run_bounded.rs"]
 mod run_bounded;
+#[cfg(feature = "builtin-isa")]
+#[path = "workbench.rs"]
+mod workbench;
 #[path = "workflows.rs"]
 mod workflows;

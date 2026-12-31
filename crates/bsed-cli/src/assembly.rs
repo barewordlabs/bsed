@@ -307,7 +307,7 @@ pub struct Sequence {
     spans: Vec<(usize, usize)>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Assembled {
     pub arch: Option<String>,
     pub bytes: Vec<u8>,
@@ -664,20 +664,49 @@ pub fn pattern_source(source: SourceText) -> Result<SourceText> {
     Ok(SourceText::new(source.path(), pattern.into_bytes())?)
 }
 
-fn rule_sequences(source: &SourceText) -> Result<(Sequence, Sequence)> {
-    let text = source
-        .text()?
-        .lines()
-        .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let (find, emit) = text
-        .split_once("=>")
-        .context("an --asm rule needs FIND => REPLACEMENT")?;
-    ensure!(
-        !emit.contains("=>"),
-        "multiple => separators in one assembly stage"
+pub fn split_asm_rule_sides(source: &str) -> Result<(&str, &str)> {
+    let mut arrow = None;
+    let mut offset = 0usize;
+    for line in source.split_inclusive('\n') {
+        let code = line.split_once("//").map_or(line, |(c, _)| c);
+        if let Some(rel) = code.find("=>") {
+            ensure!(
+                arrow.is_none(),
+                "multiple => separators in one assembly stage"
+            );
+            let after_arrow = &code[rel + 2..];
+            ensure!(
+                !after_arrow.contains("=>"),
+                "multiple => separators in one assembly stage"
+            );
+            arrow = Some(offset + rel);
+        }
+        offset += line.len();
+    }
+    let pos = arrow.context("an --asm rule needs FIND => REPLACEMENT")?;
+    Ok((&source[..pos], &source[pos + 2..]))
+}
+
+/// Parse both sides of an `--asm` `FIND => REPLACEMENT` rule and return every
+/// instruction alongside its exact byte span in `source` (skipping `//` comments).
+pub fn rule_instruction_spans(source: &str) -> Result<(Vec<String>, Vec<(usize, usize)>)> {
+    let (find, emit) = split_asm_rule_sides(source)?;
+    let lhs = Sequence::parse(find)?;
+    let rhs = Sequence::parse(emit)?;
+    let rhs_base = find.len() + 2;
+    let mut insns = lhs.instructions().to_vec();
+    let mut spans = lhs.spans().to_vec();
+    insns.extend(rhs.instructions().iter().cloned());
+    spans.extend(
+        rhs.spans()
+            .iter()
+            .map(|&(s, e)| (rhs_base + s, rhs_base + e)),
     );
+    Ok((insns, spans))
+}
+
+fn rule_sequences(source: &SourceText) -> Result<(Sequence, Sequence)> {
+    let (find, emit) = split_asm_rule_sides(source.text()?)?;
     Ok((Sequence::parse(find)?, Sequence::parse(emit)?))
 }
 
@@ -687,10 +716,81 @@ pub fn script_rule(source: SourceText) -> Result<SourceText> {
     Ok(SourceText::new(source.path(), text.into_bytes())?)
 }
 
+fn format_asm_side_preserving_comments(side: &str) -> Result<String> {
+    // Validate the whole side as a legal assembly sequence first.
+    let _ = Sequence::parse(side)?;
+    let mut out = String::new();
+    let mut braces = 0usize;
+    let mut packet_lines: Vec<String> = Vec::new();
+
+    for raw_line in side.lines() {
+        let (code, comment) = match raw_line.split_once("//") {
+            Some((c, rest)) => (c, Some(format!("//{}", rest.trim_end()))),
+            None => (raw_line, None),
+        };
+        let was_in_packet = braces > 0;
+        for ch in code.chars() {
+            match ch {
+                '{' => braces += 1,
+                '}' => braces = braces.saturating_sub(1),
+                _ => {}
+            }
+        }
+        if was_in_packet || braces > 0 {
+            packet_lines.push(raw_line.trim_end().to_owned());
+            if braces == 0 {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&packet_lines.join("\n"));
+                packet_lines.clear();
+            }
+            continue;
+        }
+
+        let trimmed_code = code.trim();
+        if trimmed_code.is_empty() {
+            if let Some(comment) = comment {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&comment);
+            }
+            continue;
+        }
+        let seq = Sequence::parse(trimmed_code)?;
+        let formatted = seq.formatted();
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&formatted);
+        if let Some(comment) = comment {
+            out.push(' ');
+            out.push_str(&comment);
+        }
+    }
+    if !packet_lines.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&packet_lines.join("\n"));
+    }
+    Ok(out)
+}
+
+pub fn format_pattern(source: SourceText) -> Result<SourceText> {
+    let body = format_asm_side_preserving_comments(source.text()?)?;
+    Ok(SourceText::new(
+        source.path(),
+        format!("{body}\n").into_bytes(),
+    )?)
+}
+
 pub fn format_rule(source: SourceText) -> Result<SourceText> {
-    let (find, emit) = rule_sequences(&source)?;
-    let mut text = format!("{}\n=>\n", find.formatted());
-    text.push_str(&emit.formatted());
+    let (find, emit) = split_asm_rule_sides(source.text()?)?;
+    let find_fmt = format_asm_side_preserving_comments(find)?;
+    let emit_fmt = format_asm_side_preserving_comments(emit)?;
+    let text = format!("{find_fmt}\n=>\n{emit_fmt}");
     Ok(SourceText::new(source.path(), text.into_bytes())?)
 }
 
@@ -791,5 +891,36 @@ mod tests {
         .unwrap();
         assert_eq!(universal_tried, vec!["arm64"]);
         assert!(matches!(universal, Programs::Ambiguous(ref v) if v.len() == 1));
+    }
+
+    #[test]
+    fn format_asm_preserves_comments_and_multiline_packets() {
+        let packet = SourceText::new(
+            "<test>",
+            b"// header\n{\n    r0 = add(r1, r2) // alu\n    r3 = #0\n}\n=>\n{\n    r0 = add(r1, r2)\n    r3 = #1\n} // end\n"
+                .to_vec(),
+        )
+        .unwrap();
+        let once = format_rule(packet).unwrap();
+        let text = once.text().unwrap();
+        assert!(
+            text.contains("// header\n{\n    r0 = add(r1, r2) // alu\n    r3 = #0\n}\n=>\n"),
+            "{text}"
+        );
+        let twice = format_rule(once.clone()).unwrap();
+        assert_eq!(once.bytes(), twice.bytes());
+
+        let pat = SourceText::new(
+            "<test>",
+            b"// lead\nadd x0, x1, #1 // inline\nret\n".to_vec(),
+        )
+        .unwrap();
+        let p_once = format_pattern(pat).unwrap();
+        assert_eq!(
+            p_once.text().unwrap(),
+            "// lead\nadd x0, x1, #1 // inline\nret\n"
+        );
+        let p_twice = format_pattern(p_once.clone()).unwrap();
+        assert_eq!(p_once.bytes(), p_twice.bytes());
     }
 }

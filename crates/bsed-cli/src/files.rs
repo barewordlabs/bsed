@@ -2,13 +2,17 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{self, File, Permissions},
     io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    ops::Range,
     path::Path,
 };
 
-use crate::platform::{
-    durable::{self, Durability},
-    fsid::{self, FileId},
-    publish::{Directory, OpenMode},
+use crate::{
+    input::WindowInput,
+    platform::{
+        durable::{self, Durability},
+        fsid::{self, FileId},
+        publish::{Directory, OpenMode},
+    },
 };
 use anyhow::{Context, Result, ensure};
 use tempfile::NamedTempFile;
@@ -65,6 +69,130 @@ pub fn open_input(path: &Path) -> Result<(File, u64, Option<u64>)> {
         return Ok((file, origin, Some(stat.len().saturating_sub(origin))));
     }
     Ok((file, 0, None))
+}
+
+/// A seekable input handle whose logical bytes `0..len` start at `origin` in
+/// `file`. Regular files and redirected seekable stdin are used directly in
+/// O(1) RAM; non-seekable streams (piped stdin, FIFOs) are spooled once into an
+/// anonymous temporary file so container inspection and command execution never
+/// double-read or drain the pipe.
+pub struct PreparedInput {
+    pub file: File,
+    pub origin: u64,
+    pub len: u64,
+    pub spooled: bool,
+}
+
+impl PreparedInput {
+    pub fn from_file(file: File, origin: u64, len: u64) -> Self {
+        Self {
+            file,
+            origin,
+            len,
+            spooled: false,
+        }
+    }
+
+    pub fn reader(&self, offset: u64, length: Option<u64>) -> io::Result<Box<dyn Read>> {
+        if offset >= self.len {
+            return Ok(Box::new(io::empty()));
+        }
+        let mut file = self.file.try_clone()?;
+        file.seek(SeekFrom::Start(self.origin + offset))?;
+        let remaining = self.len - offset;
+        let take = length.map_or(remaining, |l| l.min(remaining));
+        Ok(Box::new(file.take(take)))
+    }
+
+    pub(crate) fn window_input(&self, window: Range<u64>) -> io::Result<WindowInput<File>> {
+        WindowInput::from_seekable(self.file.try_clone()?, self.origin, self.len, window)
+    }
+
+    /// Positional reader over logical bytes `0..len` that never mutates the
+    /// underlying kernel open-file-description offset (critical for redirected stdin).
+    pub fn region_reader(&self) -> io::Result<RegionReader> {
+        Ok(RegionReader {
+            file: self.file.try_clone()?,
+            origin: self.origin,
+            len: self.len,
+            pos: 0,
+        })
+    }
+}
+
+/// Bounded positional `Read + Seek` view of logical bytes `0..len` at `origin` inside a `File`.
+pub struct RegionReader {
+    file: File,
+    origin: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl Read for RegionReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.len {
+            return Ok(0);
+        }
+        let avail = (self.len - self.pos).min(buf.len() as u64) as usize;
+        let n =
+            crate::platform::io::read_at(&self.file, self.origin + self.pos, &mut buf[..avail])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for RegionReader {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let next = match from {
+            SeekFrom::Start(at) => Some(at),
+            SeekFrom::Current(delta) => self.pos.checked_add_signed(delta),
+            SeekFrom::End(delta) => self.len.checked_add_signed(delta),
+        }
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid seek position"))?;
+        self.pos = next.min(self.len);
+        Ok(self.pos)
+    }
+}
+
+/// Open `path` as a seekable [`PreparedInput`], spooling pipes/FIFOs once into
+/// an anonymous temporary file.
+pub fn prepare_seekable(path: &Path) -> Result<PreparedInput> {
+    let (mut input, origin, length) = open_input(path)?;
+    if let Some(len) = length {
+        if len == 0 && origin == 0 {
+            let mut first = [0u8; 1];
+            match input.read_exact(&mut first) {
+                Ok(()) => {
+                    let mut tmp =
+                        tempfile::tempfile().context("create temporary file for stream input")?;
+                    tmp.write_all(&first)?;
+                    let rest = io::copy(&mut input, &mut tmp)?;
+                    return Ok(PreparedInput {
+                        file: tmp,
+                        origin: 0,
+                        len: rest + 1,
+                        spooled: true,
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        return Ok(PreparedInput {
+            file: input,
+            origin,
+            len,
+            spooled: false,
+        });
+    }
+    let mut tmp = tempfile::tempfile().context("create temporary file for stream input")?;
+    let len = io::copy(&mut input, &mut tmp)?;
+    Ok(PreparedInput {
+        file: tmp,
+        origin: 0,
+        len,
+        spooled: true,
+    })
 }
 
 pub fn reader(path: &Path, offset: u64, length: Option<u64>) -> Result<Box<dyn Read>> {

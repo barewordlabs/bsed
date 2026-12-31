@@ -239,14 +239,17 @@ fn mistyped_assembly_diagnostics_pinpoint_tokens_and_suggest_fixes() {
     );
     assert!(stderr.contains("did you mean `sub`?"), "{stderr}");
 
-    // Template operand class typo (`$r:gpr99`) underlines class and avoids duplicate class dump.
+    // Template operand class typo (`$r:gpr99`) underlines class and avoids duplicate class dump
+    // without leaking synthetic backticks or off-by-one columns.
     let bad_class = run_bsed(
         dir.path(),
         &["--asm", "--arch", "x86_64", "add $r:gpr99, 1", "sample.bin"],
         2,
     );
     let stderr = String::from_utf8(bad_class.stderr).unwrap();
-    assert!(stderr.contains("--> <command-line>:1:9"), "{stderr}");
+    assert!(stderr.contains("--> <command-line>:1:8"), "{stderr}");
+    assert!(stderr.contains(" 1 | add $r:gpr99, 1"), "{stderr}");
+    assert!(!stderr.contains(" 1 | `add $r:gpr99, 1`"), "{stderr}");
     assert!(stderr.contains("did you mean `gpr16`?"), "{stderr}");
     assert!(!stderr.contains("= note: expected gpr64"), "{stderr}");
 

@@ -91,7 +91,7 @@ pub(crate) enum AssemblyError {
     BackendUnavailable,
     #[error("unknown assembly architecture `{0}`")]
     Architecture(String),
-    #[error("invalid assembly atom: {0}")]
+    #[error("{0}")]
     Template(String),
     #[error("{0}")]
     Isa(String),
@@ -185,7 +185,7 @@ pub(crate) enum AssemblyError {
         name: String,
         atom: String,
         address: u64,
-        target: u64,
+        target: i128,
         distance: i128,
     },
 }
@@ -772,8 +772,15 @@ fn local_class(architecture: Architecture, qualified: &str) -> &str {
 fn convert(architecture: Architecture, from: Option<&str>, value: i128, to: &str) -> Option<i128> {
     let backend = active_backend()?;
     let arch = architecture.key();
+    if let Some(from) = from
+        && from == to
+    {
+        return Some(value);
+    }
+    if let Some(converted) = backend.convert_template_value(arch, from, value, to) {
+        return converted;
+    }
     match from {
-        Some(from) if from == to => Some(value),
         Some(from) if !integer_class(architecture, from) || !integer_class(architecture, to) => {
             let spelling = backend.format_template_value(arch, from, value)?;
             backend.parse_template_value(arch, to, &spelling)
@@ -790,6 +797,33 @@ pub(crate) fn capture_spelling(assembly_type: &str, value: i128) -> Option<Strin
     let (family, class) = assembly_type.split_once('.')?;
     let arch = Architecture::parse(family).ok()?;
     active_backend()?.format_template_value(arch.key(), class, value)
+}
+
+/// Zero-allocation spelling of one captured assembly operand into `out`.
+pub(crate) fn write_capture_spelling(
+    assembly_type: &str,
+    value: i128,
+    file_target: Option<i128>,
+    out: &mut String,
+) -> bool {
+    let Some((family, class)) = assembly_type.split_once('.') else {
+        return false;
+    };
+    let Ok(arch) = Architecture::parse(family) else {
+        return false;
+    };
+    let Some(backend) = active_backend() else {
+        return false;
+    };
+    if !backend.format_template_value_into(arch.key(), class, value, out) {
+        return false;
+    }
+    if file_target.is_some() && !out.starts_with('.') {
+        out.clear();
+        let sign = if value < 0 { '-' } else { '+' };
+        let _ = std::fmt::Write::write_fmt(out, format_args!(".{sign}{:#x}", value.unsigned_abs()));
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -1079,6 +1113,277 @@ impl AssemblyProgram {
     pub(crate) fn first_bytes(&self) -> [u64; 4] {
         self.compiled()
             .map_or([u64::MAX; 4], |atom| atom.template.first_bytes())
+    }
+
+    /// Most selective fixed-offset byte filter `(offset, allowed_bytes, min_len)`.
+    pub(crate) fn start_byte_filter(&self) -> (usize, [u64; 4], usize) {
+        self.compiled().map_or((0, [u64::MAX; 4], 1), |atom| {
+            let (offset, set, min_len) = atom.template.start_byte_filter();
+            let min_len = min_len.max(offset.saturating_add(1));
+            (offset, set, min_len)
+        })
+    }
+
+    /// Expose compiled atom internals for single-atom hot-loop scanning.
+    pub(crate) fn compiled_fast(&self) -> Result<CompiledAssemblyFast<'_>, AssemblyError> {
+        let backend = active_backend().ok_or(AssemblyError::BackendUnavailable)?;
+        let atom = self.compiled()?;
+        Ok(CompiledAssemblyFast {
+            architecture: self.architecture,
+            backend,
+            atom,
+            has_scalar_ranges: atom.holes.iter().any(|h| h.scalar.is_some()),
+        })
+    }
+
+    /// Build a direct match-to-emit assembly rewrite plan that bypasses
+    /// `CaptureMap` construction/lookup when every emitted hole maps directly
+    /// from a matched hole without PC-relative targets or scalar checks.
+    pub(crate) fn compiled_direct_rewrite<'a>(
+        &'a self,
+        emit: &'a AssemblyProgram,
+    ) -> Option<CompiledDirectAsmRewrite<'a>> {
+        if self.architecture != emit.architecture {
+            return None;
+        }
+        let match_atom = self.compiled().ok()?;
+        let emit_atom = emit.compiled().ok()?;
+        if match_atom.holes.len() > 8 || emit_atom.holes.len() > 8 {
+            return None;
+        }
+        if match_atom.holes.iter().any(|h| h.scalar.is_some())
+            || emit_atom.holes.iter().any(|h| h.scalar.is_some())
+        {
+            return None;
+        }
+        let emit_fixed = if emit_atom.holes.is_empty() {
+            let fixed = emit_atom.fixed.as_ref().ok()?;
+            let best = fixed
+                .iter()
+                .min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))?;
+            Some(best.as_slice())
+        } else {
+            None
+        };
+        let mut hole_map = [0u8; 8];
+        for (dst_i, eh) in emit_atom.holes.iter().enumerate() {
+            if eh
+                .position
+                .is_some_and(TemplatePosition::is_position_dependent)
+            {
+                return None;
+            }
+            let src_i = match_atom.holes.iter().position(|mh| mh.name == eh.name)?;
+            if match_atom.holes[src_i]
+                .position
+                .is_some_and(TemplatePosition::is_position_dependent)
+            {
+                return None;
+            }
+            hole_map[dst_i] = src_i as u8;
+        }
+        Some(CompiledDirectAsmRewrite {
+            architecture: self.architecture,
+            match_atom,
+            emit_atom,
+            emit_fixed,
+            hole_map,
+            match_holes: match_atom.holes.len(),
+            emit_holes: emit_atom.holes.len(),
+        })
+    }
+}
+
+pub(crate) struct CompiledDirectAsmRewrite<'a> {
+    architecture: Architecture,
+    match_atom: &'a CompiledAtom,
+    emit_atom: &'a CompiledAtom,
+    emit_fixed: Option<&'a [u8]>,
+    hole_map: [u8; 8],
+    match_holes: usize,
+    emit_holes: usize,
+}
+
+impl CompiledDirectAsmRewrite<'_> {
+    #[inline]
+    pub(crate) fn match_hole_count(&self) -> usize {
+        self.match_holes
+    }
+
+    #[inline]
+    pub(crate) fn match_raw(&self, input: &[u8], bound: &mut Vec<MatchedOperand>) -> Option<usize> {
+        bound.clear();
+        self.match_atom.template.matches(input, bound)
+    }
+
+    /// Try to emit directly from matched operands. Returns `Some(())` on
+    /// fast success, or `None` when multi-class search / target handling /
+    /// error reporting should run through the general `CaptureMap` + `emit_into` path.
+    #[inline]
+    pub(crate) fn try_emit_direct(
+        &self,
+        bound: &[MatchedOperand],
+        out: &mut Vec<u8>,
+    ) -> Option<()> {
+        if let Some(fixed) = self.emit_fixed {
+            out.extend_from_slice(fixed);
+            return Some(());
+        }
+        if bound.len() < self.match_holes {
+            return None;
+        }
+        let dummy = EncodeOperand {
+            class: "",
+            value: 0,
+            position: TemplatePosition::Fixed,
+        };
+        let mut chosen = [dummy; 8];
+        for i in 0..self.emit_holes {
+            let op = &bound[self.hole_map[i] as usize];
+            if op.position.is_position_dependent() {
+                return None;
+            }
+            let target_classes = &self.emit_atom.holes[i].classes;
+            if target_classes.contains(&op.class) {
+                chosen[i] = EncodeOperand {
+                    class: op.class,
+                    value: op.value,
+                    position: TemplatePosition::Fixed,
+                };
+            } else {
+                // Single-step class conversion (e.g. `gpr64` -> `gpr64sp` for x0..x30)
+                // without building CaptureMap.
+                let mut found = None;
+                for &to in target_classes {
+                    if let Some(val) = convert(self.architecture, Some(op.class), op.value, to) {
+                        found = Some(EncodeOperand {
+                            class: to,
+                            value: val,
+                            position: TemplatePosition::Fixed,
+                        });
+                        break;
+                    }
+                }
+                chosen[i] = found?;
+            }
+        }
+        let start = out.len();
+        match self
+            .emit_atom
+            .template
+            .encode_first_into(&chosen[..self.emit_holes], out)
+        {
+            Ok(true) => Some(()),
+            _ => {
+                out.truncate(start);
+                None
+            }
+        }
+    }
+}
+
+pub(crate) struct CompiledAssemblyFast<'a> {
+    architecture: Architecture,
+    backend: &'static dyn AssemblyBackend,
+    atom: &'a CompiledAtom,
+    has_scalar_ranges: bool,
+}
+
+impl CompiledAssemblyFast<'_> {
+    #[inline]
+    pub(crate) fn alignment(&self) -> usize {
+        self.architecture.alignment()
+    }
+
+    #[inline]
+    pub(crate) fn could_match(&self, bytes: &[u8]) -> bool {
+        self.atom.template.could_match(bytes)
+    }
+
+    /// Fast capture-free match returning consumed byte width.
+    #[inline]
+    pub(crate) fn match_span_only(
+        &self,
+        input: &[u8],
+        bound: &mut Vec<MatchedOperand>,
+    ) -> Option<usize> {
+        if !self.has_scalar_ranges {
+            return self.atom.template.matches_only(input);
+        }
+        bound.clear();
+        let width = self.atom.template.matches(input, bound)?;
+        for (hole, operand) in self.atom.holes.iter().zip(bound.iter()) {
+            if let Some(range) = hole.scalar
+                && (!integer_class(self.architecture, operand.class)
+                    || !(range.minimum..=range.maximum).contains(&operand.value))
+            {
+                return None;
+            }
+        }
+        Some(width)
+    }
+
+    /// Fast match populating a reusable `CaptureMap` directly without
+    /// constructing `State`, `States`, or `SmallAssemblyCaptures`.
+    #[inline]
+    pub(crate) fn match_into_captures(
+        &self,
+        full_input: &[u8],
+        boundary: usize,
+        region_end: usize,
+        capture_start: u64,
+        address: u64,
+        bound: &mut Vec<MatchedOperand>,
+        captures: &mut crate::CaptureMap,
+    ) -> Option<usize> {
+        bound.clear();
+        let width = self
+            .atom
+            .template
+            .matches(&full_input[boundary..region_end], bound)?;
+        let end = boundary + width;
+        captures.clear();
+        let raw_bytes = &full_input[boundary..end];
+        for (hole, operand) in self.atom.holes.iter().zip(bound.iter()) {
+            if let Some(range) = hole.scalar
+                && (!integer_class(self.architecture, operand.class)
+                    || !(range.minimum..=range.maximum).contains(&operand.value))
+            {
+                captures.clear();
+                return None;
+            }
+            let target = operand
+                .position
+                .is_position_dependent()
+                .then(|| {
+                    self.backend
+                        .template_target(operand.position, address, operand.value)
+                })
+                .flatten();
+            let key = crate::SmallStr::<22>::from_str(&hole.name);
+            let kind = crate::SmallStr::<22>::from_pair(self.architecture.family(), operand.class);
+            if let Some(existing) = captures.get(key.as_str()) {
+                if existing.scalar() != Some(operand.value)
+                    || existing.assembly_type_str() != Some(kind.as_str())
+                {
+                    captures.clear();
+                    return None;
+                }
+                continue;
+            }
+            captures.insert(
+                key,
+                crate::StateCapture::new(
+                    capture_start,
+                    crate::CaptureBytes::from_slice(raw_bytes),
+                    Some(operand.value),
+                    None,
+                    Some(kind),
+                    target,
+                ),
+            );
+        }
+        Some(width)
     }
 }
 
@@ -1678,36 +1983,117 @@ pub(crate) struct HoleValue {
     pub(crate) class: Option<String>,
     /// For a position-dependent capture, the address it reaches in the
     /// input's coordinates; a later use compares targets, not values.
-    pub(crate) target: Option<u64>,
+    pub(crate) target: Option<i128>,
 }
 
-/// One operand an atom match bound.
+/// Borrowed view of a value already bound to a hole's name (zero-alloc).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HoleValueRef<'a> {
+    pub(crate) value: i128,
+    pub(crate) class: Option<&'a str>,
+    pub(crate) target: Option<i128>,
+}
+
+/// One operand an atom match bound (inline-first strings, zero heap allocs
+/// for normal hole and operand class names).
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct AssemblyCapture {
-    pub(crate) name: String,
+    pub(crate) name: crate::SmallStr<22>,
     /// The architecture-qualified class (`arm64.gpr64`).
-    pub(crate) kind: String,
+    pub(crate) kind: crate::SmallStr<22>,
     pub(crate) value: i128,
     /// The address a position-dependent operand reaches, in the input's
     /// coordinates (`value` stays the raw displacement).
-    pub(crate) target: Option<u64>,
+    pub(crate) target: Option<i128>,
+}
+
+const INLINE_ASM_CAPTURES: usize = 4;
+
+/// Inline-first container for matched assembly captures (zero heap allocations
+/// for instructions binding up to 4 operands).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum SmallAssemblyCaptures {
+    Inline {
+        entries: [Option<AssemblyCapture>; INLINE_ASM_CAPTURES],
+        len: u8,
+    },
+    Heap(Vec<AssemblyCapture>),
+}
+
+impl SmallAssemblyCaptures {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self::Inline {
+            entries: [None, None, None, None],
+            len: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, capture: AssemblyCapture) {
+        match self {
+            Self::Inline { entries, len } => {
+                let n = usize::from(*len);
+                if n < INLINE_ASM_CAPTURES {
+                    entries[n] = Some(capture);
+                    *len = (n + 1) as u8;
+                } else {
+                    let mut v = Vec::with_capacity(INLINE_ASM_CAPTURES + 4);
+                    for slot in entries.iter_mut() {
+                        if let Some(item) = slot.take() {
+                            v.push(item);
+                        }
+                    }
+                    v.push(capture);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(capture),
+        }
+    }
+
+    pub(crate) fn drain_into<E>(
+        self,
+        mut visit: impl FnMut(AssemblyCapture) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match self {
+            Self::Inline { mut entries, len } => {
+                for slot in &mut entries[..usize::from(len)] {
+                    if let Some(item) = slot.take() {
+                        visit(item)?;
+                    }
+                }
+                Ok(())
+            }
+            Self::Heap(v) => {
+                for item in v {
+                    visit(item)?;
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ProgramMatch {
     pub(crate) width: usize,
-    /// Holes bound by this match; holes whose name `values` held are checked
+    /// Holes bound by this match; holes whose name `lookup` held are checked
     /// against it instead.
-    pub(crate) captures: Vec<AssemblyCapture>,
+    pub(crate) captures: SmallAssemblyCaptures,
+}
+
+thread_local! {
+    static MATCH_BOUND: std::cell::RefCell<Vec<MatchedOperand>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Match the instruction at the start of `input`, which sits at absolute
 /// offset `offset`.
-pub(crate) fn match_program(
+pub(crate) fn match_program<'a>(
     program: &AssemblyProgram,
     input: &[u8],
     offset: u64,
-    values: &BTreeMap<String, HoleValue>,
+    lookup: impl Fn(&str) -> Option<HoleValueRef<'a>>,
 ) -> Result<Option<ProgramMatch>, AssemblyError> {
     let architecture = program.architecture;
     if !offset.is_multiple_of(architecture.alignment() as u64) {
@@ -1715,51 +2101,55 @@ pub(crate) fn match_program(
     }
     let backend = active_backend().ok_or(AssemblyError::BackendUnavailable)?;
     let atom = program.compiled()?;
-    let mut bound = Vec::with_capacity(atom.holes.len());
-    let Some(width) = atom.template.matches(input, &mut bound) else {
-        return Ok(None);
-    };
-    let mut captures = Vec::new();
-    for (hole, operand) in atom.holes.iter().zip(&bound) {
-        if let Some(range) = hole.scalar
-            && (!integer_class(architecture, operand.class)
-                || !(range.minimum..=range.maximum).contains(&operand.value))
-        {
+    MATCH_BOUND.with_borrow_mut(|bound| {
+        bound.clear();
+        let Some(width) = atom.template.matches(input, bound) else {
             return Ok(None);
-        }
-        let target = operand
-            .position
-            .is_position_dependent()
-            .then(|| backend.template_target(operand.position, offset, operand.value))
-            .flatten();
-        if let Some(existing) = values.get(&hole.name) {
-            // A position-dependent use of a target binding means "reaches
-            // the same place"; anything else compares values.
-            if let (Some(bound), true) = (existing.target, operand.position.is_position_dependent())
+        };
+        let mut captures = SmallAssemblyCaptures::new();
+        for (hole, operand) in atom.holes.iter().zip(bound.iter()) {
+            if let Some(range) = hole.scalar
+                && (!integer_class(architecture, operand.class)
+                    || !(range.minimum..=range.maximum).contains(&operand.value))
             {
-                if target != Some(bound) {
-                    return Ok(None);
-                }
-                continue;
-            }
-            let class = existing
-                .class
-                .as_deref()
-                .map(|class| local_class(architecture, class))
-                .or(hole.declared);
-            if convert(architecture, class, existing.value, operand.class) != Some(operand.value) {
                 return Ok(None);
             }
-        } else {
-            captures.push(AssemblyCapture {
-                name: hole.name.clone(),
-                kind: qualified(architecture, operand.class),
-                value: operand.value,
-                target,
-            });
+            let target = operand
+                .position
+                .is_position_dependent()
+                .then(|| backend.template_target(operand.position, offset, operand.value))
+                .flatten();
+            if let Some(existing) = lookup(&hole.name) {
+                // A position-dependent use of a target binding means "reaches
+                // the same place"; anything else compares values.
+                if let (Some(bound_target), true) =
+                    (existing.target, operand.position.is_position_dependent())
+                {
+                    if target != Some(bound_target) {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                let class = existing
+                    .class
+                    .map(|class| local_class(architecture, class))
+                    .or(hole.declared);
+                if convert(architecture, class, existing.value, operand.class)
+                    != Some(operand.value)
+                {
+                    return Ok(None);
+                }
+            } else {
+                captures.push(AssemblyCapture {
+                    name: crate::SmallStr::<22>::from_str(&hole.name),
+                    kind: crate::SmallStr::<22>::from_pair(architecture.family(), operand.class),
+                    value: operand.value,
+                    target,
+                });
+            }
         }
-    }
-    Ok(Some(ProgramMatch { width, captures }))
+        Ok(Some(ProgramMatch { width, captures }))
+    })
 }
 
 #[cfg(feature = "test-instrumentation")]
@@ -1859,7 +2249,7 @@ pub(crate) fn emit_program_forms(
                 atom: program.text.clone(),
                 address,
                 target,
-                distance: i128::from(target) - i128::from(address),
+                distance: target - i128::from(address),
             };
             let value = backend
                 .template_value_for_target(position, address, target)
@@ -1944,7 +2334,7 @@ pub(crate) fn emit_program_forms(
                             atom: program.text.clone(),
                             address,
                             target,
-                            distance: i128::from(target) - i128::from(address),
+                            distance: target - i128::from(address),
                         });
                     }
                 }
@@ -1962,15 +2352,240 @@ pub(crate) fn emit_program_forms(
     }
 }
 
-pub(crate) fn emit_program(
+/// Zero-allocation fast path appending the first (shortest, bytewise-smallest)
+/// encoding of `program` directly into `out`. Falls back to `emit_program_forms`
+/// only when an instruction has more than 8 holes or a hole accepts more than
+/// 8 operand classes.
+pub(crate) fn emit_program_first_into<'a>(
     program: &AssemblyProgram,
-    values: &BTreeMap<String, HoleValue>,
+    lookup: impl Fn(&str) -> Option<HoleValueRef<'a>>,
     address: Option<u64>,
-) -> Result<Vec<Vec<u8>>, AssemblyError> {
-    Ok(emit_program_forms(program, values, address)?
-        .into_iter()
-        .map(|form| form.bytes)
-        .collect())
+    out: &mut Vec<u8>,
+) -> Result<(), AssemblyError> {
+    const MAX_STACK_HOLES: usize = 8;
+    const MAX_STACK_CANDS: usize = 16;
+    let backend = active_backend().ok_or(AssemblyError::BackendUnavailable)?;
+    let architecture = program.architecture;
+    let atom = program.compiled()?;
+    if atom.holes.is_empty() {
+        let fixed = atom.fixed.as_ref().map_err(Clone::clone)?;
+        let best = fixed
+            .iter()
+            .min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+            .ok_or_else(|| {
+                AssemblyError::Encode("no encoding accepts the bound operand values".into())
+            })?;
+        out.extend_from_slice(best);
+        return Ok(());
+    }
+    let nholes = atom.holes.len();
+    // Fast direct-class try: when every bound operand already carries its exact
+    // local class with no PC-relative target, try encoding immediately without
+    // initializing the full cartesian `options` matrix or converting unused classes.
+    let mut tried_direct = false;
+    if nholes <= MAX_STACK_HOLES {
+        let dummy = EncodeOperand {
+            class: "",
+            value: 0,
+            position: TemplatePosition::Fixed,
+        };
+        let mut direct = [dummy; MAX_STACK_HOLES];
+        let mut all_direct = true;
+        for (hi, hole) in atom.holes.iter().enumerate() {
+            let Some(existing) = lookup(&hole.name) else {
+                all_direct = false;
+                break;
+            };
+            if existing.target.is_some() && address.is_some() {
+                all_direct = false;
+                break;
+            }
+            let class = existing
+                .class
+                .map(|class| local_class(architecture, class))
+                .or(hole.declared);
+            let Some(own) = class else {
+                all_direct = false;
+                break;
+            };
+            if let Some(&exact) = hole.classes.iter().find(|&&known| known == own)
+                && hole
+                    .scalar
+                    .is_none_or(|range| (range.minimum..=range.maximum).contains(&existing.value))
+            {
+                direct[hi] = EncodeOperand {
+                    class: exact,
+                    value: existing.value,
+                    position: TemplatePosition::Fixed,
+                };
+            } else {
+                all_direct = false;
+                break;
+            }
+        }
+        if all_direct {
+            tried_direct = true;
+            let start = out.len();
+            if let Ok(true) = atom.template.encode_first_into(&direct[..nholes], out) {
+                return Ok(());
+            }
+            out.truncate(start);
+        }
+    }
+    if nholes > MAX_STACK_HOLES || atom.holes.iter().any(|h| h.classes.len() > MAX_STACK_CANDS) {
+        let mut values = BTreeMap::new();
+        for hole in &atom.holes {
+            if let Some(v) = lookup(&hole.name) {
+                values.insert(
+                    hole.name.clone(),
+                    HoleValue {
+                        value: v.value,
+                        class: v.class.map(str::to_owned),
+                        target: v.target,
+                    },
+                );
+            }
+        }
+        let forms = emit_program_forms(program, &values, address)?;
+        let best = forms.first().ok_or_else(|| {
+            AssemblyError::Encode("no encoding accepts the bound operand values".into())
+        })?;
+        out.extend_from_slice(&best.bytes);
+        return Ok(());
+    }
+    let dummy = EncodeOperand {
+        class: "",
+        value: 0,
+        position: TemplatePosition::Fixed,
+    };
+    let mut options = [[dummy; MAX_STACK_CANDS]; MAX_STACK_HOLES];
+    let mut option_lens = [0usize; MAX_STACK_HOLES];
+    let mut first_targeted: Option<usize> = None;
+    for (hi, hole) in atom.holes.iter().enumerate() {
+        let existing =
+            lookup(&hole.name).ok_or_else(|| AssemblyError::Substitution(hole.name.clone()))?;
+        let class = existing
+            .class
+            .map(|class| local_class(architecture, class))
+            .or(hole.declared);
+        if let (Some(target), Some(address)) = (existing.target, address) {
+            let position = hole
+                .position
+                .filter(|position| position.is_position_dependent())
+                .unwrap_or(TemplatePosition::InstructionRelative);
+            let unreachable = || AssemblyError::Unreachable {
+                name: hole.name.clone(),
+                atom: program.text.clone(),
+                address,
+                target,
+                distance: target - i128::from(address),
+            };
+            let value = backend
+                .template_value_for_target(position, address, target)
+                .ok_or_else(unreachable)?;
+            let mut n = 0usize;
+            for &to in &hole.classes {
+                if integer_class(architecture, to) {
+                    options[hi][n] = EncodeOperand {
+                        class: to,
+                        value,
+                        position,
+                    };
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                return Err(unreachable());
+            }
+            option_lens[hi] = n;
+            first_targeted.get_or_insert(hi);
+            continue;
+        }
+        let mut ordered = [""; MAX_STACK_CANDS];
+        let clen = hole.classes.len();
+        ordered[..clen].copy_from_slice(&hole.classes);
+        if let Some(own) = class
+            && let Some(pos) = ordered[..clen].iter().position(|known| *known == own)
+        {
+            ordered[..=pos].rotate_right(1);
+        }
+        let mut n = 0usize;
+        for &to in &ordered[..clen] {
+            if let Some(value) = convert(architecture, class, existing.value, to)
+                && hole
+                    .scalar
+                    .is_none_or(|range| (range.minimum..=range.maximum).contains(&value))
+            {
+                options[hi][n] = EncodeOperand {
+                    class: to,
+                    value,
+                    position: TemplatePosition::Fixed,
+                };
+                n += 1;
+            }
+        }
+        if n == 0 {
+            let spelling = class
+                .and_then(|class| {
+                    backend.format_template_value(architecture.key(), class, existing.value)
+                })
+                .unwrap_or_else(|| existing.value.to_string());
+            return Err(AssemblyError::Value {
+                name: hole.name.clone(),
+                message: format!(
+                    "`{spelling}` is not an operand this instruction accepts here (it takes {})",
+                    hole.classes.join(" or ")
+                ),
+            });
+        }
+        option_lens[hi] = n;
+    }
+    let mut choice = [0usize; MAX_STACK_HOLES];
+    let mut chosen = [dummy; MAX_STACK_HOLES];
+    let mut first_error = None;
+    let mut skip_first = tried_direct;
+    loop {
+        if skip_first {
+            skip_first = false;
+        } else {
+            for i in 0..nholes {
+                chosen[i] = options[i][choice[i]];
+            }
+            match atom.template.encode_first_into(&chosen[..nholes], out) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error.message);
+                }
+            }
+        }
+        let mut position = nholes;
+        loop {
+            if position == 0 {
+                if let (Some(index), Some(address)) = (first_targeted, address) {
+                    let hole = &atom.holes[index];
+                    if let Some(target) = lookup(&hole.name).and_then(|v| v.target) {
+                        return Err(AssemblyError::Unreachable {
+                            name: hole.name.clone(),
+                            atom: program.text.clone(),
+                            address,
+                            target,
+                            distance: target - i128::from(address),
+                        });
+                    }
+                }
+                return Err(AssemblyError::Encode(first_error.unwrap_or_else(|| {
+                    "no encoding accepts the bound operand values".into()
+                })));
+            }
+            position -= 1;
+            choice[position] += 1;
+            if choice[position] < option_lens[position] {
+                break;
+            }
+            choice[position] = 0;
+        }
+    }
 }
 
 /// Check a declared assembly parameter type: an ISA class or a Bsed

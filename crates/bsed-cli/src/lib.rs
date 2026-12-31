@@ -9,6 +9,7 @@ mod container;
 mod diagnostic;
 mod dump;
 mod files;
+mod info;
 mod input;
 mod language;
 #[doc(hidden)]
@@ -16,6 +17,7 @@ pub mod platform;
 mod rewrite;
 mod script;
 mod search;
+mod strings;
 mod symbols;
 
 use std::{
@@ -32,7 +34,7 @@ use color::{ColorChoice, ColorConfig};
 pub fn main() -> ExitCode {
     let stdout_tty = io::stdout().is_terminal();
     let stderr_tty = io::stderr().is_terminal();
-    let mut stdout = BufWriter::new(io::stdout().lock());
+    let mut stdout = BufWriter::with_capacity(64 * 1024, io::stdout().lock());
     let mut stderr = io::stderr().lock();
     ExitCode::from(run_argv_with_tty(
         std::env::args_os().collect(),
@@ -89,6 +91,10 @@ fn run_argv_with_tty(
     stdout_tty: bool,
     stderr_tty: bool,
 ) -> u8 {
+    if argv.len() == 2 && matches!(argv[1].to_str(), Some("-V" | "--version")) {
+        let _ = writeln!(stdout, "bsed {}", env!("CARGO_PKG_VERSION"));
+        return 0;
+    }
     platform::publish::init_umask();
     // The default invocation has the same parser and help as 'bsed search'.
     // Skip leading global color flags so `bsed --no-colors dump file` still
@@ -109,16 +115,17 @@ fn run_argv_with_tty(
     } else {
         clap::ColorChoice::Never
     };
+    let cmd = Cli::command().color(clap_color);
     if let Some(first) = argv.get(first_index) {
         let known = first.to_str().is_some_and(|name| {
             matches!(name, "-h" | "--help" | "-V" | "--version" | "help")
-                || Cli::command().find_subcommand(name).is_some()
+                || cmd.find_subcommand(name).is_some()
         });
         if !known {
             argv.insert(first_index, "search".into());
         }
     }
-    let matches = match Cli::command().color(clap_color).try_get_matches_from(argv) {
+    let matches = match cmd.try_get_matches_from(argv) {
         Ok(matches) => matches,
         Err(error) => {
             let code = error.exit_code() as u8;
@@ -197,6 +204,8 @@ fn execute(
         Command::Extract(args) => return search::run(args, true, color, out, err),
         Command::Asm(args) => asm::run_asm(args, color, out)?,
         Command::Disasm(args) => asm::run_disasm(args, color, out)?,
+        Command::Info(args) => info::run(args, color, out)?,
+        Command::Strings(args) => return strings::run(args, color, out, err),
         Command::Dump(args) => dump::run(args, color, out)?,
         Command::Undump(args) => dump::reverse(args, out)?,
         Command::Diff(args) => return rewrite::delta::diff(args, color, out),

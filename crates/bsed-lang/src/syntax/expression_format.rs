@@ -199,8 +199,11 @@ pub(crate) fn format_rule_source_with_syntax_depth(
 ) -> Result<String, SyntaxError> {
     let normalized = normalize_line_endings(source)?;
     let rule = parse_rule_with_syntax_depth(&normalized, syntax_depth)?;
-    let mut output = format_rule(&rule);
-    append_ordinary_comments(&mut output, ordinary_comments(&normalized));
+    let (leading, trailing) = split_ordinary_comments(&normalized, false);
+    let mut output = String::new();
+    prepend_ordinary_comments(&mut output, leading);
+    output.push_str(&format_rule(&rule));
+    append_ordinary_comments(&mut output, trailing);
     Ok(output)
 }
 /// Validates and formats a complete pattern source without dropping comments.
@@ -213,13 +216,16 @@ pub(crate) fn format_pattern_source_with_syntax_depth(
 ) -> Result<String, SyntaxError> {
     let normalized = normalize_line_endings(source)?;
     let (pattern, predicate) = parse_pattern_with_syntax_depth(&normalized, syntax_depth)?;
-    let mut output = format_pattern(&pattern);
+    let (leading, trailing) = split_ordinary_comments(&normalized, false);
+    let mut output = String::new();
+    prepend_ordinary_comments(&mut output, leading);
+    output.push_str(&format_pattern(&pattern));
     if let Some(predicate) = predicate {
         output.push_str(" where { ");
         output.push_str(&format_expression(&predicate));
         output.push_str(" }");
     }
-    append_ordinary_comments(&mut output, ordinary_comments(&normalized));
+    append_ordinary_comments(&mut output, trailing);
     Ok(output)
 }
 
@@ -234,7 +240,7 @@ pub(crate) fn format_library_source_with_syntax_depth(
 ) -> Result<String, SyntaxError> {
     let normalized = normalize_line_endings(source)?;
     let library = parse_library_with_syntax_depth(&normalized, syntax_depth)?;
-    let comments = ordinary_comments(&normalized);
+    let (leading, trailing) = split_ordinary_comments(&normalized, true);
     let mut declarations = Vec::new();
     for import in &library.imports {
         declarations.push(format!("import {:?} as {}", import.path, import.alias));
@@ -279,9 +285,11 @@ pub(crate) fn format_library_source_with_syntax_depth(
         }
         declarations.push(declaration);
     }
-    let mut output = declarations.join("\n\n");
+    let mut output = String::new();
+    prepend_ordinary_comments(&mut output, leading);
+    output.push_str(&declarations.join("\n\n"));
     output.push('\n');
-    append_ordinary_comments(&mut output, comments);
+    append_ordinary_comments(&mut output, trailing);
     Ok(output)
 }
 
@@ -297,17 +305,41 @@ pub(super) fn normalize_line_endings(source: &str) -> Result<String, SyntaxError
     }
     Ok(source.replace("\r\n", "\n").replace('\r', "\n"))
 }
-pub(super) fn ordinary_comments(source: &str) -> Vec<String> {
-    let mut comments = Vec::new();
+pub(super) fn split_ordinary_comments(
+    source: &str,
+    skip_doc_comments: bool,
+) -> (Vec<String>, Vec<String>) {
+    let mut leading = Vec::new();
+    let mut trailing = Vec::new();
+    let mut saw_code = false;
     for line in source.lines() {
-        if let Some(offset) = line_comment_offset(line) {
-            let comment = line[offset..].trim_end();
-            if !comment.starts_with("///") {
-                comments.push(comment.to_owned());
+        let offset = line_comment_offset(line);
+        let code_part = offset.map_or(line, |o| &line[..o]).trim();
+        let comment = offset.map(|o| line[o..].trim_end());
+        if let Some(comment) = comment {
+            if skip_doc_comments && code_part.is_empty() && comment.starts_with("///") {
+                saw_code = true;
+            } else if !saw_code && code_part.is_empty() {
+                leading.push(comment.to_owned());
+            } else if skip_doc_comments && comment.starts_with("///") {
+                // Mid-line `///` in a library is an ordinary comment, not declaration docs;
+                // emit as `// ...` when moved to a trailing line so reparsing stays idempotent.
+                trailing.push(format!("// {}", &comment[2..]));
+            } else {
+                trailing.push(comment.to_owned());
             }
         }
+        if !code_part.is_empty() {
+            saw_code = true;
+        }
     }
-    comments
+    (leading, trailing)
+}
+pub(super) fn prepend_ordinary_comments(output: &mut String, comments: Vec<String>) {
+    for comment in comments {
+        output.push_str(&comment);
+        output.push('\n');
+    }
 }
 pub(super) fn line_comment_offset(source: &str) -> Option<usize> {
     let mut chars = source.char_indices().peekable();

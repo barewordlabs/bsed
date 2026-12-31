@@ -341,6 +341,93 @@ impl Runtime<'_> {
         *counter = required;
         Ok(())
     }
+
+    pub(super) fn step_branch(&mut self) -> Result<(), BsedError> {
+        self.add("matcher_steps", 1)?;
+        let next = self.boundary_branches.saturating_add(1);
+        if next > self.boundary_branch_limit {
+            return Err(BsedError::ResourceLimit {
+                name: "matcher_steps",
+                configured: self.boundary_branch_limit,
+                required: next,
+            });
+        }
+        self.boundary_branches = next;
+        if next > crate::pattern_library::BACKTRACK_PER_BOUNDARY_FREE {
+            self.step_ambiguous_split()?;
+        }
+        Ok(())
+    }
+
+    /// Charge a true ambiguous backtracking split (overlapping alternation arms
+    /// or multi-state repetition fanout) directly against the cumulative
+    /// backtrack budget with no per-boundary free pass.
+    pub(super) fn step_ambiguous_split(&mut self) -> Result<(), BsedError> {
+        self.charge_ambiguous_splits(1)
+    }
+
+    pub(super) fn charge_ambiguous_splits(&mut self, amount: u64) -> Result<(), BsedError> {
+        let cum = self.cumulative_backtrack.saturating_add(amount);
+        if cum > self.cumulative_backtrack_limit {
+            return Err(BsedError::ResourceLimit {
+                name: "matcher_steps",
+                configured: self.cumulative_backtrack_limit,
+                required: cum,
+            });
+        }
+        self.cumulative_backtrack = cum;
+        Ok(())
+    }
+
+    /// Account for actual bytes scanned by a fast-path repetition run or
+    /// terminator search. Accumulates sub-16 and sub-256 remainders so there
+    /// is no cliff at `254` vs `255`. Rescans (cache eviction, backward jumps,
+    /// or reverse/chained scans) and monotonic scan amplification beyond the
+    /// per-region allowance charge `cumulative_backtrack` smoothly.
+    pub(super) fn charge_scan_work(
+        &mut self,
+        bytes: u64,
+        is_rescan: bool,
+    ) -> Result<(), BsedError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let step_total = self.scan_step_rem.saturating_add(bytes);
+        let steps = step_total / 16;
+        self.scan_step_rem = step_total % 16;
+        if steps > 0 {
+            self.add("matcher_steps", steps)?;
+        }
+        let backtrack_bytes = if is_rescan {
+            bytes
+        } else {
+            let prev = self.monotonic_scan_bytes;
+            let next = prev.saturating_add(bytes);
+            self.monotonic_scan_bytes = next;
+            if next > self.monotonic_scan_allowance {
+                next - prev.max(self.monotonic_scan_allowance)
+            } else {
+                0
+            }
+        };
+        if backtrack_bytes > 0 {
+            self.charge_rescan_splits(backtrack_bytes)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn charge_rescan_splits(&mut self, bytes: u64) -> Result<(), BsedError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let split_total = self.scan_split_rem.saturating_add(bytes);
+        let splits = split_total / 256;
+        self.scan_split_rem = split_total % 256;
+        if splits > 0 {
+            self.charge_ambiguous_splits(splits)?;
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn expression_produces_bool(
@@ -899,13 +986,13 @@ impl CompiledExpression {
 #[derive(Clone, Copy, Default)]
 pub(super) struct RegionStart<'a> {
     pub(super) captures: Option<&'a crate::file_rewrite::FileCaptures>,
-    pub(super) snapshot: usize,
     pub(super) file: u64,
+    pub(super) snapshot_origin: u64,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct EvalContext<'a> {
-    pub(super) captures: &'a BTreeMap<String, EngineCapture>,
+    pub(super) captures: crate::CapturesRef<'a>,
     pub(super) bindings: &'a BTreeMap<String, BindingValue>,
     pub(super) region_start: RegionStart<'a>,
     pub(super) target: Option<&'a TargetFacts>,
@@ -915,6 +1002,7 @@ pub(super) struct EvalContext<'a> {
     pub(super) host_depth: usize,
     pub(super) host_locals: Option<HostLocals<'a>>,
     pub(super) host_type_arguments: Option<&'a BTreeMap<String, super::HostType>>,
+    pub(super) target_unavailable: Option<&'a std::cell::Cell<bool>>,
 }
 
 /// A local frame owns only the bindings introduced or assigned in that scope.
@@ -974,14 +1062,15 @@ impl EvalContext<'_> {
     }
 }
 
-pub(super) fn evaluate_compiled(
+pub(super) fn evaluate_compiled<'a>(
     expression: &Expression,
-    captures: &BTreeMap<String, EngineCapture>,
+    captures: impl Into<crate::CapturesRef<'a>>,
     bindings: &BTreeMap<String, BindingValue>,
     region_start: RegionStart,
     target: Option<&TargetFacts>,
     schema: Option<&RuleSchema>,
 ) -> Result<Value, BsedError> {
+    let captures = captures.into();
     let context = EvalContext {
         captures,
         bindings,
@@ -993,6 +1082,7 @@ pub(super) fn evaluate_compiled(
         host_depth: 0,
         host_locals: None,
         host_type_arguments: None,
+        target_unavailable: None,
     };
     match expression.evaluate(&context)? {
         Value::Capture(name) => capture_value(&name, captures)?
@@ -1002,9 +1092,69 @@ pub(super) fn evaluate_compiled(
         value => Ok(value),
     }
 }
-pub(super) fn evaluate(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evaluate_compiled_guard<'a>(
+    expression: &Expression,
+    captures: impl Into<crate::CapturesRef<'a>>,
+    bindings: &BTreeMap<String, BindingValue>,
+    region_start: RegionStart,
+    target: Option<&TargetFacts>,
+    schema: Option<&RuleSchema>,
+    non_bool_message: &str,
+) -> Result<bool, BsedError> {
+    let captures = captures.into();
+    let missing_target = std::cell::Cell::new(false);
+    let context = EvalContext {
+        captures,
+        bindings,
+        region_start,
+        target,
+        schema,
+        host_functions: None,
+        host_fuel: None,
+        host_depth: 0,
+        host_locals: None,
+        host_type_arguments: None,
+        target_unavailable: Some(&missing_target),
+    };
+    match expression.evaluate(&context) {
+        Ok(Value::Bool(result)) => Ok(result),
+        Ok(Value::Capture(name)) => {
+            capture_value(&name, captures)?
+                .scalar
+                .ok_or(BsedError::UnknownCapture(name))?;
+            Err(BsedError::Evaluation(non_bool_message.into()))
+        }
+        Ok(_) => Err(BsedError::Evaluation(non_bool_message.into())),
+        Err(_) if missing_target.get() => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evaluate_where<'a>(
     source: &str,
-    captures: &BTreeMap<String, EngineCapture>,
+    captures: impl Into<crate::CapturesRef<'a>>,
+    bindings: &BTreeMap<String, BindingValue>,
+    region_start: RegionStart,
+    target: Option<&TargetFacts>,
+    schema: Option<&RuleSchema>,
+    expressions: &CompiledExpressionPlan,
+    non_bool_message: &str,
+) -> Result<bool, BsedError> {
+    let expression = expressions.get(source)?;
+    evaluate_compiled_guard(
+        &expression.expression,
+        captures,
+        bindings,
+        region_start,
+        target,
+        schema,
+        non_bool_message,
+    )
+}
+pub(super) fn evaluate<'a>(
+    source: &str,
+    captures: impl Into<crate::CapturesRef<'a>>,
     bindings: &BTreeMap<String, BindingValue>,
     region_start: RegionStart,
     target: Option<&TargetFacts>,
@@ -1040,7 +1190,7 @@ pub fn evaluate_compiled_bool_expression(
 ) -> Result<bool, BsedError> {
     evaluate_compiled(
         &expression.expression,
-        &BTreeMap::new(),
+        crate::CapturesRef::Empty,
         bindings,
         RegionStart::default(),
         None,
@@ -1055,7 +1205,7 @@ pub fn evaluate_compiled_int_expression(
 ) -> Result<i128, BsedError> {
     evaluate_compiled(
         &expression.expression,
-        &BTreeMap::new(),
+        crate::CapturesRef::Empty,
         bindings,
         RegionStart::default(),
         None,
@@ -1070,7 +1220,7 @@ pub fn evaluate_compiled_binding_expression(
 ) -> Result<BindingValue, BsedError> {
     evaluate_compiled(
         &expression.expression,
-        &BTreeMap::new(),
+        crate::CapturesRef::Empty,
         bindings,
         RegionStart::default(),
         None,
@@ -1088,9 +1238,8 @@ pub fn evaluate_compiled_binding_expression_with_functions(
     functions: &BTreeMap<String, CompiledHostFunction>,
     fuel: &std::cell::Cell<usize>,
 ) -> Result<BindingValue, BsedError> {
-    let captures = BTreeMap::new();
     let context = EvalContext {
-        captures: &captures,
+        captures: crate::CapturesRef::Empty,
         bindings,
         region_start: RegionStart::default(),
         target: None,
@@ -1100,6 +1249,7 @@ pub fn evaluate_compiled_binding_expression_with_functions(
         host_depth: 0,
         host_locals: None,
         host_type_arguments: None,
+        target_unavailable: None,
     };
     expression.expression.evaluate(&context)?.into_binding()
 }
@@ -1152,10 +1302,9 @@ fn evaluate_host_expression(
         bound = expression.bind_host_values(bindings)?;
         &bound
     };
-    let captures = BTreeMap::new();
     let scalars = BTreeMap::new();
     let context = EvalContext {
-        captures: &captures,
+        captures: crate::CapturesRef::Empty,
         bindings: &scalars,
         region_start: RegionStart::default(),
         target: None,
@@ -1165,6 +1314,7 @@ fn evaluate_host_expression(
         host_depth: 0,
         host_locals: None,
         host_type_arguments: None,
+        target_unavailable: None,
     };
     value_for_host_type(
         &expression.expression.evaluate(&context)?,
@@ -2432,20 +2582,52 @@ impl Expression {
                 right,
             } => {
                 if *operator == "&&" {
-                    let left = left.evaluate(context)?.into_bool()?;
-                    return if left {
-                        Ok(Value::Bool(right.evaluate(context)?.into_bool()?))
-                    } else {
-                        Ok(Value::Bool(false))
+                    let left_missing = match left.evaluate(context) {
+                        Ok(value) => {
+                            if !value.into_bool()? {
+                                return Ok(Value::Bool(false));
+                            }
+                            false
+                        }
+                        Err(_) if context.target_unavailable.is_some_and(std::cell::Cell::get) => {
+                            context.target_unavailable.unwrap().set(false);
+                            true
+                        }
+                        Err(err) => return Err(err),
                     };
+                    let right_val = right.evaluate(context)?.into_bool()?;
+                    if !right_val {
+                        return Ok(Value::Bool(false));
+                    }
+                    if left_missing {
+                        context.target_unavailable.unwrap().set(true);
+                        return Err(BsedError::Range);
+                    }
+                    return Ok(Value::Bool(true));
                 }
                 if *operator == "||" {
-                    let left = left.evaluate(context)?.into_bool()?;
-                    return if left {
-                        Ok(Value::Bool(true))
-                    } else {
-                        Ok(Value::Bool(right.evaluate(context)?.into_bool()?))
+                    let left_missing = match left.evaluate(context) {
+                        Ok(value) => {
+                            if value.into_bool()? {
+                                return Ok(Value::Bool(true));
+                            }
+                            false
+                        }
+                        Err(_) if context.target_unavailable.is_some_and(std::cell::Cell::get) => {
+                            context.target_unavailable.unwrap().set(false);
+                            true
+                        }
+                        Err(err) => return Err(err),
                     };
+                    let right_val = right.evaluate(context)?.into_bool()?;
+                    if right_val {
+                        return Ok(Value::Bool(true));
+                    }
+                    if left_missing {
+                        context.target_unavailable.unwrap().set(true);
+                        return Err(BsedError::Range);
+                    }
+                    return Ok(Value::Bool(false));
                 }
                 apply_operator(
                     operator,
@@ -2515,11 +2697,41 @@ impl Expression {
                 owned_value(value, value_type, context)
             }
             Self::Member { receiver, name } => {
-                if let Some(qualified) = self.qualified_name()
+                // Only check declared qualified constants (`Enum.Variant` or
+                // extended format/arch names) when schema/target can declare them,
+                // avoiding per-boundary `String` allocations in `where` clauses.
+                let may_have_declared = context.target.is_some()
+                    || context.schema.is_some_and(|s| {
+                        !s.enums().is_empty()
+                            || !s.format_extensions().is_empty()
+                            || !s.arch_extensions().is_empty()
+                    });
+                if may_have_declared
+                    && let Some(qualified) = self.qualified_name()
                     && !qualified.starts_with("self.")
                     && let Some(value) = resolve_declared_constant(&qualified, context)?
                 {
                     return Ok(value);
+                }
+                // Zero-allocation fast path for `cap.value` / `cap.len` / `cap.pos`
+                // / `cap.end` / `cap.count` / `cap.target` in `where` predicates
+                // without materializing `Value::Capture(String)`.
+                if let Self::Name(cap_name) = receiver.as_ref()
+                    && !context.has_local(cap_name)
+                    && cap_name != "self"
+                    && !context.bindings.contains_key(cap_name)
+                    && context
+                        .region_start
+                        .captures
+                        .and_then(|c| c.arguments.get(cap_name.as_str()))
+                        .is_none()
+                {
+                    if context.captures.contains_key(cap_name) {
+                        return evaluate_capture_member(cap_name, name, context);
+                    }
+                    if let Some((full_name, _)) = context.captures.unique_suffix(cap_name) {
+                        return evaluate_capture_member(full_name, name, context);
+                    }
                 }
                 evaluate_member(receiver.evaluate(context)?, name, context)
             }
@@ -2630,10 +2842,9 @@ impl Expression {
                     )));
                 }
             }
-            let captures = BTreeMap::new();
             let scalars = BTreeMap::new();
             let nested = EvalContext {
-                captures: &captures,
+                captures: crate::CapturesRef::Empty,
                 bindings: &scalars,
                 region_start: RegionStart::default(),
                 target: None,
@@ -2646,6 +2857,7 @@ impl Expression {
                     parent: None,
                 }),
                 host_type_arguments: Some(&type_arguments),
+                target_unavailable: None,
             };
             return owned_value(
                 function.body.expression.evaluate(&nested)?,
@@ -2799,71 +3011,94 @@ pub(super) fn parse_string_encoding(name: &str) -> Result<StringEncoding, BsedEr
     }
 }
 
+fn evaluate_capture_member(
+    capture_name: &str,
+    name: &str,
+    context: &EvalContext<'_>,
+) -> Result<Value, BsedError> {
+    let capture = capture_value(capture_name, context.captures)?;
+    let file_bytes = context.region_start.captures.and_then(|c| {
+        // A named capture may also be reached through its unqualified suffix.
+        c.bytes.get(capture_name).or_else(|| {
+            let suffix_len = capture_name.len();
+            c.bytes
+                .iter()
+                .find(|(k, _)| {
+                    k.len() > suffix_len
+                        && k.as_bytes()[k.len() - suffix_len - 1] == b'.'
+                        && k.ends_with(capture_name)
+                })
+                .map(|(_, v)| v)
+        })
+    });
+    let length = file_bytes.map_or(capture.bytes.len(), |s| s.len);
+    match name {
+        "bytes" => Ok(file_bytes.map_or_else(
+            || Value::Bytes(crate::host_bytes::ByteValue::from_slice(capture.bytes)),
+            |s| Value::FileBytes(s.clone()),
+        )),
+        "value" => capture
+            .scalar
+            .map(Value::Int)
+            .ok_or_else(|| BsedError::UnknownCapture(format!("{capture_name}.value"))),
+        "len" => Ok(Value::Int(length as i128)),
+        "count" => capture
+            .count
+            .map(|value| Value::Int(i128::from(value)))
+            .ok_or_else(|| BsedError::UnknownCapture(format!("{capture_name}.count"))),
+        // The place a position-dependent operand reaches, in the same signed
+        // region coordinates as `pos` (negative if reaching before the region).
+        // A child capture named `target` keeps its meaning; inside a `where`
+        // predicate, a non-position-dependent assembly operand (e.g. `jmp rax`
+        // matched by untyped `jmp $t`) rejects the candidate without aborting
+        // the scan or allocating.
+        "target" if capture.target.is_some() => Ok(Value::Int(
+            capture.target.unwrap() - i128::from(context.region_start.file),
+        )),
+        "target" if capture.assembly_type.is_some() => {
+            if let Some(flag) = context.target_unavailable {
+                flag.set(true);
+                Err(BsedError::Range)
+            } else {
+                Err(BsedError::UnknownCapture(format!("{capture_name}.target")))
+            }
+        }
+        "pos" => {
+            let pos = capture
+                .offset
+                .checked_add(context.region_start.snapshot_origin)
+                .and_then(|abs| abs.checked_sub(context.region_start.file))
+                .ok_or(BsedError::Range)?;
+            Ok(Value::Int(i128::from(pos)))
+        }
+        "end" => {
+            let pos = capture
+                .offset
+                .checked_add(context.region_start.snapshot_origin)
+                .and_then(|abs| abs.checked_sub(context.region_start.file))
+                .ok_or(BsedError::Range)?;
+            Ok(Value::Int(i128::from(
+                pos.checked_add(length as u64).ok_or(BsedError::Range)?,
+            )))
+        }
+        _ => {
+            let child = format!("{capture_name}.{name}");
+            if context.captures.contains_key(&child) {
+                Ok(Value::Capture(child))
+            } else {
+                Err(BsedError::UnknownCapture(child))
+            }
+        }
+    }
+}
+
 pub(super) fn evaluate_member(
     receiver: Value,
     name: &str,
     context: &EvalContext<'_>,
 ) -> Result<Value, BsedError> {
     match receiver {
-        Value::Capture(capture_name) => {
-            let capture = capture_value(&capture_name, context.captures)?;
-            let file_bytes = context.region_start.captures.and_then(|c| {
-                // A named capture may also be reached through its unqualified suffix.
-                c.bytes.get(&capture_name).or_else(|| {
-                    let suffix = format!(".{capture_name}");
-                    c.bytes
-                        .iter()
-                        .find(|(k, _)| k.ends_with(&suffix))
-                        .map(|(_, v)| v)
-                })
-            });
-            let length = file_bytes.map_or(capture.bytes.len(), |s| s.len);
-            match name {
-                "bytes" => Ok(file_bytes.map_or_else(
-                    || Value::Bytes(capture.bytes.clone().into()),
-                    |s| Value::FileBytes(s.clone()),
-                )),
-                "value" => capture
-                    .scalar
-                    .map(Value::Int)
-                    .ok_or_else(|| BsedError::UnknownCapture(format!("{capture_name}.value"))),
-                "len" => Ok(Value::Int(length as i128)),
-                "count" => capture
-                    .count
-                    .map(|value| Value::Int(i128::from(value)))
-                    .ok_or_else(|| BsedError::UnknownCapture(format!("{capture_name}.count"))),
-                // The place a position-dependent operand reaches, in the
-                // same region coordinates as `pos`.
-                // A child capture named `target` keeps its meaning.
-                "target" if capture.target.is_some() => capture
-                    .target
-                    .and_then(|target| target.checked_sub(context.region_start.file))
-                    .map(|target| Value::Int(i128::from(target)))
-                    .ok_or(BsedError::Range),
-                "pos" => Ok(Value::Int(i128::from(
-                    capture
-                        .offset
-                        .checked_sub(context.region_start.snapshot as u64)
-                        .ok_or(BsedError::Range)?,
-                ))),
-                "end" => Ok(Value::Int(i128::from(
-                    capture
-                        .offset
-                        .checked_sub(context.region_start.snapshot as u64)
-                        .ok_or(BsedError::Range)?
-                        .checked_add(length as u64)
-                        .ok_or(BsedError::Range)?,
-                ))),
-                _ => {
-                    let child = format!("{capture_name}.{name}");
-                    if context.captures.contains_key(&child) {
-                        Ok(Value::Capture(child))
-                    } else {
-                        Err(BsedError::UnknownCapture(child))
-                    }
-                }
-            }
-        }
+        Value::Capture(capture_name) => evaluate_capture_member(&capture_name, name, context),
         Value::FileBytes(bytes) => match name {
             "bytes" => Ok(Value::FileBytes(bytes)),
             "len" => Ok(Value::Int(bytes.len as i128)),

@@ -415,6 +415,7 @@ fn in_place_preserves_execute_permissions_and_refuses_a_locked_file() {
     holder.lock().unwrap();
     bsed(dir.path(), &args, b"", 2);
     assert_eq!(fs::read(&path).unwrap(), [1]);
+    holder.unlock().unwrap();
     drop(holder);
     bsed(dir.path(), &args, b"", 0);
     assert_eq!(

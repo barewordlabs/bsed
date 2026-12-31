@@ -41,6 +41,7 @@ pub mod syntax;
 pub use syntax::PatternParameterType;
 
 mod assembly;
+mod capture_map;
 pub use assembly::{
     ArchitectureInfo, AssemblyBackend, AssemblyHoleShape, AssemblyHoleType, BackendTemplateError,
     ClassInfo, ClassKind, CompiledTemplate, DescribedInstruction, EncodeOperand,
@@ -48,6 +49,9 @@ pub use assembly::{
     TemplateDomain, TemplateHoleSpec, TemplatePosition, active_backend, assemble_instructions,
     assemble_instructions_at, assembly_architectures, assembly_hole_shapes, check_assembly_atom,
     is_instruction_span, register_assembly_backend, try_register_assembly_backend,
+};
+pub(crate) use capture_map::{
+    CaptureBytes, CaptureKeys, CaptureMap, CaptureView, CapturesRef, SmallStr, StateCapture,
 };
 mod facade;
 pub(crate) use facade::file_rewrite;
@@ -104,7 +108,8 @@ pub use pattern_library::{
 };
 pub(crate) use pattern_library::{
     find_matches_with_target_compiled, match_rule_with_target_compiled,
-    scan_match_page_with_target_compiled,
+    scan_match_page_with_target_compiled, scan_region_visit_spans_compiled,
+    scan_region_visit_with_target_compiled,
 };
 
 mod guarded_rewriting;
@@ -114,10 +119,10 @@ use guarded_rewriting::{emit, rewrite_rule_with_target};
 pub use guarded_rewriting::{rewrite_guarded_rule, rewrite_guarded_rule_compiled};
 use pattern_library::{
     compare_states, decode_scalar, encode_scalar, lex_greatest, lex_smallest, match_atom,
-    match_bytes, match_named, match_pattern, match_scalar, match_sequence, match_term,
-    minimum_atom_width, minimum_pattern_width, repetition_counts, scalar_for_atom,
+    match_bytes, match_named, match_pattern, match_scalar, match_term, repetition_counts,
+    scalar_for_atom,
 };
-use value_model::{add_external, assembly_values};
+use value_model::add_external;
 mod value_model;
 pub use expression_parser::{
     CompiledExpression, CompiledHostFunction, HostExpressionAst, HostMatchPattern,
@@ -127,10 +132,11 @@ pub use expression_parser::{
     evaluate_compiled_int_expression, evaluate_int_expression,
 };
 use expression_parser::{
-    EvalContext, ExprToken, Expression, evaluate, evaluate_compiled, guarded_arms, lex_expression,
-    lex_literal_bytes, lex_string, ordinary_emission, parse_expression,
-    parse_expression_with_syntax_depth, rule_emission_groups, source_expression_error,
-    validate_expression_context, validate_pattern_expressions, validate_rule_expressions,
+    EvalContext, ExprToken, Expression, evaluate, evaluate_compiled, evaluate_compiled_guard,
+    evaluate_where, guarded_arms, lex_expression, lex_literal_bytes, lex_string, ordinary_emission,
+    parse_expression, parse_expression_with_syntax_depth, rule_emission_groups,
+    source_expression_error, validate_expression_context, validate_pattern_expressions,
+    validate_rule_expressions,
 };
 use value_model::{Value, ValueKind, host_operator};
 
@@ -141,7 +147,6 @@ use expression_parser::{
     slice_value,
 };
 use guarded_rewriting::apply_non_overlapping;
-use pattern_library::qualify;
 pub use program::{ProgramItem, ProgramStatement};
 use value_model::{
     apply_operator, arithmetic_failure, binding_value, capture_value, checked, fact_value,

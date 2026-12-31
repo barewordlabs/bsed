@@ -29,12 +29,14 @@ pub fn help_styles() -> Styles {
   bsed '50 4b 03 04' archive.zip                         Find hex bytes (search is default)
   bsed 'ab ?? c? ?4' data.bin -C 8                       Wildcard bytes & nibbles with context
   bsed -Fi 'version' assets/ -l0                         Case-insensitive UTF-8 search
+  bsed info app                                          Inspect ELF/Mach-O/PE/Wasm sections & symbols
+  bsed strings firmware.bin                              Extract ASCII & UTF-16LE strings with offsets/VMAs
   bsed --asm 'add ecx, 1; add edx, 1' app.bin            Search assembly instructions
   bsed asm --arch arm64 'add x1, x1, #1; ret'            Assemble instructions to hex or raw bytes
-  bsed disasm --section .text app.bin                    Disassemble an ELF/Mach-O/PE section
+  bsed disasm --section .text app.bin                    Disassemble with symbol labels & annotations
   bsed dump -s 0x20 -l 64 image.bin                      Colorized hex + ASCII dump
   bsed patch data.bin --find '00 01' --replace '00 02'   Safe dry-run patch preview
-  bsed diff old.bin new.bin --patch -o changes.json      Export a checked, reversible patch
+  bsed diff old.bin new.bin --section .text --disasm     Assembly-aware section diff
   bsed cheatsheet                                        Full practical quick-reference guide
 
 Built-in --asm covers 8 mainstream processor families (x86/x86-16/x86_64, arm64/arm64e, arm32/thumb, riscv, wasm, mips, powerpc, ebpf); 17 additional ISAs are available from source via `cargo install --git https://github.com/barewordlabs/bsed bsed-all-isas` (installs `bsed-all`).
@@ -88,14 +90,34 @@ pub enum Command {
   bsed asm 'add x1, x1, #1; ret'
   bsed asm --arch x86_64 --at 0x1000 'jmp 0x1010'
   bsed asm --arch riscv64 --raw 'addi a0, a0, 1; ret' -o snippet.bin
+  bsed asm --classes --arch arm64
   bsed asm --list")]
     Asm(Asm),
-    /// Disassemble bytes or an ELF/Mach-O/PE section using the built-in ISA codecs.
+    /// Disassemble bytes, a section, a symbol, or a VMA using the built-in ISA codecs.
     #[command(after_help = "Examples:
   bsed disasm --section .text app
+  bsed disasm --symbol main app
+  bsed disasm --vma 0x100000700 -n 20 app
   bsed disasm --arch arm64 -s 0x1000 -l 64 firmware.bin
-  bsed asm --raw 'nop; ret' | bsed disasm --arch x86_64")]
+  bsed asm --arch x86_64 --raw 'nop; ret' | bsed disasm --arch x86_64")]
     Disasm(Disasm),
+    /// Inspect ELF, Mach-O, PE, or WebAssembly headers, sections, symbols, imports, and exports.
+    #[command(
+        visible_alias = "inspect",
+        after_help = "Examples:
+  bsed info app
+  bsed info app --symbols --filter main
+  bsed info /bin/ls --arch x86_64 --imports
+  bsed info module.wasm --json"
+    )]
+    Info(Info),
+    /// Extract printable ASCII, UTF-8, and UTF-16LE/BE strings in constant memory.
+    #[command(after_help = "Examples:
+  bsed strings firmware.bin
+  bsed strings app --section .rodata --vma
+  bsed strings binaries/ -g '*.dll' --encoding both -n 6 --json
+  bsed strings app --plain | grep -i version")]
+    Strings(Strings),
     /// Print a colorized hex/ASCII dump, bit dump (-b), or plain hex (-p).
     #[command(after_help = "Examples:
   bsed dump -s 0x20 -l 64 image.bin       Hex + ASCII slice starting at 0x20
@@ -350,6 +372,9 @@ pub struct Search {
     /// Disassemble matched bytes alongside hex output (and add `disasm` in --json).
     #[arg(long, help_heading = "Output Format")]
     pub disasm: bool,
+    /// Display resolved virtual memory addresses (and include `vma` in --json).
+    #[arg(long, help_heading = "Output Format")]
+    pub vma: bool,
     /// Show up to N surrounding bytes on either side of each match.
     #[arg(
         short = 'C',
@@ -410,7 +435,7 @@ pub struct Search {
         help_heading = "Filtering & Traversal"
     )]
     pub threads: usize,
-    /// Start searching at this absolute byte offset in each input.
+    /// Start searching at this byte offset (section-relative when --section is set).
     #[arg(
         short = 's',
         long,
@@ -419,19 +444,149 @@ pub struct Search {
         help_heading = "Byte Range"
     )]
     pub offset: u64,
-    /// Search at most this many bytes in each input.
+    /// Search at most this many bytes (clamped to section size when --section is set).
     #[arg(long, value_parser = number, help_heading = "Byte Range")]
     pub length: Option<u64>,
-    /// Limit search to an ELF, Mach-O, or PE section (e.g. .text, __TEXT,__text).
+    /// Limit search to an ELF, Mach-O, PE, or Wasm section (e.g. .text, __TEXT,__text, code).
+    #[arg(long, value_name = "NAME", help_heading = "Byte Range")]
+    pub section: Option<String>,
+    /// Limit search to a named ELF, Mach-O, PE, or Wasm symbol (e.g. main).
     #[arg(
         long,
         value_name = "NAME",
-        conflicts_with_all = ["offset", "length"],
+        conflicts_with = "section",
         help_heading = "Byte Range"
     )]
-    pub section: Option<String>,
+    pub symbol: Option<String>,
     #[command(flatten)]
     pub language: Language,
+}
+
+#[derive(Args)]
+pub struct Info {
+    /// Input ELF, Mach-O, PE, or WebAssembly file.
+    pub input: PathBuf,
+    /// Select a universal Mach-O slice (e.g. arm64, x86_64).
+    #[arg(short = 'a', long, value_name = "ARCH")]
+    pub arch: Option<String>,
+    /// Show section table.
+    #[arg(long)]
+    pub sections: bool,
+    /// Show defined symbols.
+    #[arg(long)]
+    pub symbols: bool,
+    /// Show imported symbols.
+    #[arg(long)]
+    pub imports: bool,
+    /// Show exported symbols.
+    #[arg(long)]
+    pub exports: bool,
+    /// Show summary, sections, symbols, imports, and exports.
+    #[arg(long)]
+    pub all: bool,
+    /// Filter sections, symbols, imports, and exports by case-insensitive substring.
+    #[arg(long, value_name = "TEXT")]
+    pub filter: Option<String>,
+    /// Emit structured JSON metadata.
+    #[arg(long)]
+    pub json: bool,
+    /// Write output to a new file. The default is stdout.
+    #[arg(short, long, value_name = "FILE")]
+    pub output: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, ValueEnum, Default)]
+pub enum StringEncodingMode {
+    /// Printable 7-bit ASCII runs.
+    Ascii,
+    /// Valid printable UTF-8 runs.
+    Utf8,
+    /// Printable UTF-16 little-endian runs (Windows PE / UEFI).
+    Utf16le,
+    /// Printable UTF-16 big-endian runs.
+    Utf16be,
+    /// Both ASCII and UTF-16LE in a single streaming pass (default).
+    #[default]
+    Both,
+    /// UTF-8, UTF-16LE, and UTF-16BE in a single streaming pass.
+    All,
+}
+
+#[derive(Args)]
+pub struct Strings {
+    /// Files or directories to scan, or - for stdin.
+    #[arg(value_name = "PATH")]
+    pub paths: Vec<PathBuf>,
+    /// Minimum string length in characters (default 4).
+    #[arg(short = 'n', long = "min-len", default_value_t = 4, value_name = "N")]
+    pub min_len: usize,
+    /// String encodings to scan (default: both = ascii + utf16le).
+    #[arg(short = 'e', long, value_enum, default_value_t = StringEncodingMode::Both)]
+    pub encoding: StringEncodingMode,
+    /// Limit scanning to an ELF, Mach-O, PE, or Wasm section (e.g. .rodata, __TEXT,__cstring).
+    #[arg(long, value_name = "NAME", help_heading = "Byte Range")]
+    pub section: Option<String>,
+    /// Select a universal Mach-O slice when scanning a --section (e.g. arm64, x86_64).
+    #[arg(
+        long,
+        value_name = "ARCH",
+        requires = "section",
+        help_heading = "Byte Range"
+    )]
+    pub arch: Option<String>,
+    /// Display virtual memory addresses instead of file offsets when mapped.
+    #[arg(long, help_heading = "Output Format")]
+    pub vma: bool,
+    /// Print only extracted string text, one per line (no offsets or tags).
+    #[arg(
+        long,
+        visible_alias = "raw",
+        conflicts_with = "json",
+        help_heading = "Output Format"
+    )]
+    pub plain: bool,
+    /// Emit one JSON object per string.
+    #[arg(long, help_heading = "Output Format")]
+    pub json: bool,
+    /// Stop after N strings per input.
+    #[arg(
+        short = 'm',
+        long,
+        value_name = "N",
+        help_heading = "Filtering & Traversal"
+    )]
+    pub max_count: Option<u64>,
+    /// Include paths matching a glob, or exclude with !GLOB. Repeatable.
+    #[arg(
+        short = 'g',
+        long,
+        value_name = "GLOB",
+        help_heading = "Filtering & Traversal"
+    )]
+    pub glob: Vec<String>,
+    /// Include hidden files when scanning directories.
+    #[arg(long, help_heading = "Filtering & Traversal")]
+    pub hidden: bool,
+    /// Disregard ignore files such as .gitignore and .ignore.
+    #[arg(long, help_heading = "Filtering & Traversal")]
+    pub no_ignore: bool,
+    /// Follow symbolic links during directory traversal.
+    #[arg(short = 'L', long, help_heading = "Filtering & Traversal")]
+    pub follow: bool,
+    /// Number of parallel worker threads for directory scan (0 = automatic, 1 = sequential).
+    #[arg(
+        short = 'j',
+        long,
+        default_value_t = 0,
+        value_name = "N",
+        help_heading = "Filtering & Traversal"
+    )]
+    pub threads: usize,
+    /// Write results to a new file. The default is stdout.
+    #[arg(short, long, value_name = "FILE", help_heading = "Output Format")]
+    pub output: Option<PathBuf>,
+    #[command(flatten)]
+    pub range: RangeArgs,
 }
 
 #[derive(Args)]
@@ -446,9 +601,12 @@ pub struct Asm {
     #[arg(
         long,
         visible_alias = "list-archs",
-        conflicts_with_all = ["instructions", "arch", "raw", "spaced"]
+        conflicts_with_all = ["instructions", "arch", "raw", "spaced", "classes"]
     )]
     pub list: bool,
+    /// List operand classes for --arch (or inspect hole classes/domains of an assembly template).
+    #[arg(long, conflicts_with_all = ["raw", "spaced"])]
+    pub classes: bool,
     /// Virtual/PC base address for PC-relative branches and loads (default 0).
     #[arg(long = "base", visible_alias = "at", value_parser = number, default_value = "0", value_name = "ADDRESS")]
     pub base: u64,
@@ -474,17 +632,32 @@ pub struct Disasm {
     /// Target processor architecture (auto-detected from ELF/Mach-O/PE/Wasm headers when omitted).
     #[arg(short = 'a', long, value_name = "ARCH")]
     pub arch: Option<String>,
-    /// Disassemble a named ELF, Mach-O, or PE section (e.g. .text, __TEXT,__text).
+    /// Disassemble a named ELF, Mach-O, PE, or Wasm section (e.g. .text, __TEXT,__text, code).
+    #[arg(long, value_name = "NAME", help_heading = "Byte Range")]
+    pub section: Option<String>,
+    /// Start disassembly at this virtual memory address (ELF/Mach-O/PE).
+    #[arg(
+        long,
+        value_parser = number,
+        value_name = "ADDRESS",
+        conflicts_with_all = ["section", "offset"],
+        help_heading = "Byte Range"
+    )]
+    pub vma: Option<u64>,
+    /// Disassemble a named symbol/function (e.g. main).
     #[arg(
         long,
         value_name = "NAME",
-        conflicts_with_all = ["offset", "length"],
+        conflicts_with_all = ["section", "vma", "offset"],
         help_heading = "Byte Range"
     )]
-    pub section: Option<String>,
+    pub symbol: Option<String>,
     /// Override display base address (default: section VMA for ELF/Mach-O/PE, else file offset).
     #[arg(long = "base", visible_alias = "va", value_parser = number, value_name = "ADDRESS")]
     pub base: Option<u64>,
+    /// Disable inline `<symbol>:` labels and branch-target annotations.
+    #[arg(long)]
+    pub no_symbols: bool,
     /// Decode at most N instructions.
     #[arg(short = 'n', long, value_name = "N")]
     pub count: Option<usize>,
@@ -530,14 +703,39 @@ pub struct Dump {
     /// Bytes per hex group (default 2, 0 for one continuous group).
     #[arg(short = 'g', long, value_name = "N")]
     pub group: Option<usize>,
-    /// Dump a named ELF, Mach-O, or PE section (e.g. .rodata, __TEXT,__cstring).
+    /// Dump a named ELF, Mach-O, PE, or Wasm section (e.g. .rodata, __TEXT,__cstring, code).
     #[arg(
         long,
         value_name = "NAME",
-        conflicts_with_all = ["offset", "length", "reverse"],
+        conflicts_with = "reverse",
         help_heading = "Byte Range"
     )]
     pub section: Option<String>,
+    /// Start dump at this virtual memory address (ELF/Mach-O/PE).
+    #[arg(
+        long,
+        value_parser = number,
+        value_name = "ADDRESS",
+        conflicts_with_all = ["reverse", "section", "offset"],
+        help_heading = "Byte Range"
+    )]
+    pub vma: Option<u64>,
+    /// Dump the bytes of a named symbol (e.g. main).
+    #[arg(
+        long,
+        value_name = "NAME",
+        conflicts_with_all = ["reverse", "section", "vma", "offset"],
+        help_heading = "Byte Range"
+    )]
+    pub symbol: Option<String>,
+    /// Select a universal Mach-O slice when using --section, --vma, or --symbol (e.g. arm64, x86_64).
+    #[arg(
+        long,
+        value_name = "ARCH",
+        conflicts_with = "reverse",
+        help_heading = "Byte Range"
+    )]
+    pub arch: Option<String>,
     #[command(flatten)]
     pub range: RangeArgs,
 }
@@ -564,6 +762,15 @@ pub struct Diff {
     pub before: PathBuf,
     /// Updated binary, or - for stdin.
     pub after: PathBuf,
+    /// Limit diff to a named ELF, Mach-O, PE, or Wasm section (e.g. .text, __TEXT,__text).
+    #[arg(long, value_name = "NAME")]
+    pub section: Option<String>,
+    /// Target architecture (for --disasm or universal Mach-O slice selection).
+    #[arg(short = 'a', long, value_name = "ARCH")]
+    pub arch: Option<String>,
+    /// Disassemble before/after bytes for each diff hunk.
+    #[arg(long, conflicts_with = "quiet")]
+    pub disasm: bool,
     /// Emit a checked JSON edit step for bsed apply.
     #[arg(long, visible_alias = "patch", group = "format")]
     pub json: bool,
@@ -619,6 +826,13 @@ pub struct Destination {
         help_heading = "Output & Dry Run"
     )]
     pub json: bool,
+    /// Disassemble before/after bytes in dry-run previews (and add `before_disasm`/`after_disasm` in --json).
+    #[arg(
+        long,
+        conflicts_with_all = ["in_place", "output"],
+        help_heading = "Output & Dry Run"
+    )]
+    pub disasm: bool,
     /// Print the planned offsets and before/after bytes (default).
     #[arg(long, group = "destination", help_heading = "Output & Dry Run")]
     pub dry_run: bool,
@@ -666,13 +880,8 @@ pub struct RewriteOptions {
     /// Allow replacements to grow or shrink the file.
     #[arg(long, help_heading = "Safety & Bounds")]
     pub resize: bool,
-    /// Limit rewriting to a named ELF, Mach-O, or PE section (e.g. .text, __TEXT,__text).
-    #[arg(
-        long,
-        value_name = "NAME",
-        conflicts_with_all = ["offset", "length"],
-        help_heading = "Byte Range"
-    )]
+    /// Limit rewriting to a named ELF, Mach-O, PE, or Wasm section (e.g. .text, __TEXT,__text, code).
+    #[arg(long, value_name = "NAME", help_heading = "Byte Range")]
     pub section: Option<String>,
     #[command(flatten)]
     pub range: RangeArgs,
@@ -681,20 +890,29 @@ pub struct RewriteOptions {
 }
 
 #[derive(Args)]
-#[command(group(clap::ArgGroup::new("location").required(true).args(["find", "at"])),
-    group(clap::ArgGroup::new("replacement").required(true).args(["replace", "emit"])))]
+#[command(group(clap::ArgGroup::new("location").required(true).args(["find", "at", "vma", "symbol"])),
+    group(clap::ArgGroup::new("replacement").required(true).args(["replace", "emit", "nop"])))]
 pub struct Patch {
     /// File to patch, or - for stdin.
     pub input: PathBuf,
     /// Find this hex sequence, Bsed pattern, or --asm instruction sequence.
     #[arg(long, value_name = "PATTERN")]
     pub find: Option<String>,
-    /// Replace bytes at this absolute offset.
+    /// Replace bytes at this absolute file offset.
     #[arg(long, value_parser = number, conflicts_with_all = ["offset", "length", "section", "expect", "all", "library", "definitions", "bindings", "enums", "emit", "target", "stdlib"])]
     pub at: Option<u64>,
+    /// Replace bytes at this virtual memory address (ELF/Mach-O/PE).
+    #[arg(long, value_parser = number, value_name = "ADDRESS", conflicts_with_all = ["offset", "length", "section", "expect", "all", "library", "definitions", "bindings", "enums", "emit", "target", "stdlib"])]
+    pub vma: Option<u64>,
+    /// Replace bytes starting at this named symbol (ELF, Mach-O, PE, or Wasm).
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["offset", "length", "section", "expect", "all", "library", "definitions", "bindings", "enums", "emit", "target", "stdlib"])]
+    pub symbol: Option<String>,
     /// Replacement bytes in hex, UTF-8 with --text, or instructions with --asm. Empty deletes.
     #[arg(long, value_name = "BYTES", allow_hyphen_values = true)]
     pub replace: Option<String>,
+    /// Fill the replaced span with canonical architecture NOP instructions.
+    #[arg(long, conflicts_with = "text")]
+    pub nop: bool,
     /// Use a Bsed emission, including captures, expressions or guarded arms.
     #[arg(
         long,
@@ -703,11 +921,11 @@ pub struct Patch {
         value_name = "EMISSION"
     )]
     pub emit: Option<String>,
-    /// Check these original bytes before applying an offset edit.
-    #[arg(long, requires = "at", conflicts_with = "remove", value_name = "BYTES")]
+    /// Check these original bytes before applying an offset/VMA/symbol edit.
+    #[arg(long, conflicts_with_all = ["remove", "find"], value_name = "BYTES")]
     pub expect_bytes: Option<String>,
-    /// Number of original bytes to replace at --at (0 inserts).
-    #[arg(long, requires = "at", value_parser = number)]
+    /// Number of original bytes to replace at --at/--vma/--symbol (0 inserts).
+    #[arg(long, conflicts_with = "find", value_parser = number)]
     pub remove: Option<u64>,
     /// Interpret find, replacement, and expected bytes as literal UTF-8.
     #[arg(short = 'F', long)]

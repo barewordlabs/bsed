@@ -196,7 +196,7 @@ impl SourceDiagnostic {
             for help in &analysis.helps {
                 write_help(out, p, help)?;
             }
-            if detail.architecture.is_none() {
+            if detail.architecture.is_none() && !detail.message.contains("remove `:") {
                 write_help(
                     out,
                     p,
@@ -305,7 +305,7 @@ fn locate_span(
                             None
                         }
                     })
-                    .or_else(|| text.find(&detail.atom));
+                    .or_else(|| find_uncommented(text, &detail.atom));
                 if let Some(base) = atom_start {
                     let start = (base + analysis.token_start).min(text.len());
                     let end = (base + analysis.token_end).clamp(start, text.len());
@@ -323,7 +323,7 @@ fn locate_span(
                     detail.architecture.as_ref().map(|a| format!("in `{a}`")),
                 );
             }
-            if let Some(pos) = text.find(&detail.atom) {
+            if let Some(pos) = find_uncommented(text, &detail.atom) {
                 return LocatedSpan {
                     start: pos,
                     end: pos + detail.atom.len(),
@@ -423,6 +423,21 @@ fn locate_unbalanced_span(text: &str, ch: char) -> LocatedSpan {
         };
     }
     full_first_line(text, Some(format!("unbalanced `{ch}`")))
+}
+
+fn find_uncommented(text: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        let code = line.split_once("//").map_or(line, |(c, _)| c);
+        if let Some(rel) = code.find(needle) {
+            return Some(offset + rel);
+        }
+        offset += line.len();
+    }
+    text.find(needle)
 }
 
 fn span_from_location(text: &str, loc: &ErrorLocation, label: Option<String>) -> LocatedSpan {
@@ -663,10 +678,61 @@ pub(crate) fn line_window(text: &str, start: usize, end: usize) -> (usize, usize
     let raw_line = &text[line_start..line_end];
 
     let span_end_on_line = clamped_end.min(line_end);
-    let col_start = text[line_start..clamped_start].chars().count() + 1;
-    let col_end = text[line_start..span_end_on_line].chars().count() + 1;
+    let col_start = display_width(&text[line_start..clamped_start]) + 1;
+    let col_end = display_width(&text[line_start..span_end_on_line]) + 1;
     let display_line = raw_line.replace('\t', " ");
     (line_no, col_start, col_end.max(col_start + 1), display_line)
+}
+
+/// Terminal column width of `s` (handles ASCII, zero-width combining marks,
+/// CJK/Fullwidth glyphs, and emoji so carets align beneath wide Unicode text).
+fn display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+fn char_display_width(ch: char) -> usize {
+    let c = ch as u32;
+    if ch == '\t' {
+        return 1;
+    }
+    if c < 0x20 || (0x7f..0xa0).contains(&c) {
+        return 0;
+    }
+    // Zero-width combining marks, variation selectors, and joiners.
+    if matches!(
+        c,
+        0x0300..=0x036f
+            | 0x1ab0..=0x1aff
+            | 0x1dc0..=0x1dff
+            | 0x200b..=0x200f
+            | 0x202a..=0x202e
+            | 0x2060..=0x206f
+            | 0x20d0..=0x20ff
+            | 0xfe00..=0xfe0f
+            | 0xfe20..=0xfe2f
+            | 0xe0100..=0xe01ef
+    ) {
+        return 0;
+    }
+    // East Asian Wide / Fullwidth and SMP emoji blocks.
+    if matches!(
+        c,
+        0x1100..=0x115f
+            | 0x2329..=0x232a
+            | 0x2e80..=0x303e
+            | 0x3040..=0xa4cf
+            | 0xac00..=0xd7a3
+            | 0xf900..=0xfaff
+            | 0xfe10..=0xfe19
+            | 0xfe30..=0xfe6f
+            | 0xff00..=0xff60
+            | 0xffe0..=0xffe6
+            | 0x1f300..=0x1faff
+            | 0x20000..=0x3fffd
+    ) {
+        return 2;
+    }
+    1
 }
 
 fn clamp_char_boundary(text: &str, mut idx: usize) -> usize {
@@ -698,19 +764,8 @@ fn contextual_hints(kind: &str, text: &str, error: &BsedError) -> Vec<String> {
         BsedError::UnknownPattern(name) => {
             if let Some(scalar_hint) = endianless_scalar_hint(name) {
                 hints.push(scalar_hint);
-            } else if looks_like_bare_hex_rule(text, name) {
-                if let Some((lhs, rhs)) = text.split_once("=>") {
-                    hints.push(format!(
-                        "hex byte sequences in rules must be wrapped in `<...>`: try `<{}> => <{}>`",
-                        lhs.trim(),
-                        rhs.trim()
-                    ));
-                } else {
-                    hints.push(
-                        "hex byte sequences in structural rules must be wrapped in `<...>`, e.g. `<de ad be ef> => <ca fe ba be>`"
-                            .to_owned(),
-                    );
-                }
+            } else if let Some(hint) = bare_hex_rule_hint(text) {
+                hints.push(hint);
             } else if kind == "pattern" {
                 hints.push(format!(
                     "to search literal text, pass `-F` (`bsed -F '{text}'`) or quote with an encoding (`\"{name}\":ascii` / `\"{name}\":utf8`)"
@@ -780,6 +835,10 @@ fn add_token_hints(token: &str, message: &str, text: &str, hints: &mut Vec<Strin
         hints.push(scalar_hint);
         return;
     }
+    if let Some(hint) = bare_hex_rule_hint(text) {
+        hints.push(hint);
+        return;
+    }
     if token == "target" || text.trim_start().starts_with("target ") {
         hints.push(
             "select the assembly architecture via `--arch ARCH` on the CLI (e.g. `bsed run --asm --arch arm64 -e 'add x0, x1, #1 => nop'`)"
@@ -794,7 +853,7 @@ fn add_token_hints(token: &str, message: &str, text: &str, hints: &mut Vec<Strin
         );
         return;
     }
-    if text.contains('"') && !text.contains(':') {
+    if text.contains('"') && !text.contains(':') && !text.contains("relocate ") {
         hints.push(
             "string literals in Bsed patterns need an encoding suffix (e.g. `\"RC\":ascii`, `\"hello\":utf8`), or pass `-F` for plain UTF-8 search"
                 .to_owned(),
@@ -820,24 +879,29 @@ fn add_token_hints(token: &str, message: &str, text: &str, hints: &mut Vec<Strin
     );
 }
 
-fn looks_like_bare_hex_rule(text: &str, name: &str) -> bool {
-    if name.len() != 2 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return false;
-    }
-    let Some((lhs, rhs)) = text.split_once("=>") else {
-        return false;
-    };
-    let is_hex_seq = |side: &str| {
-        let mut count = 0usize;
-        for tok in side.split_ascii_whitespace() {
-            if tok.len() != 2 || !tok.bytes().all(|b| b.is_ascii_hexdigit() || b == b'?') {
-                return false;
-            }
-            count += 1;
+fn format_bare_hex_side(side: &str) -> Option<String> {
+    let mut bytes = Vec::new();
+    for tok in side.split_ascii_whitespace() {
+        if tok.is_empty()
+            || !tok.len().is_multiple_of(2)
+            || !tok.bytes().all(|b| b.is_ascii_hexdigit() || b == b'?')
+        {
+            return None;
         }
-        count > 0
-    };
-    is_hex_seq(lhs) && is_hex_seq(rhs)
+        for pair in tok.as_bytes().chunks_exact(2) {
+            bytes.push(std::str::from_utf8(pair).ok()?.to_owned());
+        }
+    }
+    (!bytes.is_empty()).then(|| bytes.join(" "))
+}
+
+fn bare_hex_rule_hint(text: &str) -> Option<String> {
+    let (lhs, rhs) = text.split_once("=>")?;
+    let lhs_fmt = format_bare_hex_side(lhs.trim())?;
+    let rhs_fmt = format_bare_hex_side(rhs.trim())?;
+    Some(format!(
+        "hex byte sequences in rules must be wrapped in `<...>`: try `<{lhs_fmt}> => <{rhs_fmt}>`"
+    ))
 }
 
 fn endianless_scalar_hint(name: &str) -> Option<String> {
@@ -956,5 +1020,15 @@ mod tests {
 
         let opt_in = unknown_arch_hint("hexagon", &available).unwrap();
         assert!(opt_in.contains("bsed-all-isas"), "{opt_in}");
+    }
+
+    #[test]
+    fn line_window_aligns_carets_using_unicode_display_width() {
+        let src = "\"🚀日本\":utf8 n=u16";
+        let start = src.find("u16").unwrap();
+        let (_, col_start, col_end, _) = line_window(src, start, start + 3);
+        // `"` (1) + `🚀` (2) + `日` (2) + `本` (2) + `":utf8 n=` (9) = 16 display cols -> col 17.
+        assert_eq!(col_start, 17);
+        assert_eq!(col_end, 20);
     }
 }

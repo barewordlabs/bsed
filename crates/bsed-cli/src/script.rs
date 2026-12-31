@@ -80,8 +80,7 @@ impl Stage {
             .with_context(|| format!("{} near line {}", self.path.display(), self.line))?;
         let source = SourceText::new(self.path, self.body.into_bytes())?;
         let rule = if asm {
-            assembly::script_rule(source)
-                .and_then(|s| host.assembly_rule_with_hints(s, boundaries, hints))
+            host.assembly_script_rule_with_hints(source, boundaries, hints)
         } else {
             host.rule(source).map(Programs::One)
         }
@@ -202,6 +201,8 @@ pub struct Prepared {
     rest: Option<BufWriter<File>>,
     count: usize,
     relocation: bool,
+    relocation_arch: Option<&'static str>,
+    mixed_relocation_arch: bool,
     hints: Vec<String>,
 }
 
@@ -227,7 +228,18 @@ pub fn prepare(
             rest.write_all(b"\n")?;
         }
         let step = stage.compile(host, asm, boundaries, hints)?;
-        plan.relocation |= step.rule.first().relocation_program().is_some();
+        if let Some(program) = step.rule.first().relocation_program() {
+            plan.relocation = true;
+            let arch = crate::container::relocation_arch_name(program.architecture());
+            match plan.relocation_arch {
+                None if !plan.mixed_relocation_arch => plan.relocation_arch = Some(arch),
+                Some(prev) if prev != arch => {
+                    plan.relocation_arch = None;
+                    plan.mixed_relocation_arch = true;
+                }
+                _ => {}
+            }
+        }
         if cached {
             plan.head.push(step);
         }
@@ -261,6 +273,9 @@ impl Prepared {
     }
     pub fn has_relocation(&self) -> bool {
         self.relocation
+    }
+    pub fn relocation_arch(&self) -> Option<&'static str> {
+        self.relocation_arch
     }
 
     pub fn visit(

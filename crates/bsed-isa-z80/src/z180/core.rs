@@ -1,4 +1,5 @@
 //! Generated instruction codec. Catalog and runtime are self contained.
+#![cfg_attr(rustfmt, rustfmt::skip)]
 use std::fmt;
 
 #[derive(Clone, Copy, Debug)]
@@ -2263,203 +2264,31 @@ static DECODE_TREE:&[(u32,u32,u32)]=&[
 ];
 static DECODE_CANDIDATES:&[u32]=&[0,16,32,40,48,56,2,18,34,50,1,3,17,19,33,35,49,51,128,129,130,131,132,133,135,160,161,162,163,164,165,167,144,145,146,147,148,149,151,176,177,178,179,180,181,183,8,24,32,40,48,56,10,26,42,58,9,11,25,27,41,43,57,59,136,137,138,139,140,141,143,168,169,170,171,172,173,175,152,153,154,155,156,157,159,184,185,186,187,188,189,191,112,113,114,115,116,117,119,64,65,66,67,68,69,71,72,73,74,75,76,77,79,80,81,82,83,84,85,87,88,89,90,91,92,93,95,96,97,98,99,100,101,103,104,105,106,107,108,109,111,120,121,122,123,124,125,127,192,200,207,215,222,230,237,245,194,202,209,217,224,232,239,247,201,216,231,246,193,208,223,238,195,210,225,240,252,253,254,255,256,257,258,259,284,285,286,287,288,289,290,291,268,269,270,271,272,273,274,275,260,261,262,263,264,265,266,267,292,293,294,295,296,297,298,299,276,277,278,279,280,281,282,283,300,301,302,303,304,305,306,307,372,373,374,375,376,377,378,379,380,381,382,383,384,385,386,387,388,389,390,391,392,393,394,395,396,397,398,399,400,401,402,403,404,405,406,407,408,409,410,411,412,413,414,415,416,417,418,419,420,421,422,423,424,425,426,427,428,429,430,431,432,433,434,435,308,309,310,311,312,313,314,315,316,317,318,319,320,321,322,323,324,325,326,327,328,329,330,331,332,333,334,335,336,337,338,339,340,341,342,343,344,345,346,347,348,349,350,351,352,353,354,355,356,357,358,359,360,361,362,363,364,365,366,367,368,369,370,371,436,437,438,439,440,441,442,443,444,445,446,447,448,449,450,451,452,453,454,455,456,457,458,459,460,461,462,463,464,465,466,467,468,469,470,471,472,473,474,475,476,477,478,479,480,481,482,483,484,485,486,487,488,489,490,491,492,493,494,495,496,497,498,499,233,218,248,4,12,20,28,36,44,60,6,14,22,30,38,46,62,5,13,21,29,37,45,61,7,15,39,47,70,78,86,94,102,110,126,64,65,66,67,68,69,71,72,73,74,75,76,77,79,80,81,82,83,84,85,87,88,89,90,91,92,93,95,96,97,98,99,100,101,103,104,105,106,107,108,109,111,120,121,122,123,124,125,127,134,128,129,130,131,132,133,135,166,160,161,162,163,164,165,167,142,136,137,138,139,140,141,143,174,168,169,170,171,172,173,175,196,203,211,219,226,234,241,249,198,205,228,235,197,212,227,242,204,640,643,646,649,652,655,658,661,730,734,738,742,204,732,736,740,744,204,712,664,672,680,688,696,704,719,666,682,698,714,204,674,690,706,721,204,642,645,648,651,654,657,660,663,668,684,700,716,204,676,692,708,723,204,718,670,678,686,694,702,710,725,641,644,647,650,653,656,659,662,731,735,739,743,204,713,665,673,681,689,697,705,720,669,685,701,717,204,677,693,709,724,204,726,728,733,741,204,671,687,703,667,683,699,715,204,727,729,737,745,204,679,695,711,675,691,707,722,204,199,206,214,221,229,236,244,251,52,4,12,20,28,36,44,60,54,6,14,22,30,38,46,62,53,5,13,21,29,37,45,61,23,31,55,63,118,70,78,86,94,102,110,112,113,114,115,116,117,119,126,64,65,66,67,68,69,71,72,73,74,75,76,77,79,80,81,82,83,84,85,87,88,89,90,91,92,93,95,96,97,98,99,100,101,103,104,105,106,107,108,109,111,120,121,122,123,124,125,127,150,144,145,146,147,148,149,151,158,152,153,154,155,156,157,159,213,220,503,508,509,510,502,504,506,500,501,505,507,511,512,513,514,515,516,517,518,519,520,521,522,523,524,525,537,538,534,535,578,580,582,584,586,588,590,608,610,612,614,616,618,620,622,592,594,596,598,600,602,604,606,624,626,628,630,632,634,636,638,526,528,530,532,536,527,529,531,533,182,176,177,178,179,180,181,183,190,184,185,186,187,188,189,191,243,250,542,547,548,549,541,543,545,539,540,544,546,550,551,552,553,554,555,556,557,558,559,560,561,562,563,564,576,577,573,574,579,581,583,585,587,589,591,609,611,613,615,617,619,621,623,593,595,597,599,601,603,605,607,625,627,629,631,633,635,637,639,565,567,569,571,575,566,568,570,572,];
 static DECODE_ORDER:&[u32]=&[578,579,580,581,582,583,584,585,586,587,588,589,590,591,592,593,594,595,596,597,598,599,600,601,602,603,604,605,606,607,608,609,610,611,612,613,614,615,616,617,618,619,620,621,622,623,624,625,626,627,628,629,630,631,632,633,634,635,636,637,638,639,503,506,508,509,510,526,527,528,529,530,531,532,533,535,537,538,542,545,547,548,549,565,566,567,568,569,570,571,572,574,576,577,668,669,671,677,679,684,685,687,693,695,700,701,703,709,711,712,713,716,717,718,724,726,727,728,729,730,731,732,733,734,735,736,737,738,739,740,741,742,743,744,745,500,501,502,504,505,507,511,534,536,539,540,541,543,544,546,550,573,575,666,667,674,675,676,682,683,690,691,692,698,699,706,707,708,714,715,721,722,723,252,253,254,255,256,257,258,259,260,261,262,263,264,265,266,267,268,269,270,271,272,273,274,275,276,277,278,279,280,281,282,283,284,285,286,287,288,289,290,291,292,293,294,295,296,297,298,299,300,301,302,303,304,305,306,307,512,513,514,515,516,517,518,519,520,521,522,523,524,525,551,552,553,554,555,556,557,558,559,560,561,562,563,564,640,641,642,643,644,645,646,647,648,649,650,651,652,653,654,655,656,657,658,659,660,661,662,663,664,665,670,672,673,678,680,681,686,688,689,694,696,697,702,704,705,710,719,720,725,308,309,310,311,312,313,314,315,316,317,318,319,320,321,322,323,324,325,326,327,328,329,330,331,332,333,334,335,336,337,338,339,340,341,342,343,344,345,346,347,348,349,350,351,352,353,354,355,356,357,358,359,360,361,362,363,364,365,366,367,368,369,370,371,372,373,374,375,376,377,378,379,380,381,382,383,384,385,386,387,388,389,390,391,392,393,394,395,396,397,398,399,400,401,402,403,404,405,406,407,408,409,410,411,412,413,414,415,416,417,418,419,420,421,422,423,424,425,426,427,428,429,430,431,432,433,434,435,436,437,438,439,440,441,442,443,444,445,446,447,448,449,450,451,452,453,454,455,456,457,458,459,460,461,462,463,464,465,466,467,468,469,470,471,472,473,474,475,476,477,478,479,480,481,482,483,484,485,486,487,488,489,490,491,492,493,494,495,496,497,498,499,0,2,7,8,10,15,16,18,23,24,26,31,34,39,42,47,50,52,53,54,55,58,63,118,134,142,150,158,166,174,182,190,195,198,201,204,205,210,213,216,218,220,225,228,231,233,235,240,243,246,248,250,1,3,9,11,17,19,25,27,32,33,35,40,41,43,48,49,51,56,57,59,193,197,208,212,223,227,238,242,4,5,6,12,13,14,20,21,22,28,29,30,36,37,38,44,45,46,60,61,62,70,78,86,94,102,110,112,113,114,115,116,117,119,126,128,129,130,131,132,133,135,136,137,138,139,140,141,143,144,145,146,147,148,149,151,152,153,154,155,156,157,159,160,161,162,163,164,165,167,168,169,170,171,172,173,175,176,177,178,179,180,181,183,184,185,186,187,188,189,191,192,194,196,199,200,202,203,206,207,209,211,214,215,217,219,221,222,224,226,229,230,232,234,236,237,239,241,244,245,247,249,251,64,65,66,67,68,69,71,72,73,74,75,76,77,79,80,81,82,83,84,85,87,88,89,90,91,92,93,95,96,97,98,99,100,101,103,104,105,106,107,108,109,111,120,121,122,123,124,125,127,];
-static ASSEMBLY_LITERALS:&[u64]=&[131072,0,13835058059711348746,1125899906842624,1125899906842624,281474976710656,0,288230376152236032,2305873950158094336,288239447122641408,140752789176322,281474976710656,16386,2097168,4611686018595178497,4611686018427387904,0,140748259330048,131072,0,134742032,576460752303423488,18023469480673280,1125899906842624,4611686018561605632,1126175053448192,72339343892808704,288230685523575808,1,140748225773568,256,0,274878432256,288230685523575808,1101659111424,140874927309312,141151953225216,8796101410944,9073127326848,1,9105330668545,8388992,277034304896,1048576,288235049077179392,67108864,309305803776,0,309238694912,0,275952698368,1073741824,4294967296,0,0,17609365913600,4398046543872,140874927309312,8589934592,1073741824,17609365913600,8796101410944,4611686018964258880,1,536870912,297237577553936384,8388992,81064795709112338,1048576,1126174785799168,2323857682634637328,67108864,0,0,2305843009213763632,0,0,288230376151711744,16384,0,0,137438953472,72057594037927936,128,536870912,1,64,4503874522055168,9224497936895836160,4539058879463424,1688858720731136,72902027560091648,8743026688,562958545453056,8743026688,703835620246016,571756794347648,42951770625,562960701325696,4406656368640,8660189188,8593080324,2251809479458816,9305562732470206466,3377708327239680,11529219444115046432,16777746,1125900577931264,2097170,9225060921343213568,9296274090182574080,9223372071365509120,9223935021167935488,9223372071365509120,9224075898242728448,9223943819416830080,9223372071214514689,9223935023323808128,9223376469278851072,9223372071282671620,9223372071215562756,9225623872101941248,82190696152301570,9226750011453210624,2305847407797141536,288793334697172992,9512165397319655424,577023710848892928,9800395773471375360,36028805610995712,9259400868235575296,8592033796,9223372071214516228,1126045937827840,9224498117150244864,72057604777443328,9295429675989860352,36028805610995840,9259400868235575424,562959082323968,9223935021704806400,562958545453057,9223935021167935489,562958545453120,9223935021167935552,34359738368,65600,281474976710656,288234774198222848,9223376435505266752,275423166472,134217728,9007199254740992,18014399583223808,0,18255708160,26663156973576,0,288230376151711744,1073741824,275012124736,140746111844352,149542171312128,281474976710656,17592186044416,33554432,288234911637184513,9223394027691311168,281474976718976,35184372088832,2199023321088,133120,37383395409920,549755947008,2097152,8388608,2199023255552,8388672,2305843009213693952,9223372036854775808,131072,4611686018427387968,140737490452480,8389632,576462951326679040,3298534883328,2305847407260205056,9223372036854775840,18014398509613056,34359869440,];
 const MAX_INSTRUCTION_BYTES:usize=4;
 const MAX_SYNTAX_OPERANDS:usize=2;
-struct Syntax{pattern:&'static[u8],display:&'static str,parts:&'static[(u32,u32)]}
-static SYNTAXES:&[Syntax]=&[
-Syntax{pattern:b"nop",display:"nop",parts:&[(0,3),]},
-Syntax{pattern:b"ld\xff\x01,\xff\x00",display:"ld {pair},{imm16}",parts:&[(0,3),(1,u32::MAX),(9,10),(0,u32::MAX),]},
-Syntax{pattern:b"ld(bc),a",display:"ld (bc),a",parts:&[(0,9),]},
-Syntax{pattern:b"inc\xff\x00",display:"inc {pair}",parts:&[(0,4),(0,u32::MAX),]},
-Syntax{pattern:b"inc\xff\x00",display:"inc {reg}",parts:&[(0,4),(0,u32::MAX),]},
-Syntax{pattern:b"dec\xff\x00",display:"dec {reg}",parts:&[(0,4),(0,u32::MAX),]},
-Syntax{pattern:b"ld\xff\x01,\xff\x00",display:"ld {reg},{imm8}",parts:&[(0,3),(1,u32::MAX),(8,9),(0,u32::MAX),]},
-Syntax{pattern:b"rlca",display:"rlca",parts:&[(0,4),]},
-Syntax{pattern:b"exaf,af'",display:"ex af,af'",parts:&[(0,9),]},
-Syntax{pattern:b"addhl,\xff\x00",display:"add hl,{pair}",parts:&[(0,7),(0,u32::MAX),]},
-Syntax{pattern:b"lda,(bc)",display:"ld a,(bc)",parts:&[(0,9),]},
-Syntax{pattern:b"dec\xff\x00",display:"dec {pair}",parts:&[(0,4),(0,u32::MAX),]},
-Syntax{pattern:b"rrca",display:"rrca",parts:&[(0,4),]},
-Syntax{pattern:b"djnz\xff\x00",display:"djnz {target}",parts:&[(0,5),(0,u32::MAX),]},
-Syntax{pattern:b"ld(de),a",display:"ld (de),a",parts:&[(0,9),]},
-Syntax{pattern:b"rla",display:"rla",parts:&[(0,3),]},
-Syntax{pattern:b"jr\xff\x00",display:"jr {target}",parts:&[(0,3),(0,u32::MAX),]},
-Syntax{pattern:b"lda,(de)",display:"ld a,(de)",parts:&[(0,9),]},
-Syntax{pattern:b"rra",display:"rra",parts:&[(0,3),]},
-Syntax{pattern:b"jr\xff\x01,\xff\x00",display:"jr {condition},{target}",parts:&[(0,3),(1,u32::MAX),(14,15),(0,u32::MAX),]},
-Syntax{pattern:b"ld(\xff\x00),hl",display:"ld ({imm16}),hl",parts:&[(0,4),(0,u32::MAX),(11,15),]},
-Syntax{pattern:b"daa",display:"daa",parts:&[(0,3),]},
-Syntax{pattern:b"ldhl,(\xff\x00)",display:"ld hl,({imm16})",parts:&[(0,7),(0,u32::MAX),(14,15),]},
-Syntax{pattern:b"cpl",display:"cpl",parts:&[(0,3),]},
-Syntax{pattern:b"ld(\xff\x00),a",display:"ld ({imm16}),a",parts:&[(0,4),(0,u32::MAX),(11,14),]},
-Syntax{pattern:b"inc(hl)",display:"inc (hl)",parts:&[(0,8),]},
-Syntax{pattern:b"dec(hl)",display:"dec (hl)",parts:&[(0,8),]},
-Syntax{pattern:b"ld(hl),\xff\x00",display:"ld (hl),{imm8}",parts:&[(0,8),(0,u32::MAX),]},
-Syntax{pattern:b"scf",display:"scf",parts:&[(0,3),]},
-Syntax{pattern:b"lda,(\xff\x00)",display:"ld a,({imm16})",parts:&[(0,6),(0,u32::MAX),(13,14),]},
-Syntax{pattern:b"ccf",display:"ccf",parts:&[(0,3),]},
-Syntax{pattern:b"ld\xff\x00,\xff\x01",display:"ld {dst},{src}",parts:&[(0,3),(0,u32::MAX),(8,9),(1,u32::MAX),]},
-Syntax{pattern:b"ld\xff\x00,(hl)",display:"ld {dst},(hl)",parts:&[(0,3),(0,u32::MAX),(8,13),]},
-Syntax{pattern:b"ld(hl),\xff\x00",display:"ld (hl),{src}",parts:&[(0,8),(0,u32::MAX),]},
-Syntax{pattern:b"halt",display:"halt",parts:&[(0,4),]},
-Syntax{pattern:b"adda,\xff\x00",display:"add a,{src}",parts:&[(0,6),(0,u32::MAX),]},
-Syntax{pattern:b"adda,(hl)",display:"add a,(hl)",parts:&[(0,10),]},
-Syntax{pattern:b"adca,\xff\x00",display:"adc a,{src}",parts:&[(0,6),(0,u32::MAX),]},
-Syntax{pattern:b"adca,(hl)",display:"adc a,(hl)",parts:&[(0,10),]},
-Syntax{pattern:b"sub\xff\x00",display:"sub {src}",parts:&[(0,4),(0,u32::MAX),]},
-Syntax{pattern:b"sub(hl)",display:"sub (hl)",parts:&[(0,8),]},
-Syntax{pattern:b"sbca,\xff\x00",display:"sbc a,{src}",parts:&[(0,6),(0,u32::MAX),]},
-Syntax{pattern:b"sbca,(hl)",display:"sbc a,(hl)",parts:&[(0,10),]},
-Syntax{pattern:b"and\xff\x00",display:"and {src}",parts:&[(0,4),(0,u32::MAX),]},
-Syntax{pattern:b"and(hl)",display:"and (hl)",parts:&[(0,8),]},
-Syntax{pattern:b"xor\xff\x00",display:"xor {src}",parts:&[(0,4),(0,u32::MAX),]},
-Syntax{pattern:b"xor(hl)",display:"xor (hl)",parts:&[(0,8),]},
-Syntax{pattern:b"or\xff\x00",display:"or {src}",parts:&[(0,3),(0,u32::MAX),]},
-Syntax{pattern:b"or(hl)",display:"or (hl)",parts:&[(0,7),]},
-Syntax{pattern:b"cp\xff\x00",display:"cp {src}",parts:&[(0,3),(0,u32::MAX),]},
-Syntax{pattern:b"cp(hl)",display:"cp (hl)",parts:&[(0,7),]},
-Syntax{pattern:b"ret\xff\x00",display:"ret {condition}",parts:&[(0,4),(0,u32::MAX),]},
-Syntax{pattern:b"pop\xff\x00",display:"pop {pair}",parts:&[(0,4),(0,u32::MAX),]},
-Syntax{pattern:b"jp\xff\x01,\xff\x00",display:"jp {condition},{target}",parts:&[(0,3),(1,u32::MAX),(14,15),(0,u32::MAX),]},
-Syntax{pattern:b"jp\xff\x00",display:"jp {target}",parts:&[(0,3),(0,u32::MAX),]},
-Syntax{pattern:b"call\xff\x01,\xff\x00",display:"call {condition},{target}",parts:&[(0,5),(1,u32::MAX),(16,17),(0,u32::MAX),]},
-Syntax{pattern:b"push\xff\x00",display:"push {pair}",parts:&[(0,5),(0,u32::MAX),]},
-Syntax{pattern:b"adda,\xff\x00",display:"add a,{imm8}",parts:&[(0,6),(0,u32::MAX),]},
-Syntax{pattern:b"rst\xff\x00",display:"rst {vector}",parts:&[(0,4),(0,u32::MAX),]},
-Syntax{pattern:b"ret",display:"ret",parts:&[(0,3),]},
-Syntax{pattern:b"call\xff\x00",display:"call {target}",parts:&[(0,5),(0,u32::MAX),]},
-Syntax{pattern:b"adca,\xff\x00",display:"adc a,{imm8}",parts:&[(0,6),(0,u32::MAX),]},
-Syntax{pattern:b"out(\xff\x00),a",display:"out ({imm8}),a",parts:&[(0,5),(0,u32::MAX),(11,14),]},
-Syntax{pattern:b"sub\xff\x00",display:"sub {imm8}",parts:&[(0,4),(0,u32::MAX),]},
-Syntax{pattern:b"exx",display:"exx",parts:&[(0,3),]},
-Syntax{pattern:b"ina,(\xff\x00)",display:"in a,({imm8})",parts:&[(0,6),(0,u32::MAX),(12,13),]},
-Syntax{pattern:b"sbca,\xff\x00",display:"sbc a,{imm8}",parts:&[(0,6),(0,u32::MAX),]},
-Syntax{pattern:b"ex(sp),hl",display:"ex (sp),hl",parts:&[(0,10),]},
-Syntax{pattern:b"and\xff\x00",display:"and {imm8}",parts:&[(0,4),(0,u32::MAX),]},
-Syntax{pattern:b"jp(hl)",display:"jp (hl)",parts:&[(0,7),]},
-Syntax{pattern:b"exde,hl",display:"ex de,hl",parts:&[(0,8),]},
-Syntax{pattern:b"xor\xff\x00",display:"xor {imm8}",parts:&[(0,4),(0,u32::MAX),]},
-Syntax{pattern:b"di",display:"di",parts:&[(0,2),]},
-Syntax{pattern:b"or\xff\x00",display:"or {imm8}",parts:&[(0,3),(0,u32::MAX),]},
-Syntax{pattern:b"ldsp,hl",display:"ld sp,hl",parts:&[(0,8),]},
-Syntax{pattern:b"ei",display:"ei",parts:&[(0,2),]},
-Syntax{pattern:b"cp\xff\x00",display:"cp {imm8}",parts:&[(0,3),(0,u32::MAX),]},
-Syntax{pattern:b"rlc\xff\x00",display:"rlc {reg}",parts:&[(0,4),(0,u32::MAX),]},
-Syntax{pattern:b"rrc\xff\x00",display:"rrc {reg}",parts:&[(0,4),(0,u32::MAX),]},
-Syntax{pattern:b"rl\xff\x00",display:"rl {reg}",parts:&[(0,3),(0,u32::MAX),]},
-Syntax{pattern:b"rr\xff\x00",display:"rr {reg}",parts:&[(0,3),(0,u32::MAX),]},
-Syntax{pattern:b"sla\xff\x00",display:"sla {reg}",parts:&[(0,4),(0,u32::MAX),]},
-Syntax{pattern:b"sra\xff\x00",display:"sra {reg}",parts:&[(0,4),(0,u32::MAX),]},
-Syntax{pattern:b"srl\xff\x00",display:"srl {reg}",parts:&[(0,4),(0,u32::MAX),]},
-Syntax{pattern:b"bit\xff\x00,\xff\x01",display:"bit {bit},{reg}",parts:&[(0,4),(0,u32::MAX),(9,10),(1,u32::MAX),]},
-Syntax{pattern:b"res\xff\x00,\xff\x01",display:"res {bit},{reg}",parts:&[(0,4),(0,u32::MAX),(9,10),(1,u32::MAX),]},
-Syntax{pattern:b"set\xff\x00,\xff\x01",display:"set {bit},{reg}",parts:&[(0,4),(0,u32::MAX),(9,10),(1,u32::MAX),]},
-Syntax{pattern:b"addix,\xff\x00",display:"add ix,{pair}",parts:&[(0,7),(0,u32::MAX),]},
-Syntax{pattern:b"ld(\xff\x00),ix",display:"ld ({imm16}),ix",parts:&[(0,4),(0,u32::MAX),(11,15),]},
-Syntax{pattern:b"ldix,(\xff\x00)",display:"ld ix,({imm16})",parts:&[(0,7),(0,u32::MAX),(14,15),]},
-Syntax{pattern:b"inc(ix+\xff\x00)",display:"inc (ix+{disp})",parts:&[(0,8),(0,u32::MAX),(14,15),]},
-Syntax{pattern:b"dec(ix+\xff\x00)",display:"dec (ix+{disp})",parts:&[(0,8),(0,u32::MAX),(14,15),]},
-Syntax{pattern:b"ld(ix+\xff\x00),\xff\x01",display:"ld (ix+{disp}),{imm8}",parts:&[(0,7),(0,u32::MAX),(13,15),(1,u32::MAX),]},
-Syntax{pattern:b"ld\xff\x01,(ix+\xff\x00)",display:"ld {dst},(ix+{disp})",parts:&[(0,3),(1,u32::MAX),(8,13),(0,u32::MAX),(19,20),]},
-Syntax{pattern:b"ld(ix+\xff\x00),\xff\x01",display:"ld (ix+{disp}),{src}",parts:&[(0,7),(0,u32::MAX),(13,15),(1,u32::MAX),]},
-Syntax{pattern:b"adda,(ix+\xff\x00)",display:"add a,(ix+{disp})",parts:&[(0,10),(0,u32::MAX),(16,17),]},
-Syntax{pattern:b"adca,(ix+\xff\x00)",display:"adc a,(ix+{disp})",parts:&[(0,10),(0,u32::MAX),(16,17),]},
-Syntax{pattern:b"sub(ix+\xff\x00)",display:"sub (ix+{disp})",parts:&[(0,8),(0,u32::MAX),(14,15),]},
-Syntax{pattern:b"sbca,(ix+\xff\x00)",display:"sbc a,(ix+{disp})",parts:&[(0,10),(0,u32::MAX),(16,17),]},
-Syntax{pattern:b"and(ix+\xff\x00)",display:"and (ix+{disp})",parts:&[(0,8),(0,u32::MAX),(14,15),]},
-Syntax{pattern:b"xor(ix+\xff\x00)",display:"xor (ix+{disp})",parts:&[(0,8),(0,u32::MAX),(14,15),]},
-Syntax{pattern:b"or(ix+\xff\x00)",display:"or (ix+{disp})",parts:&[(0,7),(0,u32::MAX),(13,14),]},
-Syntax{pattern:b"cp(ix+\xff\x00)",display:"cp (ix+{disp})",parts:&[(0,7),(0,u32::MAX),(13,14),]},
-Syntax{pattern:b"ex(sp),ix",display:"ex (sp),ix",parts:&[(0,10),]},
-Syntax{pattern:b"jp(ix)",display:"jp (ix)",parts:&[(0,7),]},
-Syntax{pattern:b"ldsp,ix",display:"ld sp,ix",parts:&[(0,8),]},
-Syntax{pattern:b"addiy,\xff\x00",display:"add iy,{pair}",parts:&[(0,7),(0,u32::MAX),]},
-Syntax{pattern:b"ld(\xff\x00),iy",display:"ld ({imm16}),iy",parts:&[(0,4),(0,u32::MAX),(11,15),]},
-Syntax{pattern:b"ldiy,(\xff\x00)",display:"ld iy,({imm16})",parts:&[(0,7),(0,u32::MAX),(14,15),]},
-Syntax{pattern:b"inc(iy+\xff\x00)",display:"inc (iy+{disp})",parts:&[(0,8),(0,u32::MAX),(14,15),]},
-Syntax{pattern:b"dec(iy+\xff\x00)",display:"dec (iy+{disp})",parts:&[(0,8),(0,u32::MAX),(14,15),]},
-Syntax{pattern:b"ld(iy+\xff\x00),\xff\x01",display:"ld (iy+{disp}),{imm8}",parts:&[(0,7),(0,u32::MAX),(13,15),(1,u32::MAX),]},
-Syntax{pattern:b"ld\xff\x01,(iy+\xff\x00)",display:"ld {dst},(iy+{disp})",parts:&[(0,3),(1,u32::MAX),(8,13),(0,u32::MAX),(19,20),]},
-Syntax{pattern:b"ld(iy+\xff\x00),\xff\x01",display:"ld (iy+{disp}),{src}",parts:&[(0,7),(0,u32::MAX),(13,15),(1,u32::MAX),]},
-Syntax{pattern:b"adda,(iy+\xff\x00)",display:"add a,(iy+{disp})",parts:&[(0,10),(0,u32::MAX),(16,17),]},
-Syntax{pattern:b"adca,(iy+\xff\x00)",display:"adc a,(iy+{disp})",parts:&[(0,10),(0,u32::MAX),(16,17),]},
-Syntax{pattern:b"sub(iy+\xff\x00)",display:"sub (iy+{disp})",parts:&[(0,8),(0,u32::MAX),(14,15),]},
-Syntax{pattern:b"sbca,(iy+\xff\x00)",display:"sbc a,(iy+{disp})",parts:&[(0,10),(0,u32::MAX),(16,17),]},
-Syntax{pattern:b"and(iy+\xff\x00)",display:"and (iy+{disp})",parts:&[(0,8),(0,u32::MAX),(14,15),]},
-Syntax{pattern:b"xor(iy+\xff\x00)",display:"xor (iy+{disp})",parts:&[(0,8),(0,u32::MAX),(14,15),]},
-Syntax{pattern:b"or(iy+\xff\x00)",display:"or (iy+{disp})",parts:&[(0,7),(0,u32::MAX),(13,14),]},
-Syntax{pattern:b"cp(iy+\xff\x00)",display:"cp (iy+{disp})",parts:&[(0,7),(0,u32::MAX),(13,14),]},
-Syntax{pattern:b"ex(sp),iy",display:"ex (sp),iy",parts:&[(0,10),]},
-Syntax{pattern:b"jp(iy)",display:"jp (iy)",parts:&[(0,7),]},
-Syntax{pattern:b"ldsp,iy",display:"ld sp,iy",parts:&[(0,8),]},
-Syntax{pattern:b"rlc(ix+\xff\x00)",display:"rlc (ix+{disp})",parts:&[(0,8),(0,u32::MAX),(14,15),]},
-Syntax{pattern:b"rlc(iy+\xff\x00)",display:"rlc (iy+{disp})",parts:&[(0,8),(0,u32::MAX),(14,15),]},
-Syntax{pattern:b"rrc(ix+\xff\x00)",display:"rrc (ix+{disp})",parts:&[(0,8),(0,u32::MAX),(14,15),]},
-Syntax{pattern:b"rrc(iy+\xff\x00)",display:"rrc (iy+{disp})",parts:&[(0,8),(0,u32::MAX),(14,15),]},
-Syntax{pattern:b"rl(ix+\xff\x00)",display:"rl (ix+{disp})",parts:&[(0,7),(0,u32::MAX),(13,14),]},
-Syntax{pattern:b"rl(iy+\xff\x00)",display:"rl (iy+{disp})",parts:&[(0,7),(0,u32::MAX),(13,14),]},
-Syntax{pattern:b"rr(ix+\xff\x00)",display:"rr (ix+{disp})",parts:&[(0,7),(0,u32::MAX),(13,14),]},
-Syntax{pattern:b"rr(iy+\xff\x00)",display:"rr (iy+{disp})",parts:&[(0,7),(0,u32::MAX),(13,14),]},
-Syntax{pattern:b"sla(ix+\xff\x00)",display:"sla (ix+{disp})",parts:&[(0,8),(0,u32::MAX),(14,15),]},
-Syntax{pattern:b"sla(iy+\xff\x00)",display:"sla (iy+{disp})",parts:&[(0,8),(0,u32::MAX),(14,15),]},
-Syntax{pattern:b"sra(ix+\xff\x00)",display:"sra (ix+{disp})",parts:&[(0,8),(0,u32::MAX),(14,15),]},
-Syntax{pattern:b"sra(iy+\xff\x00)",display:"sra (iy+{disp})",parts:&[(0,8),(0,u32::MAX),(14,15),]},
-Syntax{pattern:b"srl(ix+\xff\x00)",display:"srl (ix+{disp})",parts:&[(0,8),(0,u32::MAX),(14,15),]},
-Syntax{pattern:b"srl(iy+\xff\x00)",display:"srl (iy+{disp})",parts:&[(0,8),(0,u32::MAX),(14,15),]},
-Syntax{pattern:b"bit\xff\x01,(ix+\xff\x00)",display:"bit {bit},(ix+{disp})",parts:&[(0,4),(1,u32::MAX),(9,14),(0,u32::MAX),(20,21),]},
-Syntax{pattern:b"bit\xff\x01,(iy+\xff\x00)",display:"bit {bit},(iy+{disp})",parts:&[(0,4),(1,u32::MAX),(9,14),(0,u32::MAX),(20,21),]},
-Syntax{pattern:b"res\xff\x01,(ix+\xff\x00)",display:"res {bit},(ix+{disp})",parts:&[(0,4),(1,u32::MAX),(9,14),(0,u32::MAX),(20,21),]},
-Syntax{pattern:b"res\xff\x01,(iy+\xff\x00)",display:"res {bit},(iy+{disp})",parts:&[(0,4),(1,u32::MAX),(9,14),(0,u32::MAX),(20,21),]},
-Syntax{pattern:b"set\xff\x01,(ix+\xff\x00)",display:"set {bit},(ix+{disp})",parts:&[(0,4),(1,u32::MAX),(9,14),(0,u32::MAX),(20,21),]},
-Syntax{pattern:b"set\xff\x01,(iy+\xff\x00)",display:"set {bit},(iy+{disp})",parts:&[(0,4),(1,u32::MAX),(9,14),(0,u32::MAX),(20,21),]},
-Syntax{pattern:b"in0\xff\x01,(\xff\x00)",display:"in0 {reg},({imm8})",parts:&[(0,4),(1,u32::MAX),(9,11),(0,u32::MAX),(17,18),]},
-Syntax{pattern:b"out0(\xff\x00),\xff\x01",display:"out0 ({imm8}),{reg}",parts:&[(0,6),(0,u32::MAX),(12,14),(1,u32::MAX),]},
-Syntax{pattern:b"tst\xff\x00",display:"tst {reg}",parts:&[(0,4),(0,u32::MAX),]},
-Syntax{pattern:b"in\xff\x00,(c)",display:"in {reg},(c)",parts:&[(0,3),(0,u32::MAX),(8,12),]},
-Syntax{pattern:b"out(c),\xff\x00",display:"out (c),{reg}",parts:&[(0,8),(0,u32::MAX),]},
-Syntax{pattern:b"sbchl,\xff\x00",display:"sbc hl,{pair}",parts:&[(0,7),(0,u32::MAX),]},
-Syntax{pattern:b"ld(\xff\x00),\xff\x01",display:"ld ({imm16}),{pair}",parts:&[(0,4),(0,u32::MAX),(11,13),(1,u32::MAX),]},
-Syntax{pattern:b"neg",display:"neg",parts:&[(0,3),]},
-Syntax{pattern:b"retn",display:"retn",parts:&[(0,4),]},
-Syntax{pattern:b"im\xff\x00",display:"im {mode}",parts:&[(0,3),(0,u32::MAX),]},
-Syntax{pattern:b"ldi,a",display:"ld i,a",parts:&[(0,6),]},
-Syntax{pattern:b"adchl,\xff\x00",display:"adc hl,{pair}",parts:&[(0,7),(0,u32::MAX),]},
-Syntax{pattern:b"ld\xff\x01,(\xff\x00)",display:"ld {pair},({imm16})",parts:&[(0,3),(1,u32::MAX),(9,11),(0,u32::MAX),(18,19),]},
-Syntax{pattern:b"mlt\xff\x00",display:"mlt {pair}",parts:&[(0,4),(0,u32::MAX),]},
-Syntax{pattern:b"reti",display:"reti",parts:&[(0,4),]},
-Syntax{pattern:b"ldr,a",display:"ld r,a",parts:&[(0,6),]},
-Syntax{pattern:b"lda,i",display:"ld a,i",parts:&[(0,6),]},
-Syntax{pattern:b"lda,r",display:"ld a,r",parts:&[(0,6),]},
-Syntax{pattern:b"tst\xff\x00",display:"tst {imm8}",parts:&[(0,4),(0,u32::MAX),]},
-Syntax{pattern:b"rrd",display:"rrd",parts:&[(0,3),]},
-Syntax{pattern:b"rld",display:"rld",parts:&[(0,3),]},
-Syntax{pattern:b"inf,(c)",display:"in f,(c)",parts:&[(0,8),]},
-Syntax{pattern:b"out(c),0",display:"out (c),0",parts:&[(0,9),]},
-Syntax{pattern:b"tstio\xff\x00",display:"tstio {imm8}",parts:&[(0,6),(0,u32::MAX),]},
-Syntax{pattern:b"slp",display:"slp",parts:&[(0,3),]},
-Syntax{pattern:b"otim",display:"otim",parts:&[(0,4),]},
-Syntax{pattern:b"otdm",display:"otdm",parts:&[(0,4),]},
-Syntax{pattern:b"otimr",display:"otimr",parts:&[(0,5),]},
-Syntax{pattern:b"otdmr",display:"otdmr",parts:&[(0,5),]},
-Syntax{pattern:b"ldi",display:"ldi",parts:&[(0,3),]},
-Syntax{pattern:b"cpi",display:"cpi",parts:&[(0,3),]},
-Syntax{pattern:b"ini",display:"ini",parts:&[(0,3),]},
-Syntax{pattern:b"outi",display:"outi",parts:&[(0,4),]},
-Syntax{pattern:b"ldd",display:"ldd",parts:&[(0,3),]},
-Syntax{pattern:b"cpd",display:"cpd",parts:&[(0,3),]},
-Syntax{pattern:b"ind",display:"ind",parts:&[(0,3),]},
-Syntax{pattern:b"outd",display:"outd",parts:&[(0,4),]},
-Syntax{pattern:b"ldir",display:"ldir",parts:&[(0,4),]},
-Syntax{pattern:b"cpir",display:"cpir",parts:&[(0,4),]},
-Syntax{pattern:b"inir",display:"inir",parts:&[(0,4),]},
-Syntax{pattern:b"otir",display:"otir",parts:&[(0,4),]},
-Syntax{pattern:b"lddr",display:"lddr",parts:&[(0,4),]},
-Syntax{pattern:b"cpdr",display:"cpdr",parts:&[(0,4),]},
-Syntax{pattern:b"indr",display:"indr",parts:&[(0,4),]},
-Syntax{pattern:b"otdr",display:"otdr",parts:&[(0,4),]},
-];
-static SYNTAX_INDEX:&[u32]=&[0,1,2,3,4,5,6,7,8,9,10,11,4,5,6,12,13,1,14,3,4,5,6,15,16,9,17,11,4,5,6,18,19,1,20,3,4,5,6,21,19,9,22,11,4,5,6,23,19,1,24,3,25,26,27,28,19,9,29,11,4,5,6,30,31,31,31,31,31,31,32,31,31,31,31,31,31,31,32,31,31,31,31,31,31,31,32,31,31,31,31,31,31,31,32,31,31,31,31,31,31,31,32,31,31,31,31,31,31,31,32,31,33,33,33,33,33,33,34,33,31,31,31,31,31,31,32,31,35,35,35,35,35,35,36,35,37,37,37,37,37,37,38,37,39,39,39,39,39,39,40,39,41,41,41,41,41,41,42,41,43,43,43,43,43,43,44,43,45,45,45,45,45,45,46,45,47,47,47,47,47,47,48,47,49,49,49,49,49,49,50,49,51,52,53,54,55,56,57,58,51,59,53,55,60,61,58,51,52,53,62,55,56,63,58,51,64,53,65,55,66,58,51,52,53,67,55,56,68,58,51,69,53,70,55,71,58,51,52,53,72,55,56,73,58,51,74,53,75,55,76,58,77,77,77,77,77,77,77,77,78,78,78,78,78,78,78,78,79,79,79,79,79,79,79,79,80,80,80,80,80,80,80,80,81,81,81,81,81,81,81,81,82,82,82,82,82,82,82,82,83,83,83,83,83,83,83,83,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,86,87,87,1,88,3,87,89,11,90,91,92,87,93,93,93,93,93,93,94,94,94,94,94,94,94,93,95,96,97,98,99,100,101,102,52,103,56,104,105,106,106,1,107,3,106,108,11,109,110,111,106,112,112,112,112,112,112,113,113,113,113,113,113,113,112,114,115,116,117,118,119,120,121,52,122,56,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,139,140,139,140,139,140,139,140,139,140,139,140,139,140,141,142,141,142,141,142,141,142,141,142,141,142,141,142,141,142,143,144,143,144,143,144,143,144,143,144,143,144,143,144,143,144,145,146,147,145,146,147,145,146,147,145,146,147,145,146,147,145,146,147,145,146,147,145,146,147,148,149,150,151,152,153,154,155,148,149,156,157,158,159,154,160,148,149,150,151,152,153,154,161,148,149,156,157,158,159,154,162,148,149,150,151,163,153,154,164,148,149,156,157,158,159,154,165,166,167,150,151,168,153,169,148,149,156,157,158,159,154,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,];
+static SYNTAX_PATTERNS:&[u8]=include_bytes!("syntax-patterns.tbl");
+static SYNTAX_DISPLAY:&str=include_str!("syntax-display.utf8");
+static SYNTAX_PARTS:&[u8]=include_bytes!("syntax-parts.tbl");
+static SYNTAX_RECORDS:&[u8]=include_bytes!("syntax-records.tbl");
+static SYNTAX_INDEX:&[u8]=include_bytes!("syntax-index.tbl");
+static ASSEMBLY_LITERALS:&[u8]=include_bytes!("assembly-literals.tbl");
+#[derive(Clone,Copy)]
+struct Syntax{pattern:&'static[u8],display:&'static str,parts:SyntaxParts}
+/// Little-endian (literal start, end) or (operand, marker) pairs.
+#[derive(Clone,Copy)]
+struct SyntaxParts(&'static[u8]);
+impl Iterator for SyntaxParts{type Item=(u32,u32);fn next(&mut self)->Option<(u32,u32)>{
+ let(pair,rest)=self.0.split_first_chunk::<8>()?;self.0=rest;
+ Some((u32::from_le_bytes([pair[0],pair[1],pair[2],pair[3]]),u32::from_le_bytes([pair[4],pair[5],pair[6],pair[7]])))}}
+fn syntax_word(table:&[u8],index:usize)->usize{let p=index*4;u32::from_le_bytes([table[p],table[p+1],table[p+2],table[p+3]]) as usize}
+fn syntax_index(encoding:usize)->usize{syntax_word(SYNTAX_INDEX,encoding)}
+fn syntax(index:usize)->Syntax{
+ let field=|n|syntax_word(SYNTAX_RECORDS,index*6+n);let(pattern,display)=(field(0),field(2));
+ Syntax{pattern:&SYNTAX_PATTERNS[pattern..pattern+field(1)],display:&SYNTAX_DISPLAY[display..display+field(3)],
+  parts:SyntaxParts(&SYNTAX_PARTS[field(4)*8..field(5)*8])}}
+fn syntax_for(encoding:usize)->Syntax{syntax(syntax_index(encoding))}
+/// The literal fingerprint a form requires, when the catalog filters by literals.
+fn assembly_literal(index:usize)->Option<u64>{ASSEMBLY_LITERALS.get(index*8..index*8+8).map(|bytes|u64::from_le_bytes(bytes.try_into().unwrap()))}
 static MNEMONICS: &[(&str,&[u32],&[u32])] = &[
 ("adc",&[136,137,138,139,140,141,142,143,205,527,566,674,690,706,721,],&[136,137,138,139,140,141,142,143,205,674,690,706,721,527,566,]),
 ("add",&[9,25,41,57,128,129,130,131,132,133,134,135,198,500,501,505,511,526,539,540,544,550,565,],&[9,25,41,57,128,129,130,131,132,133,134,135,198,500,501,505,511,539,540,544,550,526,565,]),
@@ -2895,7 +2724,7 @@ fn match_syntax<T:Clone+PartialEq>(index:usize,text:&str,values:&mut[Option<T>],
    if visit(e,pattern,&text[end..],values,parse,merge){return true;}values[index]=previous;false
   })
  }
- visit(&ENCODINGS[index],SYNTAXES[SYNTAX_INDEX[index] as usize].pattern,text,values,parse,merge)
+ visit(&ENCODINGS[index],syntax_for(index).pattern,text,values,parse,merge)
 }
 fn syntax_values(index:usize,text:&str,defaults:Vec<Option<Binding>>,parse:impl Fn(&Operand,&str)->Option<Binding>)->Option<Vec<Binding>>{
  let mut values=vec![None;ENCODINGS[index].operands.len()];
@@ -2922,7 +2751,7 @@ fn template_text(e:Option<&Encoding>,text:&str,address:u64)->String{
 #[derive(Clone,Copy)]
 struct AssemblyMatchFrame{pattern:usize,text:usize,end:usize,operand:usize,assigned:bool}
 fn parse_prepared_iterative(index:usize,text:&str,address:u64,program_width:u8)->Option<[i128;MAX_OPERANDS]>{
- let e=&ENCODINGS[index];let program=SYNTAXES[SYNTAX_INDEX[index] as usize].pattern;
+ let e=&ENCODINGS[index];let program=syntax_for(index).pattern;
  let mut parsed=[None;MAX_OPERANDS];let mut frames=[AssemblyMatchFrame{pattern:0,text:0,end:0,operand:0,assigned:false};MAX_SYNTAX_OPERANDS];
  let(mut pattern,mut rest,mut depth,mut retry)=(program,text,0,None);
  loop{
@@ -2959,7 +2788,7 @@ fn parse_prepared_syntax(index:usize,text:&str,address:u64,program_width:u8)->Op
  let e=&ENCODINGS[index];
  // Short forms have too little recursion to amortize an explicit frame stack.
  // Keep their small matcher, and reserve iterative backtracking for long forms.
- if e.operands.len()>2||SYNTAXES[SYNTAX_INDEX[index] as usize].pattern.len()>32{return parse_prepared_iterative(index,text,address,program_width);}
+ if e.operands.len()>2||syntax_for(index).pattern.len()>32{return parse_prepared_iterative(index,text,address,program_width);}
  let mut parsed=[None;MAX_OPERANDS];
  if !match_syntax(index,text,&mut parsed,&|o,token|parse_profile_operand(e,o,token,address,program_width),&|old,new|(*old==new).then_some(new)){return None;}
  let mut values=[0;MAX_OPERANDS];for(i,o)in e.operands.iter().enumerate(){values[i]=parsed[i].or_else(||(o.implicit||o.optional).then_some(0))?;}
@@ -2976,7 +2805,7 @@ fn assembly_literal_mask(text:&str)->u64{
  let mut mask=0;for b in text.as_bytes().windows(3){let word=u32::from(b[0])|u32::from(b[1])<<8|u32::from(b[2])<<16;mask|=1u64<<(word.wrapping_mul(0x9e3779b1)>>26);}mask
 }
 fn assembly_literal_matches(index:usize,mask:u64)->bool{
- ASSEMBLY_LITERALS.get(SYNTAX_INDEX[index] as usize).is_none_or(|&required|required&mask==required)
+ assembly_literal(syntax_index(index)).is_none_or(|required|required&mask==required)
 }
 // Requirement lists are interned. Large scans repeatedly revisit the same
 // lists, often alternating rather than repeating the preceding candidate.
@@ -3006,7 +2835,7 @@ pub fn assemble_with_features(text:&str,address:u64,active:Option<&[&str]>)->Res
 }
 /// Reuses normalized input storage for allocation-free instruction assembly once
 /// its input capacity is sufficient. The shortest encoding is selected, with
-/// catalog order breaking ties, exactly as in assemble_at(text,address)[0].
+/// catalog order breaking ties, exactly as in `assemble_at(text, address)[0]`.
 #[derive(Default,Debug)]
 pub struct Assembler {input:String}
 impl Assembler {
@@ -3193,7 +3022,7 @@ mod tests {
     #[test]
     fn named_lookup_matches_original_precedence(){
         let mut seen=vec![false;OPERAND_NAMES.len()];
-        for e in ENCODINGS{for o in e.operands{
+        for e in ENCODINGS.iter(){for o in e.operands{
             if seen[o.name_index as usize]{continue;}seen[o.name_index as usize]=true;
             let names=OPERAND_NAMES[o.name_index as usize];
             // Raw names take precedence over aliases. Within either list
@@ -3279,7 +3108,7 @@ mod tests {
     #[test]
     fn generated_patterns_and_normalized_input_match_reference(){
         for (i,e) in ENCODINGS.iter().enumerate(){
-            let mut program=SYNTAXES[SYNTAX_INDEX[i] as usize].pattern;let mut readable=Vec::new();
+            let mut program=syntax_for(i).pattern;let mut readable=Vec::new();
             while let Some(at)=program.iter().position(|&b|b==0xff){
                 readable.extend_from_slice(&program[..at]);let(index,rest)=match_operand(&program[at+1..]).unwrap();
                 readable.push(b'{');readable.extend_from_slice(e.operands[index].name.as_bytes());readable.push(b'}');program=rest;
@@ -3321,7 +3150,7 @@ mod decode_metadata_tests {
     use super::*;
     #[test]
     fn static_decode_metadata_matches_operand_definitions(){
-        for e in ENCODINGS {
+        for e in ENCODINGS.iter() {
             let mut flags=u8::from(e.operands.iter().any(|o|!o.bias_operand.is_empty()))|u8::from(e.operands.iter().any(|o|o.implicit))<<1;
             let mut used = [0u8; 256];
             for slice in e.operands.iter().flat_map(|operand| operand.bits) {
@@ -3454,8 +3283,8 @@ impl Decoded {
     /// Appends formatted assembly to a caller-owned writer without allocating
     /// in the codec. A reusable String or fixed buffer avoids per-call storage.
     pub fn write_to(&self,address:u64,out:&mut impl fmt::Write)->fmt::Result{
-        let syntax=&SYNTAXES[SYNTAX_INDEX[self.encoding_index] as usize];
-        for &(index,end) in syntax.parts{if end>=u32::MAX-1 {
+        let syntax=syntax_for(self.encoding_index);
+        for (index,end) in syntax.parts{if end>=u32::MAX-1 {
             let i=index as usize;let operand=&self.encoding().operands[i];let value=self.values[i];
             if end==u32::MAX-1 {
                 let names=COMMA_NAMES[operand.comma_names as usize];
@@ -3467,9 +3296,9 @@ impl Decoded {
     }
 }
 fn render_decoded(d:&Decoded,address:u64,capture:bool)->Described {
-    let syntax=&SYNTAXES[SYNTAX_INDEX[d.encoding_index] as usize];
+    let syntax=syntax_for(d.encoding_index);
     let mut out=Described{text:String::with_capacity(d.encoding().syntax.len()+16),operands:if capture{Vec::with_capacity(d.encoding().operands.len())}else{Vec::new()}};
-    for &(index,end) in syntax.parts{if end>=u32::MAX-1{
+    for (index,end) in syntax.parts{if end>=u32::MAX-1{
         let i=index as usize;let o=&d.encoding().operands[i];let value=d.values[i];let start=out.text.len();let _=write_operand(&mut out.text,d,o,value,address);
         if capture{let mut domain=o.domain();domain.exact&=d.encoding().constraints.is_empty();out.operands.push(OperandSpan{start,end:out.text.len(),encoding:d.encoding().id,instruction_index:0,operand_index:i,name:o.name,class:o.class,kind:o.kind,value,position:reference_position(d,o),domain});}
         if end==u32::MAX-1 {out.text.push_str(", ");}
@@ -3564,7 +3393,7 @@ impl Template {
 mod parity_tests {
     use super::*;
     #[test]
-    fn generated_domains_match_reference(){for e in ENCODINGS{for o in e.operands{assert_eq!(o.domain(),o.reference_domain(),"{} {}",e.id,o.name);}}}
+    fn generated_domains_match_reference(){for e in ENCODINGS.iter(){for o in e.operands{assert_eq!(o.domain(),o.reference_domain(),"{} {}",e.id,o.name);}}}
     #[test]
     fn complete_corpus_analysis_templates_and_relocation(){
         use std::io::Write;

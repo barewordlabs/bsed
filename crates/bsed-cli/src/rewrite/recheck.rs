@@ -89,6 +89,13 @@ impl SourceLoader for EmbeddedSources {
 }
 
 impl Precondition {
+    pub(super) fn arch(&self) -> Option<&str> {
+        match self {
+            Self::Bytes { arch, .. } => arch.as_deref(),
+            Self::Rule(rule) => rule.arch.as_deref(),
+        }
+    }
+
     pub(super) fn for_rule(
         rules: &Rules<'_>,
         rule: &CompiledRule,
@@ -110,7 +117,14 @@ impl Precondition {
         );
         Ok(Self::Rule(Box::new(RuleCheck {
             source: bsed_lang::syntax::format_rule(rule.ast()),
-            arch: rule.schema().assembly_arch().map(str::to_owned),
+            arch: rule
+                .schema()
+                .assembly_arch()
+                .or_else(|| {
+                    rule.relocation_program()
+                        .map(|p| crate::container::relocation_arch_name(p.architecture()))
+                })
+                .map(str::to_owned),
             range: rules.options.range.clone(),
             code_start: rules.options.code_start,
             expect,
@@ -189,6 +203,19 @@ impl RuleCheck {
             resize: self.resize,
             ..Default::default()
         };
+        let rule = host.rule(language::inline(self.source.clone())?)?;
+        let mut symbols = Symbols::parse(&self.symbols)?;
+        let fallback_arch = if rule.relocation_program().is_some() {
+            let reloc_arch = self.arch.as_deref().or_else(|| {
+                rule.relocation_program()
+                    .map(|p| crate::container::relocation_arch_name(p.architecture()))
+            });
+            let fallback = crate::container::load_symbols_bytes_for_arch(before, reloc_arch);
+            symbols = symbols.with_fallback(fallback);
+            reloc_arch.map(str::to_owned)
+        } else {
+            None
+        };
         let rules = Rules {
             host: &host,
             language: &language,
@@ -196,18 +223,52 @@ impl RuleCheck {
             expected: cardinality(&host, &options)?,
             base: self.base,
             symbol_args: &self.symbols,
-            symbols: Symbols::parse(&self.symbols)?,
+            symbols,
+            fallback_arch,
         };
-        let rule = host.rule(language::inline(self.source.clone())?)?;
+        let snapshot = host.engine.snapshot(before.to_vec())?;
+        if rule.relocation_program().is_none() {
+            let range = rules.range(snapshot.len())?;
+            let mut region = host
+                .engine
+                .region(&snapshot, range.start, range.end, None)?;
+            if let Some(anchor) = options.code_start {
+                region = region.with_instruction_boundaries(
+                    rule.schema()
+                        .assembly_arch()
+                        .context("missing instruction architecture")?,
+                    anchor,
+                )?;
+            }
+            let width = rules.width();
+            let expected = rules.expected;
+            let bindings = host.bindings.rule_values();
+            let target = host.target.clone();
+            let (got_matched, got_bytes) =
+                if matches!(rule.ast().body, bsed_lang::syntax::RuleBody::Guarded { .. }) {
+                    let request = bsed_lang::GuardedRewriteRequest::new(
+                        rule, region, expected, width, bindings, target,
+                    )?;
+                    host.engine
+                        .rewrite_guarded_bytes(&request)
+                        .context("re-evaluate saved rule")?
+                } else {
+                    let request = bsed_lang::RewriteRequest::new(
+                        rule, region, expected, width, bindings, target,
+                    )?;
+                    host.engine
+                        .rewrite_bytes(&request)
+                        .context("re-evaluate saved rule")?
+                };
+            ensure!(
+                got_matched == matched && got_bytes.as_slice() == after,
+                "re-evaluated rule produced different matches or output from the saved preview"
+            );
+            return Ok(());
+        }
         let mut previews = Vec::new();
         let output = rules
-            .apply(
-                rule,
-                None,
-                None,
-                host.engine.snapshot(before.to_vec())?,
-                Some(&mut previews),
-            )
+            .apply(rule, None, None, snapshot, Some(&mut previews))
             .context("re-evaluate saved rule")?;
         ensure!(
             previews[0].matched == matched && output.bytes() == after,

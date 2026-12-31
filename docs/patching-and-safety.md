@@ -1,6 +1,6 @@
 # Patching, Diffs & Safety Guarantees
 
-> **Docs:** [README](../README.md) · [CLI Reference](cli.md) · [Assembly Guide](assembly.md) · [Pattern Language](language.md) · **Patching & Safety**
+> **Docs:** [README](../README.md) · [CLI Reference](cli.md) · [Assembly Guide](assembly.md) · [Pattern Language](language.md) · **Patching & Safety** · [Verification](verification.md)
 
 Binary patching tools fail catastrophically when they silently patch the wrong offset, corrupt a file mid-write, or leave you with no way to undo a change. Bsed is built from the ground up so **every write is explicit, checked, atomic, and reversible**.
 
@@ -13,12 +13,15 @@ Running `bsed patch`, `bsed run`, or `bsed apply` without `-o OUTPUT` or `-i` **
 ```sh
 bsed patch app.bin --asm --arch x86_64 \
   --find 'add ecx, 1; add $r:gpr32, 1' \
-  --replace 'add ecx, 2; add $r, 2'
+  --replace 'add ecx, 2; add $r, 2' \
+  --disasm
 # <command-line>: 1 match, 1 edit
 # 0x00000001: 83c10183c201 -> 83c10283c202
+#   - add ecx, 0x1; add edx, 0x1
+#   + add ecx, 0x2; add edx, 0x2
 ```
 
-To commit the edit, either write to a new file (`-o patched.bin`), stream to stdout (`-o -`), or edit in place (`-i`).
+Pass `--disasm` to dry-run previews (`patch`, `run`, `apply`) to inspect before/after instructions alongside hex (or add `"before_disasm"`/`"after_disasm"` to `--json` plans, which remain 100% replayable by `bsed apply`). To commit the edit, either write to a new file (`-o patched.bin`), stream to stdout (`-o -`), or edit in place (`-i`).
 
 ---
 
@@ -32,10 +35,14 @@ Before publishing any output, Bsed validates every precondition you give it:
 - **No-op preservation**: If an edit produces identical bytes, Bsed preserves the original inode.
 
 ```sh
-# Verified offset patch: fails cleanly (exit 2) if bytes at 0x20 are not 21040091
+# Verified offset, VMA, or symbol patch: fails cleanly (exit 2) if bytes differ
 bsed patch app.bin --asm --arch arm64 \
   --at 0x20 --expect-bytes 21040091 \
   --replace 'add x1, x1, #2' -o updated.bin
+
+# Fill a symbol, VMA, offset, or --find match with canonical architecture NOPs
+bsed patch app --symbol check_auth --nop -o patched
+bsed patch app --asm --vma 0x40100c --remove 8 --replace 'ret' -o patched  # auto-NOP-pads to 8B
 ```
 
 ---
@@ -54,7 +61,10 @@ bsed diff app.bin patched.bin
 # - 0x00000006      1  01
 # + 0x00000006      1  02
 
-# Emit a replayable JSON patch plan
+# Section-scoped assembly-aware diff (snaps mid-instruction byte hunks to complete instructions)
+bsed diff old_app new_app --section .text --disasm
+
+# Emit a replayable JSON patch plan (works with --section and --disasm too)
 bsed diff app.bin patched.bin --patch -o changes.json
 
 # Replay forward (verifies every `before` slice and input size!)
@@ -76,4 +86,4 @@ Bsed streams reads and staged writes through bounded windows so peak resident me
 
 ## 5. Raw-byte patching scope
 
-Bsed operates cleanly on **raw byte streams and instruction encodings** — while it can read ELF, Mach-O (including universal/fat binaries), and PE headers, sections (`--section`), VMAs, and symbol tables read-only, it intentionally does not rewrite container headers, grow Mach-O segments, update PE checksums, or re-sign binaries. Use a format-aware linker or code-signing tool after patching if your edit requires structural header changes or a renewed signature.
+Bsed operates cleanly on **raw byte streams and instruction encodings** — while it can read ELF, Mach-O (including universal/fat binaries), PE, and WebAssembly headers, sections (`--section`), VMAs, and symbol tables read-only, it intentionally does not rewrite container headers, grow Mach-O segments, update PE checksums, or re-sign binaries. Use a format-aware linker or code-signing tool after patching if your edit requires structural header changes or a renewed signature.

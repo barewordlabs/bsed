@@ -18,7 +18,7 @@ name = "bsed_lang"
 path = "src/lib.rs"
 
 [features]
-default = ["test-instrumentation"]
+default = []
 test-instrumentation = []
 isa-test-support = ["test-instrumentation"]
 

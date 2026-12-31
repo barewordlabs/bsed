@@ -1,17 +1,25 @@
 //! Template-only ARM32 (A32) and Thumb/Thumb-2 instruction codec derived from Arm's AArch32 XML.
 #![forbid(unsafe_code)]
 #![allow(dead_code, unused_imports, clippy::all, clippy::pedantic)]
+#![cfg_attr(rustfmt, rustfmt::skip)]
 use std::fmt::Write as _;
 
+#[rustfmt::skip]
 mod a32;
+#[rustfmt::skip]
 mod t16;
+#[rustfmt::skip]
 mod t32;
+#[rustfmt::skip]
 mod encoders;
+#[rustfmt::skip]
 pub mod analysis;
+#[rustfmt::skip]
 pub mod assembler;
 pub use assembler::{
-    assemble, assemble_at, describe, AssembleError, ClassDomain, Described, Domain, Hole,
-    OperandClass, OperandValue, Position, Template,
+    assemble, assemble_at, describe, describe_at, describe_at_into, AssembleError, ClassDomain,
+    Described, Domain,
+    Hole, OperandClass, OperandValue, Position, Template,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

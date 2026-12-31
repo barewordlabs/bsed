@@ -24,7 +24,19 @@ struct AllIsaBackend;
 
 impl AllIsaBackend {
     fn resolve_extra(arch: &str) -> Option<(&'static str, fixed::CodecProfile)> {
-        catalog::resolve(&arch.trim().to_ascii_lowercase())
+        let trimmed = arch.trim();
+        let mut stack_buf = [0u8; 32];
+        let lower: &str = if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            trimmed
+        } else if trimmed.len() <= stack_buf.len() {
+            for (dst, src) in stack_buf.iter_mut().zip(trimmed.bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            std::str::from_utf8(&stack_buf[..trimmed.len()]).ok()?
+        } else {
+            return None;
+        };
+        catalog::resolve(lower)
     }
 }
 
@@ -72,6 +84,27 @@ impl AssemblyBackend for AllIsaBackend {
         Self::resolve_extra(arch_key).and_then(|(_, profile)| profile.format_value(class, value))
     }
 
+    fn format_template_value_into(
+        &self,
+        arch_key: &str,
+        class: &str,
+        value: i128,
+        out: &mut String,
+    ) -> bool {
+        if bsed_isa::backend().parse_architecture(arch_key).is_some() {
+            return bsed_isa::backend().format_template_value_into(arch_key, class, value, out);
+        }
+        out.clear();
+        if let Some(val) = Self::resolve_extra(arch_key)
+            .and_then(|(_, profile)| profile.format_value(class, value))
+        {
+            out.push_str(&val);
+            true
+        } else {
+            false
+        }
+    }
+
     fn parse_template_value(&self, arch_key: &str, class: &str, text: &str) -> Option<i128> {
         if let Some(val) = bsed_isa::backend().parse_template_value(arch_key, class, text) {
             return Some(val);
@@ -84,7 +117,7 @@ impl AssemblyBackend for AllIsaBackend {
         position: TemplatePosition,
         address: u64,
         value: i128,
-    ) -> Option<u64> {
+    ) -> Option<i128> {
         bsed_isa::backend().template_target(position, address, value)
     }
 
@@ -92,7 +125,7 @@ impl AssemblyBackend for AllIsaBackend {
         &self,
         position: TemplatePosition,
         address: u64,
-        target: u64,
+        target: i128,
     ) -> Option<i128> {
         bsed_isa::backend().template_value_for_target(position, address, target)
     }
@@ -151,10 +184,43 @@ impl AssemblyBackend for AllIsaBackend {
     }
 
     fn describe_instruction(&self, arch_key: &str, bytes: &[u8]) -> Option<DescribedInstruction> {
+        self.describe_instruction_at(arch_key, bytes, 0)
+    }
+
+    fn describe_instruction_at(
+        &self,
+        arch_key: &str,
+        bytes: &[u8],
+        address: u64,
+    ) -> Option<DescribedInstruction> {
         if bsed_isa::backend().parse_architecture(arch_key).is_some() {
-            return bsed_isa::backend().describe_instruction(arch_key, bytes);
+            return bsed_isa::backend().describe_instruction_at(arch_key, bytes, address);
         }
-        Self::resolve_extra(arch_key).and_then(|(_, profile)| profile.describe(bytes, 0))
+        Self::resolve_extra(arch_key).and_then(|(_, profile)| profile.describe(bytes, address))
+    }
+
+    fn describe_instruction_at_into(
+        &self,
+        arch_key: &str,
+        bytes: &[u8],
+        address: u64,
+        out: &mut String,
+    ) -> Option<usize> {
+        if bsed_isa::backend().parse_architecture(arch_key).is_some() {
+            return bsed_isa::backend().describe_instruction_at_into(arch_key, bytes, address, out);
+        }
+        Self::resolve_extra(arch_key)
+            .and_then(|(_, profile)| profile.describe_into(bytes, address, out))
+    }
+
+    fn convert_template_value(
+        &self,
+        arch_key: &str,
+        from: Option<&str>,
+        value: i128,
+        to: &str,
+    ) -> Option<Option<i128>> {
+        bsed_isa::backend().convert_template_value(arch_key, from, value, to)
     }
 
     fn encode_nop(&self, arch_key: &str, count: usize) -> Result<Vec<u8>, String> {
@@ -262,6 +328,22 @@ mod tests {
                 .expect("amdgpu s_nop 0 should disassemble");
             assert_eq!(desc.len, 4);
             assert!(desc.text.contains("s_nop"), "{}", desc.text);
+            let mut buf = String::new();
+            let into_len = ALL_ISA_BACKEND
+                .describe_instruction_at_into("amdgpu", &nop, 0, &mut buf)
+                .expect("amdgpu describe_into should succeed");
+            assert_eq!(into_len, desc.len);
+            assert_eq!(buf, desc.text);
         }
+
+        // Verify `convert_template_value` delegates built-in ARM64 fast conversions.
+        assert_eq!(
+            ALL_ISA_BACKEND.convert_template_value("arm64", Some("gpr64"), 1, "gpr64sp"),
+            Some(Some(1))
+        );
+        assert_eq!(
+            ALL_ISA_BACKEND.convert_template_value("arm64", Some("gpr64"), 31, "gpr64sp"),
+            Some(None)
+        );
     }
 }

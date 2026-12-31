@@ -15,9 +15,9 @@ use crate::fixed::{Codec, CodecProfile, InstructionOrder};
 
 // --- RISC-V ---
 #[cfg(feature = "riscv")]
-fixed_codec!(rv32, bsed_isa_riscv::rv32, plain, false);
+fixed_codec!(rv32, bsed_isa_riscv::rv32, plain_min, false);
 #[cfg(feature = "riscv")]
-fixed_codec!(rv64, bsed_isa_riscv::rv64, plain, true);
+fixed_codec!(rv64, bsed_isa_riscv::rv64, plain_min, true);
 
 // --- PowerPC ---
 #[cfg(feature = "powerpc")]

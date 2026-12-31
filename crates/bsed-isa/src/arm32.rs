@@ -66,28 +66,6 @@ pub(crate) fn parse_value(class: &str, text: &str) -> Option<i128> {
     codec::OperandClass::from_name(class)?.parse_value(text)
 }
 
-pub(crate) fn target(position: TemplatePosition, address: u64, value: i128) -> Option<u64> {
-    match position {
-        TemplatePosition::InstructionRelative => {
-            codec::Position::InstructionRelative.target(address, value)
-        }
-        _ => None,
-    }
-}
-
-pub(crate) fn value_for_target(
-    position: TemplatePosition,
-    address: u64,
-    target_addr: u64,
-) -> Option<i128> {
-    match position {
-        TemplatePosition::InstructionRelative => {
-            codec::Position::InstructionRelative.value_for_target(address, target_addr)
-        }
-        _ => None,
-    }
-}
-
 pub(crate) fn parse_template_at(
     arch_key: &'static str,
     mode: Mode,
@@ -133,12 +111,27 @@ pub(crate) fn instruction_len(
     }
 }
 
-pub(crate) fn describe(mode: Mode, endian: Endian, bytes: &[u8]) -> Option<DescribedInstruction> {
-    let described = codec::describe(bytes, mode, endian)?;
+pub(crate) fn describe_at(
+    mode: Mode,
+    endian: Endian,
+    bytes: &[u8],
+    address: u64,
+) -> Option<DescribedInstruction> {
+    let described = codec::describe_at(bytes, mode, endian, address)?;
     Some(DescribedInstruction {
         text: described.text,
         len: described.length,
     })
+}
+
+pub(crate) fn describe_at_into(
+    mode: Mode,
+    endian: Endian,
+    bytes: &[u8],
+    address: u64,
+    out: &mut String,
+) -> Option<usize> {
+    codec::describe_at_into(bytes, mode, endian, address, out)
 }
 
 pub(crate) fn encode_nop(mode: Mode, endian: Endian, count: usize) -> Result<Vec<u8>, String> {
@@ -201,6 +194,34 @@ impl CompiledTemplate for Arm32Template {
             .map_err(map_error)
     }
 
+    fn encode_first_into(
+        &self,
+        values: &[EncodeOperand],
+        out: &mut Vec<u8>,
+    ) -> Result<bool, BackendTemplateError> {
+        SCRATCH.with_borrow_mut(|scratch| {
+            scratch.clear();
+            for value in values {
+                let class = codec::OperandClass::from_name(value.class).ok_or_else(|| {
+                    BackendTemplateError {
+                        message: format!(
+                            "`{}` is not a {} operand class",
+                            value.class, self.arch_key
+                        ),
+                        nearest_mnemonics: Vec::new(),
+                    }
+                })?;
+                scratch.push(codec::OperandValue::new(class, value.value));
+            }
+            let (buf, len) = self
+                .template
+                .encode_min_bytes(scratch, self.endian)
+                .map_err(map_error)?;
+            out.extend_from_slice(&buf[..len]);
+            Ok(true)
+        })
+    }
+
     fn matches(&self, input: &[u8], out: &mut Vec<MatchedOperand>) -> Option<usize> {
         SCRATCH.with_borrow_mut(|scratch| {
             let len = self.template.matches(input, self.endian, scratch)?;
@@ -220,6 +241,10 @@ impl CompiledTemplate for Arm32Template {
 
     fn first_bytes(&self) -> [u64; 4] {
         self.template.first_bytes(self.endian)
+    }
+
+    fn start_byte_filter(&self) -> (usize, [u64; 4], usize) {
+        self.template.start_byte_filter(self.endian)
     }
 
     fn wasm_address_width_independent(&self) -> bool {

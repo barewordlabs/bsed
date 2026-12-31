@@ -120,9 +120,38 @@ pub struct BackendTemplateError {
 pub trait CompiledTemplate: Send + Sync + fmt::Debug {
     fn holes(&self) -> &[TemplateHoleSpec];
     fn encode(&self, values: &[EncodeOperand]) -> Result<Vec<Vec<u8>>, BackendTemplateError>;
+    /// Zero-allocation fast path appending the shortest, lexicographically
+    /// smallest encoding (matching `sorted_forms(encode(values))[0]`) directly
+    /// into `out`. Returns `Ok(false)` when no encoding matched.
+    fn encode_first_into(
+        &self,
+        values: &[EncodeOperand],
+        out: &mut Vec<u8>,
+    ) -> Result<bool, BackendTemplateError> {
+        let encodings = self.encode(values)?;
+        let Some(best) = encodings
+            .iter()
+            .min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+        else {
+            return Ok(false);
+        };
+        out.extend_from_slice(best);
+        Ok(true)
+    }
     fn matches(&self, input: &[u8], out: &mut Vec<MatchedOperand>) -> Option<usize>;
+    /// Match without extracting operand values (for capture-free span scans).
+    fn matches_only(&self, input: &[u8]) -> Option<usize> {
+        let mut scratch = Vec::new();
+        self.matches(input, &mut scratch)
+    }
     fn could_match(&self, bytes: &[u8]) -> bool;
     fn first_bytes(&self) -> [u64; 4];
+    /// Most selective fixed-offset byte filter across matching instructions:
+    /// `(offset, allowed_bytes, min_len)` where every matching instruction has
+    /// length `>= min_len` and `bytes[offset]` in `allowed_bytes` (`offset < min_len`).
+    fn start_byte_filter(&self) -> (usize, [u64; 4], usize) {
+        (0, self.first_bytes(), 1)
+    }
     fn wasm_address_width_independent(&self) -> bool;
 }
 
@@ -140,14 +169,35 @@ pub trait AssemblyBackend: Send + Sync {
     fn template_classes(&self, arch_key: &str) -> &'static [&'static str];
     fn template_class_info(&self, arch_key: &str, class: &str) -> Option<ClassInfo>;
     fn format_template_value(&self, arch_key: &str, class: &str, value: i128) -> Option<String>;
+    /// Zero-allocation variant of [`Self::format_template_value`] writing into
+    /// a reusable caller buffer `out`. Returns `true` when `value` formatted.
+    fn format_template_value_into(
+        &self,
+        arch_key: &str,
+        class: &str,
+        value: i128,
+        out: &mut String,
+    ) -> bool {
+        out.clear();
+        if let Some(text) = self.format_template_value(arch_key, class, value) {
+            out.push_str(&text);
+            true
+        } else {
+            false
+        }
+    }
     fn parse_template_value(&self, arch_key: &str, class: &str, text: &str) -> Option<i128>;
-    fn template_target(&self, position: TemplatePosition, address: u64, value: i128)
-    -> Option<u64>;
+    fn template_target(
+        &self,
+        position: TemplatePosition,
+        address: u64,
+        value: i128,
+    ) -> Option<i128>;
     fn template_value_for_target(
         &self,
         position: TemplatePosition,
         address: u64,
-        target: u64,
+        target: i128,
     ) -> Option<i128>;
     fn parse_template(
         &self,
@@ -167,6 +217,47 @@ pub trait AssemblyBackend: Send + Sync {
         input: Box<dyn io::Read + 'a>,
     ) -> Box<dyn InstructionStreamReader + 'a>;
     fn describe_instruction(&self, arch_key: &str, bytes: &[u8]) -> Option<DescribedInstruction>;
+    /// Disassemble one instruction located at virtual address `address` so
+    /// PC-relative branch and load targets format in `address` coordinates.
+    fn describe_instruction_at(
+        &self,
+        arch_key: &str,
+        bytes: &[u8],
+        address: u64,
+    ) -> Option<DescribedInstruction> {
+        let _ = address;
+        self.describe_instruction(arch_key, bytes)
+    }
+    /// Disassemble one instruction at `address` into a reusable caller buffer
+    /// `out`, returning the consumed byte length without per-instruction heap
+    /// allocations when the backend supports buffered formatting.
+    fn describe_instruction_at_into(
+        &self,
+        arch_key: &str,
+        bytes: &[u8],
+        address: u64,
+        out: &mut String,
+    ) -> Option<usize> {
+        out.clear();
+        let described = self.describe_instruction_at(arch_key, bytes, address)?;
+        out.push_str(&described.text);
+        Some(described.len)
+    }
+
+    /// Zero-allocation fast path for converting a bound operand `value` from
+    /// class `from` (or plain integer when `None`) to class `to` on `arch_key`.
+    /// Returns `Some(result)` when decided directly without string formatting,
+    /// or `None` to fall back to format+parse equivalence.
+    fn convert_template_value(
+        &self,
+        _arch_key: &str,
+        _from: Option<&str>,
+        _value: i128,
+        _to: &str,
+    ) -> Option<Option<i128>> {
+        None
+    }
+
     fn encode_nop(&self, arch_key: &str, count: usize) -> Result<Vec<u8>, String>;
 }
 

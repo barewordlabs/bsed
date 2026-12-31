@@ -15,23 +15,46 @@ use std::{borrow::Cow, cell::Cell, io::Read, ops::Range};
 pub const HOST_BYTE_LIMIT: usize = 64 * 1024 * 1024;
 const PAGE: usize = 1024;
 const MAX_LEB128_BYTES: usize = 10;
+const INLINE_BYTE_VALUE: usize = 24;
 
-/// An immutable byte range. Slices borrow backing storage and writes copy only
-/// the affected pages, including when a fold retains its previous value.
+#[derive(Clone, Debug)]
+enum ByteStorage {
+    Inline([u8; INLINE_BYTE_VALUE]),
+    Heap {
+        base: Bytes,
+        pages: Option<Box<OrdMap<usize, Bytes>>>,
+    },
+}
+
+/// An immutable byte range. Small slices stay inline without heap allocation,
+/// larger slices borrow backing storage, and page overlays allocate lazily only
+/// when written.
 #[derive(Clone, Debug)]
 pub(super) struct ByteValue {
-    base: Bytes,
-    pages: OrdMap<usize, Bytes>,
+    storage: ByteStorage,
     start: usize,
     len: usize,
 }
 impl From<Vec<u8>> for ByteValue {
     fn from(value: Vec<u8>) -> Self {
-        Self {
-            len: value.len(),
-            base: Bytes::from(value),
-            pages: OrdMap::new(),
-            start: 0,
+        let len = value.len();
+        if len <= INLINE_BYTE_VALUE {
+            let mut buf = [0u8; INLINE_BYTE_VALUE];
+            buf[..len].copy_from_slice(&value);
+            Self {
+                storage: ByteStorage::Inline(buf),
+                start: 0,
+                len,
+            }
+        } else {
+            Self {
+                storage: ByteStorage::Heap {
+                    base: Bytes::from(value),
+                    pages: None,
+                },
+                start: 0,
+                len,
+            }
         }
     }
 }
@@ -47,6 +70,28 @@ impl PartialEq for ByteValue {
 impl Eq for ByteValue {}
 
 impl ByteValue {
+    pub(super) fn from_slice(bytes: &[u8]) -> Self {
+        let len = bytes.len();
+        if len <= INLINE_BYTE_VALUE {
+            let mut buf = [0u8; INLINE_BYTE_VALUE];
+            buf[..len].copy_from_slice(bytes);
+            Self {
+                storage: ByteStorage::Inline(buf),
+                start: 0,
+                len,
+            }
+        } else {
+            Self {
+                storage: ByteStorage::Heap {
+                    base: Bytes::copy_from_slice(bytes),
+                    pages: None,
+                },
+                start: 0,
+                len,
+            }
+        }
+    }
+
     pub(super) fn len(&self) -> usize {
         self.len
     }
@@ -56,24 +101,39 @@ impl ByteValue {
         Some(Self {
             start: self.start + start,
             len: end - start,
-            ..self.clone()
+            storage: self.storage.clone(),
         })
     }
 
     fn zeros(len: usize) -> Self {
-        Self {
-            base: Bytes::new(),
-            pages: OrdMap::new(),
-            start: 0,
-            len,
+        if len <= INLINE_BYTE_VALUE {
+            Self {
+                storage: ByteStorage::Inline([0u8; INLINE_BYTE_VALUE]),
+                start: 0,
+                len,
+            }
+        } else {
+            Self {
+                storage: ByteStorage::Heap {
+                    base: Bytes::new(),
+                    pages: None,
+                },
+                start: 0,
+                len,
+            }
         }
     }
 
     fn contiguous(&self) -> Option<&[u8]> {
-        if self.pages.is_empty() {
-            self.base.get(self.start..self.start + self.len)
-        } else {
-            None
+        match &self.storage {
+            ByteStorage::Inline(buf) => buf.get(self.start..self.start + self.len),
+            ByteStorage::Heap { base, pages } => {
+                if pages.as_deref().is_none_or(OrdMap::is_empty) {
+                    base.get(self.start..self.start + self.len)
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -93,32 +153,45 @@ impl ByteValue {
 
     fn get(&self, offset: usize) -> u8 {
         let offset = self.start + offset;
-        if let Some(page) = self.pages.get(&(offset / PAGE)) {
-            page[offset % PAGE]
-        } else {
-            self.base.get(offset).copied().unwrap_or(0)
+        match &self.storage {
+            ByteStorage::Inline(buf) => buf.get(offset).copied().unwrap_or(0),
+            ByteStorage::Heap { base, pages } => {
+                if let Some(page) = pages.as_deref().and_then(|p| p.get(&(offset / PAGE))) {
+                    page[offset % PAGE]
+                } else {
+                    base.get(offset).copied().unwrap_or(0)
+                }
+            }
         }
     }
 
     fn copy_to(&self, offset: usize, output: &mut [u8]) {
-        let mut source = self.start + offset;
-        let mut written = 0;
-        while written < output.len() {
-            let page = source / PAGE;
-            let at = source % PAGE;
-            let count = (PAGE - at).min(output.len() - written);
-            let target = &mut output[written..written + count];
-            if let Some(data) = self.pages.get(&page) {
-                target.copy_from_slice(&data[at..at + count]);
-            } else {
-                let available = count.min(self.base.len().saturating_sub(source));
-                if available != 0 {
-                    target[..available].copy_from_slice(&self.base[source..source + available]);
-                }
-                target[available..].fill(0);
+        match &self.storage {
+            ByteStorage::Inline(buf) => {
+                let start = self.start + offset;
+                output.copy_from_slice(&buf[start..start + output.len()]);
             }
-            source += count;
-            written += count;
+            ByteStorage::Heap { base, pages } => {
+                let mut source = self.start + offset;
+                let mut written = 0;
+                while written < output.len() {
+                    let page = source / PAGE;
+                    let at = source % PAGE;
+                    let count = (PAGE - at).min(output.len() - written);
+                    let target = &mut output[written..written + count];
+                    if let Some(data) = pages.as_deref().and_then(|p| p.get(&page)) {
+                        target.copy_from_slice(&data[at..at + count]);
+                    } else {
+                        let available = count.min(base.len().saturating_sub(source));
+                        if available != 0 {
+                            target[..available].copy_from_slice(&base[source..source + available]);
+                        }
+                        target[available..].fill(0);
+                    }
+                    source += count;
+                    written += count;
+                }
+            }
         }
     }
 
@@ -144,29 +217,39 @@ impl ByteValue {
     fn write(mut self, offset: usize, data: &Self) -> Result<Self, BsedError> {
         let end = offset.checked_add(data.len).ok_or(BsedError::Range)?;
         self.range(offset, end)?;
-        let mut written = 0;
-        while written < data.len {
-            let destination = self.start + offset + written;
-            let index = destination / PAGE;
-            let at = destination % PAGE;
-            let count = (PAGE - at).min(data.len - written);
-            let mut page = [0; PAGE];
-            if count != PAGE {
-                if let Some(previous) = self.pages.get(&index) {
-                    page.copy_from_slice(previous);
-                } else {
-                    let start = index * PAGE;
-                    let end = (start + PAGE).min(self.base.len());
-                    if start < end {
-                        page[..end - start].copy_from_slice(&self.base[start..end]);
-                    }
-                }
+        match &mut self.storage {
+            ByteStorage::Inline(buf) => {
+                let dst = self.start + offset;
+                data.copy_to(0, &mut buf[dst..dst + data.len]);
+                Ok(self)
             }
-            data.copy_to(written, &mut page[at..at + count]);
-            self.pages.insert(index, Bytes::copy_from_slice(&page));
-            written += count;
+            ByteStorage::Heap { base, pages } => {
+                let page_map = pages.get_or_insert_with(|| Box::new(OrdMap::new()));
+                let mut written = 0;
+                while written < data.len {
+                    let destination = self.start + offset + written;
+                    let index = destination / PAGE;
+                    let at = destination % PAGE;
+                    let count = (PAGE - at).min(data.len - written);
+                    let mut page = [0; PAGE];
+                    if count != PAGE {
+                        if let Some(previous) = page_map.get(&index) {
+                            page.copy_from_slice(previous);
+                        } else {
+                            let start = index * PAGE;
+                            let end = (start + PAGE).min(base.len());
+                            if start < end {
+                                page[..end - start].copy_from_slice(&base[start..end]);
+                            }
+                        }
+                    }
+                    data.copy_to(written, &mut page[at..at + count]);
+                    page_map.insert(index, Bytes::copy_from_slice(&page));
+                    written += count;
+                }
+                Ok(self)
+            }
         }
-        Ok(self)
     }
 
     fn find(&self, needle: &[u8], start: usize, end: usize) -> Option<usize> {
@@ -856,4 +939,65 @@ fn decode_lzma(
         return Err(invalid("raw LZMA1 stream has trailing data"));
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::StringEncoding;
+
+    #[test]
+    fn byte_value_inline_and_lazy_pages_match_semantics() {
+        let small = ByteValue::from_slice(&[1, 2, 3, 4]);
+        assert!(matches!(small.storage, ByteStorage::Inline(_)));
+        assert_eq!(small.contiguous(), Some(&[1, 2, 3, 4][..]));
+        let sliced = small.slice(1, 3).unwrap();
+        assert_eq!(sliced, ByteValue::from_slice(&[2, 3]));
+        let written = small.write(1, &ByteValue::from_slice(&[9, 8])).unwrap();
+        assert_eq!(written.to_vec(), vec![1, 9, 8, 4]);
+
+        let big_raw: Vec<u8> = (0..64u8).collect();
+        let big = ByteValue::from_slice(&big_raw);
+        assert!(matches!(big.storage, ByteStorage::Heap { pages: None, .. }));
+        assert_eq!(
+            big.slice(1, 5).unwrap(),
+            ByteValue::from_slice(&[1, 2, 3, 4])
+        );
+        let big_written = big
+            .write(10, &ByteValue::from_slice(&[0xaa, 0xbb]))
+            .unwrap();
+        assert_eq!(big_written.get(10), 0xaa);
+        assert_eq!(big_written.get(11), 0xbb);
+        assert_eq!(big_written.get(9), 9);
+
+        let z = ByteValue::zeros(64);
+        assert_eq!(z.to_vec(), vec![0u8; 64]);
+        let z_written = z.write(5, &ByteValue::from_slice(&[7])).unwrap();
+        assert_eq!(z_written.get(5), 7);
+        assert_eq!(z_written.get(4), 0);
+    }
+
+    #[test]
+    fn string_encoding_zero_alloc_matcher_agrees_with_encode() {
+        let cases = [
+            (StringEncoding::Ascii, "RC"),
+            (StringEncoding::AsciiZ, "hello"),
+            (StringEncoding::Utf8, "café🦀"),
+            (StringEncoding::Utf8Z, "café"),
+            (StringEncoding::Utf16Le, "RC🦀"),
+            (StringEncoding::Utf16Be, "RC🦀"),
+        ];
+        for (enc, text) in cases {
+            let expected = enc.encode(text).unwrap();
+            assert_eq!(enc.encoded_len(text).unwrap(), expected.len());
+            assert!(enc.matches_encoded_bytes(text, &expected));
+            let mut wrong = expected.clone();
+            wrong[0] ^= 0x01;
+            assert!(!enc.matches_encoded_bytes(text, &wrong));
+            assert!(!enc.matches_encoded_bytes(text, &expected[..expected.len() - 1]));
+        }
+        assert!(StringEncoding::Ascii.encoded_len("é").is_err());
+        assert!(StringEncoding::AsciiZ.encoded_len("a\0b").is_err());
+        assert!(StringEncoding::Utf8Z.encoded_len("a\0b").is_err());
+    }
 }

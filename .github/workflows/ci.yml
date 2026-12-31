@@ -28,10 +28,12 @@ jobs:
         run: cargo fmt -p bsed-lang -p bsed-isa -p bsed-cli -p bsed-all-isas -- --check
       - name: Test bsed-lang
         run: cargo test --locked -p bsed-lang --lib --test all
+      - name: Test bsed-lang instrumentation
+        run: cargo test --locked -p bsed-lang --features test-instrumentation --lib
       - name: Check bsed-lang without default features
         run: cargo check --locked -p bsed-lang --no-default-features --lib
-      - name: Test bsed-isa (default 8 mainstream families)
-        run: cargo test --locked -p bsed-isa -p bsed-isa-arm -p bsed-isa-arm64 --lib
+      - name: Test bsed-isa (default 8 mainstream families + oracle corpus)
+        run: cargo test --locked -p bsed-isa --lib --test oracle_corpus && cargo test --locked -p bsed-isa-arm -p bsed-isa-arm64 --lib
       - name: Test bsed-cli (default builtin-isa)
         run: cargo test --locked -p bsed-cli --lib --test all
       - name: Test bsed-cli without builtin-isa (embeddable mode)

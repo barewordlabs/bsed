@@ -12,7 +12,10 @@ use crate::{
     args::Destination,
     files,
     input::WindowInput,
-    rewrite::source::{Source, with_source},
+    rewrite::{
+        EditFile,
+        source::{Source, with_prepared_source},
+    },
 };
 
 impl OffsetEdit<'_> {
@@ -73,11 +76,13 @@ impl OffsetEdit<'_> {
 
 pub(super) fn apply<'a>(
     path: &Path,
+    prepared: Option<files::PreparedInput>,
+    editing: Option<EditFile>,
     dest: &Destination,
     out: &mut dyn Write,
     resolve: impl FnOnce(&mut WindowInput<&File>, u64) -> Result<OffsetEdit<'a>>,
 ) -> Result<()> {
-    with_source(path, dest, |source, editing| {
+    with_prepared_source(path, prepared, editing, dest, |source, editing| {
         let mut input = WindowInput::seekable(&source.file, source.origin, source.len)?;
         let plan = resolve(&mut input, source.len)?;
         let size = plan.output_size(source.len)?;

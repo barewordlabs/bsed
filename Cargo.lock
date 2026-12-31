@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "bsed-all-isas"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "bsed-cli",
  "bsed-isa",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "bsed-cli"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "anyhow",
  "bsed-isa",
@@ -201,11 +201,12 @@ dependencies = [
  "sha2",
  "similar",
  "tempfile",
+ "winapi-util",
 ]
 
 [[package]]
 name = "bsed-isa"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "bsed-isa-arm",
  "bsed-isa-arm64",
@@ -220,11 +221,11 @@ dependencies = [
 
 [[package]]
 name = "bsed-isa-amdgpu"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-arc"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "bsed-isa-arc32",
  "bsed-isa-arc32be",
@@ -232,121 +233,121 @@ dependencies = [
 
 [[package]]
 name = "bsed-isa-arc32"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "bsed-isa-arc32-tables",
 ]
 
 [[package]]
 name = "bsed-isa-arc32-tables"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-arc32be"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "bsed-isa-arc32be-tables",
 ]
 
 [[package]]
 name = "bsed-isa-arc32be-tables"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-arm"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-arm64"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-avr"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-ebc"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-ebpf"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-hexagon"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-loongarch"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-mcs51"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-mips"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-mos6502"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-msp430"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-pic"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-powerpc"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-riscv"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-sparc"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-systemz"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-tricore"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-v850"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-w65c816"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-wasm"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-x86"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-xtensa"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-isa-z80"
-version = "1.2.0"
+version = "1.3.0"
 
 [[package]]
 name = "bsed-lang"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "bytes",
  "criterion",

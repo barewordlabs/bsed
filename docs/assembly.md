@@ -1,6 +1,6 @@
 # Multi-ISA Assembly Search & Patching (`--asm`)
 
-> **Docs:** [README](../README.md) · [CLI Reference](cli.md) · **Assembly Guide** · [Pattern Language](language.md) · [Patching & Safety](patching-and-safety.md)
+> **Docs:** [README](../README.md) · [CLI Reference](cli.md) · **Assembly Guide** · [Pattern Language](language.md) · [Patching & Safety](patching-and-safety.md) · [Verification](verification.md)
 
 `bsed` includes built-in, zero-dependency, template-only instruction codecs for **8 mainstream processor families** (`x86`/`x86_16`/`x86_64`, `arm32`/`thumb`, `arm64`/`arm64e`, `riscv`, `wasm`, `mips`, `powerpc`, `ebpf`), with **17 additional processor families** available from source via `cargo install --git https://github.com/barewordlabs/bsed bsed-all-isas` (installs `bsed-all`). You can assemble (`bsed asm`), disassemble (`bsed disasm`), search compiled machine code by instruction sequence (with inline `--disasm` and `--section`), capture registers and immediates, enforce operand equality across adjacent instructions, and rewrite matched sequences — without external assemblers, disassemblers, or Python glue scripts.
 
@@ -139,4 +139,4 @@ Inside a full Bsed pattern or `.bsed` script (without `--asm`), wrap instruction
 `stp x29, x30, [sp, #-16]!` ??#4 <ef be ad de>
 ```
 
-See [Pattern & Rewrite Language](language.md) for combining backtick assembly atoms with typed integers, `where` predicates, guarded rewrite arms, and pattern libraries.
+See [Pattern & Rewrite Language](language.md) for combining backtick assembly atoms with typed integers, `where` predicates, guarded rewrite arms, and pattern libraries, and [Codec Provenance & Verification](verification.md) for upstream specification sources and local LLVM oracle cross-checking.

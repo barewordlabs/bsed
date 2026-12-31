@@ -1,6 +1,6 @@
 # Bsed Pattern & Rewrite Language
 
-> **Docs:** [README](../README.md) · [CLI Reference](cli.md) · [Assembly Guide](assembly.md) · **Pattern Language** · [Patching & Safety](patching-and-safety.md)
+> **Docs:** [README](../README.md) · [CLI Reference](cli.md) · [Assembly Guide](assembly.md) · **Pattern Language** · [Patching & Safety](patching-and-safety.md) · [Verification](verification.md)
 
 The Bsed language lets you describe binary structures, constraints, and safe byte-level rewrites declaratively — without writing ad-hoc Python unpacking scripts. Every pattern and rule compiles to a bounded-memory streaming matcher via `bsed-lang`.
 

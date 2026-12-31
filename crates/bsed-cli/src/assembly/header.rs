@@ -20,7 +20,8 @@ fn mach_arch(cputype: u32, cpusubtype: u32) -> &'static str {
         CPU_TYPE_X86_64 => "x86_64",
         CPU_TYPE_ARM => "arm",
         CPU_TYPE_ARM64 => {
-            if (cpusubtype & !CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E.0 {
+            let subtype = cpusubtype & !CPU_SUBTYPE_MASK;
+            if subtype == CPU_SUBTYPE_ARM64E.0 || subtype == 12 {
                 "arm64e"
             } else {
                 "arm64"
@@ -679,7 +680,7 @@ pub(crate) fn probe(
     probe_for_offset(input, size, distinguish_wasm_width, None)
 }
 
-pub(super) fn probe_for_offset(
+pub(crate) fn probe_for_offset(
     input: &mut (impl Read + Seek),
     size: Option<u64>,
     distinguish_wasm_width: bool,

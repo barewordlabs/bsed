@@ -611,7 +611,7 @@ pub struct EngineCapture {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assembly_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<u64>,
+    pub target: Option<i128>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

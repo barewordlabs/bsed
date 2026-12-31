@@ -1,4 +1,5 @@
 //! Z80/Z180 codec with exact unbounded index-prefix framing.
+#![cfg_attr(rustfmt, rustfmt::skip)]
 mod core;
 pub use core::{
     catalog_entry, encoding_count, profile, representative, BitSlice, Constraint, Encoding, Error,
@@ -99,7 +100,30 @@ impl Decoded {
 pub fn decode(src: &[u8]) -> Result<Decoded, Error> {
     decode_with_features(src, None)
 }
-pub fn decode_with_features(src: &[u8], active: Option<&[&str]>) -> Result<Decoded, Error> {
+fn hex_nibble(n: u8) -> u8 {
+    match n & 0xf {
+        d @ 0..=9 => b'0' + d,
+        d => b'a' + (d - 10),
+    }
+}
+fn catalog_has_id2(a: u8, b: u8) -> bool {
+    let buf = [hex_nibble(a >> 4), hex_nibble(a), hex_nibble(b >> 4), hex_nibble(b)];
+    let Ok(s) = std::str::from_utf8(&buf) else { return false };
+    catalog_entry(s).is_some()
+}
+fn catalog_has_ddcb(prefix: u8, op: u8) -> bool {
+    let buf = [
+        hex_nibble(prefix >> 4),
+        hex_nibble(prefix),
+        b'c',
+        b'b',
+        hex_nibble(op >> 4),
+        hex_nibble(op),
+    ];
+    let Ok(s) = std::str::from_utf8(&buf) else { return false };
+    catalog_entry(s).is_some()
+}
+fn frame_prefix(src: &[u8]) -> Result<(usize, usize), Error> {
     let mut p = 0;
     while p < src.len() && (src[p] == 0xdd || src[p] == 0xfd) {
         p += 1;
@@ -116,24 +140,21 @@ pub fn decode_with_features(src: &[u8], active: Option<&[&str]>) -> Result<Decod
             }
             ignored = p - 1;
             start = p - 1;
-        } else {
-            let id = format!("{:02x}{:02x}", src[p - 1], src[p]);
-            if catalog_entry(&id).is_some() {
-                ignored = p - 1;
-                start = p - 1;
-            }
+        } else if catalog_has_id2(src[p - 1], src[p]) {
+            ignored = p - 1;
+            start = p - 1;
         }
     }
     if ARCHITECTURE == "z180" && ignored != 0 {
         return Err(Error::Unknown);
     }
     let body = &src[start..];
-    let id = match body[0] {
+    let known = match body[0] {
         0xcb | 0xed => {
             if body.len() < 2 {
                 return Err(Error::Truncated);
             }
-            format!("{:02x}{:02x}", body[0], body[1])
+            catalog_has_id2(body[0], body[1])
         }
         0xdd | 0xfd => {
             if body.len() < 2 {
@@ -143,16 +164,21 @@ pub fn decode_with_features(src: &[u8], active: Option<&[&str]>) -> Result<Decod
                 if body.len() < 4 {
                     return Err(Error::Truncated);
                 }
-                format!("{:02x}cb{:02x}", body[0], body[3])
+                catalog_has_ddcb(body[0], body[3])
             } else {
-                format!("{:02x}{:02x}", body[0], body[1])
+                catalog_has_id2(body[0], body[1])
             }
         }
-        _ => format!("00{:02x}", body[0]),
+        _ => catalog_has_id2(0, body[0]),
     };
-    if catalog_entry(&id).is_none() {
+    if !known {
         return Err(Error::Unknown);
     }
+    Ok((ignored, start))
+}
+pub fn decode_with_features(src: &[u8], active: Option<&[&str]>) -> Result<Decoded, Error> {
+    let (ignored, start) = frame_prefix(src)?;
+    let body = &src[start..];
     let d = core::decode_with_features(body, active)?;
     Ok(Decoded {
         encoding_index: d.encoding_index,
@@ -326,13 +352,44 @@ impl Template {
             id,
         })
     }
+    /// Captures borrow names from this template without heap allocation.
+    /// Returns instruction length and capture count; a short buffer is left unchanged.
+    pub fn matches_into<'a>(
+        &'a self,
+        src: &[u8],
+        captures: &mut [(&'a str, i128)],
+    ) -> Result<Option<(usize, usize)>, Error> {
+        let Ok((ignored, start)) = frame_prefix(src) else {
+            return Ok(None);
+        };
+        if &src[..ignored] != self.prefixes.as_slice() {
+            return Ok(None);
+        }
+        let body = &src[start..];
+        if !self.id.is_empty() {
+            let Ok(d) = core::decode(body) else {
+                return Ok(None);
+            };
+            if d.encoding().id != self.id {
+                return Ok(None);
+            }
+        }
+        match self.inner.matches_into(body, captures)? {
+            Some((body_len, count)) => Ok(Some((ignored + body_len, count))),
+            None => Ok(None),
+        }
+    }
     pub fn matches(&self, src: &[u8]) -> Option<(usize, Vec<(String, i128)>)> {
-        let d = decode(src).ok()?;
-        if d.prefixes != self.prefixes || !self.id.is_empty() && d.encoding().id != self.id {
+        let (ignored, start) = frame_prefix(src).ok()?;
+        if &src[..ignored] != self.prefixes.as_slice() {
             return None;
         }
-        let (_, holes) = self.inner.matches(&d.body)?;
-        Some((d.length, holes))
+        let body = &src[start..];
+        if !self.id.is_empty() && core::decode(body).ok()?.encoding().id != self.id {
+            return None;
+        }
+        let (body_len, holes) = self.inner.matches(body)?;
+        Some((ignored + body_len, holes))
     }
     pub fn encode(&self, holes: &[(&str, i128)]) -> Result<Vec<Vec<u8>>, Error> {
         let all = self.inner.encode(holes)?;
@@ -416,7 +473,7 @@ impl Template {
     use super::*;
     #[test]fn full_stream_spans_templates_and_relocation(){
         for(i,e)in ENCODINGS.iter().enumerate(){let b=encode(e.id,&representative_with_seed(i,1).unwrap()).unwrap();let d=decode(&b).unwrap();let a=d.describe(0x1000);assert_eq!(a.text,d.format(0x1000));for s in &a.operands{assert!(s.domain.contains(s.value));assert!(!a.text[s.start..s.end].is_empty());}let t=Template::parse_at(&a.text,0x1000).unwrap();assert!(t.could_match(&b));assert_eq!(d.relocated(0x1000,0x1000).unwrap().reencode().unwrap(),b);}
-        let t=Template::parse("ld $Upper:register,$lower:integer").unwrap();assert!(t.holes().iter().any(|h|h.name=="Upper"));assert!(t.encode(&[("Upper",7),("lower",17)]).is_ok());
+        let t=Template::parse("ld $Upper:register,$lower:integer").unwrap();assert!(t.holes().iter().any(|h|h.name=="Upper"));let enc=t.encode(&[("Upper",7),("lower",17)]).unwrap();let mut buf=[("",0i128);4];let(len,n)=t.matches_into(&enc[0],&mut buf).unwrap().unwrap();assert_eq!(len,enc[0].len());assert_eq!(n,2);assert!(buf[..n].contains(&("Upper",7)));assert!(buf[..n].contains(&("lower",17)));let mut small=[("",0i128);1];assert_eq!(t.matches_into(&enc[0],&mut small),Err(Error::BufferTooSmall));
         if ARCHITECTURE=="z80"{let b=[0xdd,0xfd,0x18,0xfd];let d=decode(&b).unwrap();let a=d.describe(0xffff);assert_eq!(a.text,d.format(0xffff));let s=a.operands.iter().find(|s|s.position_dependent()).unwrap();assert_eq!(s.position.target(0xffff,s.value),d.branch_target(0xffff));let m=d.relocated(0xffff,1).unwrap();assert_eq!(m.prefixes,d.prefixes);assert_eq!(m.branch_target(1),d.branch_target(0xffff));let mut output=[0xcc;4];assert!(d.relocate_into(0,0x1000,&mut output).is_err());assert_eq!(output,[0xcc;4]);}
     }
 }

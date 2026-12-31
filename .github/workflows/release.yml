@@ -27,8 +27,10 @@ jobs:
         run: cargo fmt -p bsed-lang -p bsed-isa -p bsed-cli -- --check
       - name: Test bsed-lang
         run: cargo test --locked -p bsed-lang --lib --test all
-      - name: Test bsed-isa
-        run: cargo test --locked -p bsed-isa -p bsed-isa-arm -p bsed-isa-arm64 --lib
+      - name: Test bsed-lang instrumentation
+        run: cargo test --locked -p bsed-lang --features test-instrumentation --lib
+      - name: Test bsed-isa (+ oracle corpus)
+        run: cargo test --locked -p bsed-isa --lib --test oracle_corpus && cargo test --locked -p bsed-isa-arm -p bsed-isa-arm64 --lib
       - name: Test bsed-cli
         run: cargo test --locked -p bsed-cli --lib --test all
       - name: Clippy
@@ -298,11 +300,16 @@ jobs:
       - name: Update barewordlabs/homebrew-tap
         env:
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          ALLOW_INCOMPLETE_RELEASE: ${{ vars.ALLOW_INCOMPLETE_RELEASE }}
         shell: bash
         run: |
           if [ -z "$TAP_TOKEN" ]; then
-            echo "::notice::HOMEBREW_TAP_TOKEN secret is not set; skipping automated push to barewordlabs/homebrew-tap (bsed.rb was uploaded to the GitHub Release)."
-            exit 0
+            if [ "$ALLOW_INCOMPLETE_RELEASE" = "true" ]; then
+              echo "::warning::HOMEBREW_TAP_TOKEN secret is not set; skipping barewordlabs/homebrew-tap because ALLOW_INCOMPLETE_RELEASE=true."
+              exit 0
+            fi
+            echo "::error::HOMEBREW_TAP_TOKEN secret is not set; refusing to report a green release while barewordlabs/homebrew-tap remains stale."
+            exit 1
           fi
           VERSION="${GITHUB_REF_NAME#v}"
           git clone "https://x-access-token:${TAP_TOKEN}@github.com/barewordlabs/homebrew-tap.git" tap
@@ -321,11 +328,16 @@ jobs:
       - name: Update barewordlabs/scoop-bucket
         env:
           BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN || secrets.HOMEBREW_TAP_TOKEN }}
+          ALLOW_INCOMPLETE_RELEASE: ${{ vars.ALLOW_INCOMPLETE_RELEASE }}
         shell: bash
         run: |
           if [ -z "$BUCKET_TOKEN" ]; then
-            echo "::notice::SCOOP_BUCKET_TOKEN / HOMEBREW_TAP_TOKEN secret is not set; skipping automated push to barewordlabs/scoop-bucket (bsed.json was uploaded to the GitHub Release)."
-            exit 0
+            if [ "$ALLOW_INCOMPLETE_RELEASE" = "true" ]; then
+              echo "::warning::SCOOP_BUCKET_TOKEN / HOMEBREW_TAP_TOKEN secret is not set; skipping barewordlabs/scoop-bucket because ALLOW_INCOMPLETE_RELEASE=true."
+              exit 0
+            fi
+            echo "::error::SCOOP_BUCKET_TOKEN / HOMEBREW_TAP_TOKEN secret is not set; refusing to report a green release while barewordlabs/scoop-bucket remains stale."
+            exit 1
           fi
           VERSION="${GITHUB_REF_NAME#v}"
           git clone "https://x-access-token:${BUCKET_TOKEN}@github.com/barewordlabs/scoop-bucket.git" bucket
@@ -341,8 +353,25 @@ jobs:
           fi
           git commit -m "bsed ${VERSION}"
           git push origin main
-      - name: Publish to Winget (when WINGET_TOKEN is configured)
-        if: env.WINGET_TOKEN != ''
+      - name: Verify Winget token
+        id: winget_gate
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          ALLOW_INCOMPLETE_RELEASE: ${{ vars.ALLOW_INCOMPLETE_RELEASE }}
+        shell: bash
+        run: |
+          if [ -z "$WINGET_TOKEN" ]; then
+            if [ "$ALLOW_INCOMPLETE_RELEASE" = "true" ]; then
+              echo "::warning::WINGET_TOKEN secret is not set; skipping Winget publish because ALLOW_INCOMPLETE_RELEASE=true."
+              echo "configured=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::WINGET_TOKEN secret is not set; refusing to report a green release while Winget (BarewordLabs.bsed) is unpublished."
+            exit 1
+          fi
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+      - name: Publish to Winget
+        if: steps.winget_gate.outputs.configured == 'true'
         uses: vedantmgoyal9/winget-releaser@v2
         with:
           identifier: BarewordLabs.bsed
