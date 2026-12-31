@@ -6,7 +6,7 @@
 masks, strings, byte regexes, typed structural patterns, and multi-ISA assembly
 templates. Install it via `brew install barewordlabs/tap/bsed`, Scoop
 (`scoop bucket add barewordlabs https://github.com/barewordlabs/scoop-bucket && scoop install bsed`),
-Winget (`winget install BarewordLabs.bsed`), Linux `.deb`/`.rpm`/static `musl`
+Linux `.deb`/`.rpm`/static `musl`
 archives from [GitHub Releases](https://github.com/barewordlabs/bsed/releases),
 or via Cargo (`cargo binstall bsed-cli` or `cargo install --locked bsed-cli`).
 Run `bsed cheatsheet` (or topic-specific `bsed cheatsheet asm` / `bsed cheatsheet tips`)

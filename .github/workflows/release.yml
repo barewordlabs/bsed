@@ -136,8 +136,6 @@ jobs:
     needs: [verify, build]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    env:
-      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -353,27 +351,3 @@ jobs:
           fi
           git commit -m "bsed ${VERSION}"
           git push origin main
-      - name: Verify Winget token
-        id: winget_gate
-        env:
-          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
-          ALLOW_INCOMPLETE_RELEASE: ${{ vars.ALLOW_INCOMPLETE_RELEASE }}
-        shell: bash
-        run: |
-          if [ -z "$WINGET_TOKEN" ]; then
-            if [ "$ALLOW_INCOMPLETE_RELEASE" = "true" ]; then
-              echo "::warning::WINGET_TOKEN secret is not set; skipping Winget publish because ALLOW_INCOMPLETE_RELEASE=true."
-              echo "configured=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            echo "::error::WINGET_TOKEN secret is not set; refusing to report a green release while Winget (BarewordLabs.bsed) is unpublished."
-            exit 1
-          fi
-          echo "configured=true" >> "$GITHUB_OUTPUT"
-      - name: Publish to Winget
-        if: steps.winget_gate.outputs.configured == 'true'
-        uses: vedantmgoyal9/winget-releaser@v2
-        with:
-          identifier: BarewordLabs.bsed
-          token: ${{ secrets.WINGET_TOKEN }}
-          installers-regex: '\.zip$'

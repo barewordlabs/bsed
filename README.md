@@ -37,9 +37,6 @@ brew install barewordlabs/tap/bsed
 scoop bucket add barewordlabs https://github.com/barewordlabs/scoop-bucket
 scoop install bsed
 
-# Windows (Winget)
-winget install BarewordLabs.bsed
-
 # Linux (.deb, .rpm, and static musl .tar.gz for x86_64 & arm64)
 # Download from https://github.com/barewordlabs/bsed/releases
 
