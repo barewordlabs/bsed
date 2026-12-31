@@ -19,8 +19,18 @@ pub mod io {
         }
         #[cfg(windows)]
         {
+            use std::io::{Seek, SeekFrom};
             use std::os::windows::fs::FileExt;
-            file.seek_read(buf, offset)
+            // Windows `ReadFile` with `OVERLAPPED.Offset` updates a synchronous
+            // handle's current file offset; save and restore it to preserve
+            // POSIX `pread` semantics for shared/cloned handles and redirected stdin.
+            let mut cursor = file;
+            let saved = cursor.stream_position().ok();
+            let res = file.seek_read(buf, offset);
+            if let Some(pos) = saved {
+                let _ = cursor.seek(SeekFrom::Start(pos));
+            }
+            res
         }
     }
 
@@ -32,23 +42,32 @@ pub mod io {
         }
         #[cfg(windows)]
         {
+            use std::io::{Seek, SeekFrom};
             use std::os::windows::fs::FileExt;
-            let mut at = offset;
-            let mut rest = buf;
-            while !rest.is_empty() {
-                let n = file.seek_read(rest, at)?;
-                if n == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "failed to fill whole buffer",
-                    ));
+            let mut cursor = file;
+            let saved = cursor.stream_position().ok();
+            let res = (|| {
+                let mut at = offset;
+                let mut rest = buf;
+                while !rest.is_empty() {
+                    let n = file.seek_read(rest, at)?;
+                    if n == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "failed to fill whole buffer",
+                        ));
+                    }
+                    at = at.checked_add(n as u64).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "file offset overflow")
+                    })?;
+                    rest = &mut rest[n..];
                 }
-                at = at.checked_add(n as u64).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "file offset overflow")
-                })?;
-                rest = &mut rest[n..];
+                Ok(())
+            })();
+            if let Some(pos) = saved {
+                let _ = cursor.seek(SeekFrom::Start(pos));
             }
-            Ok(())
+            res
         }
     }
 
@@ -60,23 +79,32 @@ pub mod io {
         }
         #[cfg(windows)]
         {
+            use std::io::{Seek, SeekFrom};
             use std::os::windows::fs::FileExt;
-            let mut at = offset;
-            let mut rest = buf;
-            while !rest.is_empty() {
-                let n = file.seek_write(rest, at)?;
-                if n == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "failed to write whole buffer",
-                    ));
+            let mut cursor = file;
+            let saved = cursor.stream_position().ok();
+            let res = (|| {
+                let mut at = offset;
+                let mut rest = buf;
+                while !rest.is_empty() {
+                    let n = file.seek_write(rest, at)?;
+                    if n == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "failed to write whole buffer",
+                        ));
+                    }
+                    at = at.checked_add(n as u64).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "file offset overflow")
+                    })?;
+                    rest = &rest[n..];
                 }
-                at = at.checked_add(n as u64).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "file offset overflow")
-                })?;
-                rest = &rest[n..];
+                Ok(())
+            })();
+            if let Some(pos) = saved {
+                let _ = cursor.seek(SeekFrom::Start(pos));
             }
-            Ok(())
+            res
         }
     }
 

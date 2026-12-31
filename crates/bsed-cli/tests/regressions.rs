@@ -947,7 +947,7 @@ fn section_stdin_composition_pc_disasm_fmt_comments_and_arm64_gpr64_work() {
     }
 
     // 7. F-10: `bsed dump --section .text --arch` selects slices on universal Mach-O.
-    if std::path::Path::new("/bin/ls").exists() {
+    if cfg!(target_os = "macos") && std::path::Path::new("/bin/ls").exists() {
         let d_arm = bsed(
             tmp.path(),
             &[
@@ -1224,7 +1224,7 @@ fn redirected_stdin_section_streaming_disasm_fmt_macho_aliases_and_asm_diags() {
 
     // 4. AUD-05 + Security: Universal Mach-O accepts `x86-64` alias, deduplicates slice list,
     // and malformed ELF section exceeding file size fails closed.
-    if std::path::Path::new("/bin/ls").exists() {
+    if cfg!(target_os = "macos") && std::path::Path::new("/bin/ls").exists() {
         let d_hyphen = bsed(
             tmp.path(),
             &[

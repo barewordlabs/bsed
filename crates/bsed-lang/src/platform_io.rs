@@ -10,23 +10,32 @@ pub(crate) fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Res
     }
     #[cfg(windows)]
     {
+        use std::io::{Seek, SeekFrom};
         use std::os::windows::fs::FileExt;
-        let mut at = offset;
-        let mut rest = buf;
-        while !rest.is_empty() {
-            let n = file.seek_read(rest, at)?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "failed to fill whole buffer",
-                ));
+        let mut cursor = file;
+        let saved = cursor.stream_position().ok();
+        let res = (|| {
+            let mut at = offset;
+            let mut rest = buf;
+            while !rest.is_empty() {
+                let n = file.seek_read(rest, at)?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    ));
+                }
+                at = at.checked_add(n as u64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "file offset overflow")
+                })?;
+                rest = &mut rest[n..];
             }
-            at = at.checked_add(n as u64).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "file offset overflow")
-            })?;
-            rest = &mut rest[n..];
+            Ok(())
+        })();
+        if let Some(pos) = saved {
+            let _ = cursor.seek(SeekFrom::Start(pos));
         }
-        Ok(())
+        res
     }
     #[cfg(not(any(unix, windows)))]
     {

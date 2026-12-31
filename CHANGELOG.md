@@ -2,6 +2,13 @@
 
 All notable changes to Bsed are documented in this file.
 
+## [1.3.1] - 2026-12-30
+
+### Fixed
+- **Windows positional I/O cursor preservation**: saved and restored the synchronous file handle offset around Windows `seek_read`/`seek_write` in `bsed-cli` and `bsed-lang` so container header / VMA probing via cloned handles never shifts subsequent `search` or redirected-stdin `strings --vma` reads on Windows.
+- **Cross-platform CI tests**: gated macOS universal `/bin/ls` slice checks in `bsed-cli` integration tests to `cfg!(target_os = "macos")`.
+- **Dependency hygiene**: updated `serde` in `Cargo.lock` off yanked `1.0.229`.
+
 ## [1.3.0] - 2026-12-30
 
 ### Added
