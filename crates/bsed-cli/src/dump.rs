@@ -540,7 +540,7 @@ fn decode_rows(
                     raw.len().is_multiple_of(2),
                     "line {number}: invalid hex group '{group}'"
                 );
-                for pair in raw.chunks_exact(2) {
+                for pair in raw.as_chunks::<2>().0 {
                     let hi = hex_nibble(pair[0])
                         .with_context(|| format!("line {number}: invalid hex group '{group}'"))?;
                     let lo = hex_nibble(pair[1])

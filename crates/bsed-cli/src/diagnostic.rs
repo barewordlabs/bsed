@@ -888,7 +888,7 @@ fn format_bare_hex_side(side: &str) -> Option<String> {
         {
             return None;
         }
-        for pair in tok.as_bytes().chunks_exact(2) {
+        for pair in tok.as_bytes().as_chunks::<2>().0 {
             bytes.push(std::str::from_utf8(pair).ok()?.to_owned());
         }
     }
