@@ -1834,16 +1834,16 @@ pub(crate) fn compile(
             continue;
         };
         let accepted = meet(architecture, bound.classes.as_deref(), &hole.classes);
-        let all = bound.classes.as_ref().map_or_else(
-            || !accepted.is_empty(),
-            |classes| {
+        let all = bound
+            .classes
+            .as_ref()
+            .map_or(!accepted.is_empty(), |classes| {
                 classes.iter().all(|class| {
                     hole.classes
                         .iter()
                         .any(|here| compatible(architecture, class, here))
                 })
-            },
-        );
+            });
         let mismatch = |here: Vec<&'static str>| AssemblyError::TypeMismatch {
             name: hole.name.clone(),
             bound: describe(architecture, bound.classes.as_deref()),

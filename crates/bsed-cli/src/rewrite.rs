@@ -326,11 +326,12 @@ impl PreviewDisasm {
             (start, end)
         };
         let aligned_off = base_offset + aligned_start as u64;
+        let fallback_addr = aligned_off.wrapping_add(self.vma_delta.unwrap_or(0));
         let display_addr = self
             .vma_map
             .as_ref()
             .and_then(|m| m.resolve(aligned_off))
-            .unwrap_or_else(|| aligned_off.wrapping_add(self.vma_delta.unwrap_or(0)));
+            .unwrap_or(fallback_addr);
         Some((info.key, display_addr, &buf[aligned_start..aligned_end]))
     }
 
